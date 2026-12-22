@@ -1,0 +1,170 @@
+import type { SearchDocument } from './search.vey'
+import { fileKind, formatFileSize } from './fileFinder.vey'
+export const SEARCH_SETTINGS = [['Emergency SOS', 'sos emergency contact help safety number connection rescue'], ['Bluetooth', 'bluetooth ble wireless connect accessories devices battery'], ['Appearance', 'appearance light dark automatic theme'], ['Accent color', 'accent color custom colours buttons'], ['Wallpaper', 'background theme aurora ember tide midnight'], ['Music-reactive wallpaper', 'music reactive wallpaper microphone audio pulse equalizer sound visualization'], ['App appearance', 'color colour picker tint icons appearance'], ['Home layout', 'custom layout grid dense list homescreen'], ['Home folders', 'folders organize apps homescreen'], ['App volume', 'sound audio per app volume mixer'], ['Startup apps', 'startup boot launch automatic apps'], ['Passcode', 'password security unlock pin'], ['Accessibility', 'accessibility subtitles captions motion transparency eink'], ['Performance', 'battery optimize power motion transparency'], ['Refresh rate', 'display screen hz refresh auto rate'], ['E-ink display', 'eink e-ink paper kindle grayscale high contrast display reader'], ['Performance limits', 'performance limits tuning laptop pc profile battery saver balanced windows threads cpu'], ['Bottleneck check', 'bottleneck slow lag diagnose fps cpu memory check speed'], ['Software update', 'software system os over the air ota update restart install new version veynor'], ['Driver updates', 'drivers update graphics audio runtime firmware hardware'], ['Home cloud sync', 'sync cloud home server backup devices passphrase'], ['Computer sync', 'computer computers multi device work across handoff merge desktop displays usb c usb-c thunderbolt'], ['Ecosystem', 'ecosystem handoff continuity devices links bridge presence trusted origins'], ['Assistant', 'assistant ai online answers voice server endpoint streaming'], ['Veynor Plus', 'membership subscription premium billing upgrade plans square'], ['Storage', 'space disk cleanup cache files memory'], ['Auto-lock', 'timeout idle lock security'], ['Privacy · analytics', 'privacy analytics tracking telemetry'], ['Privacy · app permissions', 'privacy permissions camera microphone location'], ['About this device', 'device version platform information']] as const
+const APP_KEYWORDS: Record<string, string> = {
+  browser: 'web browser internet website tabs bookmarks search browse',
+  phone: 'phone calls dial contacts sos emergency help safety',
+  messages: 'messages sms text conversations chat reply new message phone numbers',
+  clock: 'time alarm timer stopwatch',
+  calculator: 'math calculate arithmetic',
+  chess: 'chess game board pieces play two player strategy checkmate',
+  todo: 'planner todo to do tasks routines calendar work focus blocks reminders clock alarm timer calculator',
+  notes: 'write writing memo tags journal diary voice entries',
+  'gesture-lab': 'hand gestures tracking calibration pinch camera pointer scroll settings',
+  journal: 'diary mood writing voice journal audio entries',
+  fitness: 'fitness workouts steps exercise activity movement goal',
+  steps: 'steps walking daily goal activity',
+  media: 'music podcasts audiobooks audio listening player songs library',
+  music: 'music songs local audio listening library',
+  'voice-journal': 'audio diary voice recording',
+  files: 'file management documents downloads import',
+  photos: 'photo library pictures images gallery',
+  unzipper: 'zip archive extract unzip',
+  finder: 'smart video photo file finder browse media search pictures images folders',
+  duplicates: 'duplicate files photos cleanup',
+  'large-photos': 'large images photo size cleanup',
+  'screenshot-cleaner': 'screenshots clean cleanup',
+  'screen-recorder': 'screen recording video capture',
+  reminders: 'reminders remind alerts due nudges todo',
+  automation: 'routines automation shortcuts automate schedule triggers',
+  passwords: 'passwords logins keychain vault security accounts',
+  vpn: 'vpn wireguard private network tunnel privacy secure connection server kill switch',
+  translate: 'translation language translator live call meeting interpreter',
+  'live-translate': 'call meeting interpreter captions conversation translation',
+  subtitles: 'accessibility captions subtitles srt vtt transcribe whisper video',
+  audiobooks: 'books audiobook librivox listen reading',
+  podcasts: 'podcast episodes shows listen rss',
+  news: 'news headlines current events world business technology science sports health entertainment newspaper journalism',
+  'live-scores': 'live scores scoreboard sports games NFL football basketball NBA baseball MLB hockey NHL soccer MLS premier league college athletics results fixtures',
+  maps: 'map directions navigation route location places',
+  'background-remover': 'background remover cutout image photo',
+  maintenance: 'clean guides help maintenance',
+}
+interface CatalogInput {
+  unlocked: boolean;
+  apps: { id: string; name: string; icon: string; embeddedIn?: string; desktopSetting?: boolean }[];
+  notes?: unknown;
+  entries?: unknown;
+  tasks?: unknown;
+  reminders?: unknown;
+  files?: { id: string; name: string; type: string; size: number; modified: number; path?: string }[];
+}
+const records = (value: unknown): Record<string, unknown>[] => Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => !!item and typeof item == 'object' and typeof item.id == 'string') : []
+const text = (value: unknown) => typeof value == 'string' ? value : ''
+const timestamp = (value: unknown) => typeof value == 'number' and Number.isFinite(value) ? value : 0
+
+# Rebuilt from live, unlocked storage. Nothing here writes a search index or
+# query history to disk, and malformed older records are skipped safely.
+export fn buildSearchCatalog(input: CatalogInput): SearchDocument[] {
+  if not input.unlocked {
+    return []
+  }
+  const available = new Set(input.apps.map(app => app.id))
+  const documents: SearchDocument[] = input.apps.map(app => ({
+    id: `app:${app.id}`,
+    category: app.desktopSetting or app.embeddedIn == 'settings' ? 'settings' : 'apps',
+    title: app.name,
+    subtitle: app.embeddedIn ? `${input.apps.find(parent => parent.id == app.embeddedIn)?.name ?? app.embeddedIn} · Tool` : app.desktopSetting ? 'XFCE Settings' : 'App',
+    isTool: !!app.embeddedIn,
+    icon: app.icon,
+    appId: app.id,
+    keywords: `${app.id} ${APP_KEYWORDS[app.id] ?? ''}`,
+  }))
+  if available.has('settings') {
+    for [label, keywords] in SEARCH_SETTINGS {
+      documents.push({
+        id: `setting:${label}`,
+        category: 'settings',
+        title: label,
+        subtitle: 'Settings',
+        keywords,
+        icon: '⚙',
+        appId: 'settings',
+        targetId: label == 'Accessibility' ? 'Motion and display' : label == 'App appearance' ? 'App icon style' : label,
+        targetTool: label == 'Accessibility' ? 'subtitles' : undefined,
+      })
+    }
+  }
+  if available.has('notes') {
+    for note in records(input.notes) {
+      documents.push({
+        id: `note:${note.id}`,
+        category: 'notes',
+        title: text(note.title) or 'Untitled note',
+        subtitle: note.pinned ? 'Notes · Pinned' : 'Notes',
+        body: text(note.body),
+        keywords: Array.isArray(note.tags) ? note.tags.filter(tag => typeof tag == 'string').join(' ') : '',
+        icon: '✎',
+        appId: 'notes',
+        targetId: text(note.id),
+        updated: timestamp(note.updated),
+      })
+    }
+  }
+  if available.has('journal') {
+    for entry in records(input.entries) {
+      documents.push({
+        id: `entry:${entry.id}`,
+        category: 'journal',
+        title: text(entry.title) or 'Untitled entry',
+        subtitle: `Journal ${text(entry.mood)}`,
+        body: text(entry.body),
+        icon: '✦',
+        appId: 'journal',
+        targetId: text(entry.id),
+        updated: timestamp(entry.updated),
+      })
+    }
+  }
+  if available.has('todo') {
+    for task in records(input.tasks) {
+      if not text(task.title) {
+        continue
+      }
+      documents.push({
+        id: `task:${task.id}`,
+        category: 'tasks',
+        title: text(task.title),
+        subtitle: task.done ? 'Tasks · Completed' : 'Tasks · Upcoming',
+        keywords: text(task.due),
+        icon: '✓',
+        appId: 'todo',
+        targetId: text(task.id),
+      })
+    }
+  }
+  if available.has('reminders') {
+    for r in records(input.reminders) {
+      if not text(r.title) {
+        continue
+      }
+      documents.push({
+        id: `reminder:${r.id}`,
+        category: 'reminders',
+        title: text(r.title),
+        subtitle: r.done ? 'Reminders · Completed' : typeof r.at == 'number' ? `Reminders · ${new Date(r.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'Reminders',
+        keywords: 'reminder remind',
+        icon: '◔',
+        appId: 'reminders',
+        targetId: text(r.id),
+        updated: timestamp(r.at),
+      })
+    }
+  }
+  if available.has('files') or available.has('finder') {
+    for file in input.files ?? [] {
+      documents.push({
+        id: `file:${file.id}`,
+        category: 'files',
+        title: file.name,
+        subtitle: 'Files · ' + formatFileSize(file.size) + ' · ' + (file.type or 'Unknown type'),
+        keywords: file.type + ' ' + (file.path ?? '') + ' ' + ({ photo: 'photos images pictures', video: 'videos movies', document: 'documents', audio: 'audio music', archive: 'archives', other: 'files' }[fileKind(file)]),
+        icon: fileKind(file) == 'photo' ? '▧' : fileKind(file) == 'video' ? '▷' : '▱',
+        appId: fileKind(file) == 'photo' and available.has('photos') ? 'photos' : available.has('finder') ? 'finder' : 'files',
+        targetId: file.id,
+        updated: file.modified,
+      })
+    }
+  }
+  return documents
+}

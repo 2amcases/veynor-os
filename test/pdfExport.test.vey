@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Assistant commands that turn notes and Markdown files into PDFs in Files (roadmap #139).
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { commands, system } = await import('../src/kernel/system.vey')
+const { filesStore, importFiles, clearFiles } = await import('../src/kernel/files.vey')
+const { notesStore } = await import('../src/apps/Notes.vey')
+const { interpret } = await import('../src/apps/assistantBrain.vey')
+const { notesToMarkdown, markdownToPdfFile, notesToPdfFile } = await import('../src/apps/pdfExport.vey')
+const { closeVault } = await import('../src/kernel/vault.vey')
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+const names = () => filesStore.get().files.map((item: { file: File }) => item.file.name)
+const reset = () => {
+  system.set({ windows: [], focused: null })
+  commands.unlock()
+  clearFiles()
+  notesStore.set({ notes: [] })
+}
+const note = (title: string, body: string) => ({ id: crypto.randomUUID(), title, body, updated: Date.now() })
+const text = async (name: string) => new TextDecoder('latin1').decode(new Uint8Array(await filesStore.get().files.find((item: { file: File }) => item.file.name == name)!.file.arrayBuffer()))
+const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+
+test('notesToMarkdown: a heading per note, separated by rules, blank titles become Untitled', () => {
+  assert.equal(notesToMarkdown([{ title: 'A', body: 'one' }, { title: '  ', body: 'two' }]), '# A\n\none\n\n---\n\n# Untitled\n\ntwo')
+  assert.equal(notesToMarkdown([{ title: 'Only title', body: '' }]), '# Only title')
+})
+
+test('assistant: "make a pdf of my notes" puts one PDF with every note into Files', async () => {
+  reset()
+  notesStore.set({ notes: [note('Shopping', '- eggs\n- milk'), note('Ideas', 'Build **Veynor**')] })
+  for (const phrase of ['make a pdf of my notes', 'convert my notes to pdf', 'Export notes to a PDF.', 'turn all my notes into pdf']) {
+    clearFiles()
+    const reply = interpret(phrase)
+    assert.match(reply ?? '', /Made notes\.pdf: 2 notes, 1 page\. It's in Files\./, phrase)
+    assert.deepEqual(names(), ['notes.pdf'], phrase)
+  }
+  const pdf = await text('notes.pdf')
+  assert.ok(pdf.startsWith('%PDF-1.4') and pdf.includes('(Shopping) Tj') and pdf.includes('(Ideas) Tj') and pdf.includes('(eggs)'))
+})
+
+test('assistant: a single note can be found by exact, starting or partial title', () => {
+  reset()
+  notesStore.set({ notes: [note('Shopping list', '- eggs'), note('Phone ideas', 'Solis')] })
+  assert.match(interpret('convert note shopping list to pdf') ?? '', /Made Shopping-list\.pdf: 1 page/)
+  assert.match(interpret('make a pdf of note phone') ?? '', /Made Phone-ideas\.pdf/)
+  assert.match(interpret('export the note ideas to a pdf') ?? '', /Made Phone-ideas\.pdf/)
+  assert.deepEqual(names().sort(), ['Phone-ideas.pdf', 'Phone-ideas.pdf', 'Shopping-list.pdf'])
+})
+
+test('assistant: honest answers when there is nothing to convert', () => {
+  reset()
+  assert.equal(interpret('make a pdf of my notes'), 'You have no notes to convert.')
+  assert.equal(interpret('convert note nothing to pdf'), `I couldn't find a note called "nothing".`)
+  assert.equal(interpret('convert nope.md to pdf'), `I couldn't find nope.md in Files. Add it in Files first.`)
+  assert.deepEqual(names(), [])
+})
+
+test('assistant: a Markdown file in Files is converted in the background and appears next to it', async () => {
+  reset()
+  importFiles([new File(['# Plan\n\nBuild the **phone**.'], 'Plan.md', { type: 'text/markdown' })], { append: true })
+  assert.equal(interpret('convert plan.md to pdf'), 'Converting Plan.md. The PDF will appear in Files in a moment.')
+  await settle()
+  assert.deepEqual(names().sort(), ['Plan.md', 'Plan.pdf'])
+  assert.ok((await text('Plan.pdf')).includes('(Plan) Tj'))
+  assert.match(interpret('make a pdf of Plan.md') ?? '', /^Converting Plan\.md/)
+})
+
+test('a locked device makes no PDF and adds nothing to Files', () => {
+  reset()
+  commands.lock()
+  assert.equal(markdownToPdfFile('# Hi', 'x'), undefined)
+  assert.equal(notesToPdfFile([{ title: 'a', body: 'b' }], 'x'), undefined)
+  assert.deepEqual(names(), [])
+})
+
+test('empty or oversized input is refused instead of producing a blank or huge PDF', () => {
+  reset()
+  assert.equal(markdownToPdfFile('   ', 'x'), undefined)
+  assert.equal(markdownToPdfFile('a'.repeat(2 * 1024 * 1024 + 1), 'x'), undefined)
+  assert.equal(notesToPdfFile([], 'x'), undefined)
+})
+
+test('file names are made safe: no path characters, always .pdf', () => {
+  reset()
+  const made = markdownToPdfFile('# Hi', '../../etc/pa ss?wd.md')
+  assert.equal(made?.name, 'etc-pa-ss-wd.pdf')
+  assert.ok(not /[\\/]/.test(made!.name))
+})

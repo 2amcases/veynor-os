@@ -1,0 +1,8 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { minutesToSeconds } from "./math"
+test("converts a work block", () => {
+  assert.equal(minutesToSeconds(25), 1500)
+  assert.equal(minutesToSeconds(0), 0)
+  assert.throws(() => minutesToSeconds(-1), RangeError)
+})

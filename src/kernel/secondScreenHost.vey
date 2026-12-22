@@ -1,0 +1,118 @@
+import { isInput, toHostPixels, type InputMessage } from './secondScreen'
+
+# Second Screen, host side: turns a checked touch, mouse, wheel or key message into a real action on
+# THIS page. It can only act on Veynor OS itself (the page it runs in), never on other apps or the
+# computer. A browser does not let a page type for you, so text is inserted the way an editor would.
+type Active = { target: Element; x: number; y: number; at: number; moved: boolean; scroller: Element | null }
+const active = new Map<number, Active>()
+let lastClick = { at: 0, target: null as Element | null }
+const TAP_PIXELS = 10
+const TAP_MS = 600
+const NO_SCROLL_START = '.titlebar, .resize-handle, input, textarea, select, [role=slider], [draggable=true]'
+
+fn viewportBox(win: Window) { return { width: win.innerWidth, height: win.innerHeight } }
+fn pointerInit(x: number, y: number, id: number, kind: string, buttons: number): PointerEventInit {
+  return { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, pointerId: 1000 + id, pointerType: kind, isPrimary: id == 0, button: 0, buttons, view: window }
+}
+fn fire(target: Element, type: string, init: PointerEventInit) {
+  const Ctor = type.startsWith('pointer') ? PointerEvent : MouseEvent
+  target.dispatchEvent(new Ctor(type, init as MouseEventInit))
+}
+fn scrollableAbove(el: Element | null): Element | null {
+  let node: Element | null = el
+  while node and node != document.documentElement {
+    const style = getComputedStyle(node)
+    const canY = /(auto|scroll)/.test(style.overflowY) and node.scrollHeight > node.clientHeight + 1
+    const canX = /(auto|scroll)/.test(style.overflowX) and node.scrollWidth > node.clientWidth + 1
+    if canY or canX { return node }
+    node = node.parentElement
+  }
+  return null
+}
+fn isEditable(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement | HTMLElement {
+  if not el { return false }
+  if el instanceof HTMLInputElement { return not ['button', 'checkbox', 'radio', 'range', 'submit', 'file', 'color', 'image', 'reset'].includes(el.type) }
+  return el instanceof HTMLTextAreaElement or (el as HTMLElement).isContentEditable == true
+}
+fn insertText(text: string) {
+  const el = document.activeElement
+  if not isEditable(el) { return false }
+  if document.execCommand?.('insertText', false, text) { return true }
+  if el instanceof HTMLInputElement or el instanceof HTMLTextAreaElement {
+    el.setRangeText(text, el.selectionStart ?? el.value.length, el.selectionEnd ?? el.value.length, 'end')
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }))
+    return true
+  }
+  return false
+}
+fn moveCaret(el: HTMLInputElement | HTMLTextAreaElement, key: string, shift: boolean) {
+  const start = el.selectionStart ?? 0, end = el.selectionEnd ?? 0
+  const caret = el.selectionDirection == 'backward' ? start : end
+  const to = key == 'ArrowLeft' ? caret - 1 : key == 'ArrowRight' ? caret + 1 : key == 'Home' ? 0 : key == 'End' ? el.value.length : caret
+  const at = Math.max(0, Math.min(el.value.length, to))
+  if shift { el.setSelectionRange(Math.min(start, at), Math.max(end, at)) } else { el.setSelectionRange(at, at) }
+}
+
+/** Applies one checked message. Returns true when it did something. */
+export fn applyInput(message: InputMessage, win: Window = window): boolean {
+  const doc = win.document
+  if message.t == 'text' { return insertText(message.s) }
+  if message.t == 'key' {
+    const el = doc.activeElement ?? doc.body
+    const { key, mods } = message
+    if message.a == 'down' {
+      if isEditable(el) and not mods.ctrl and not mods.meta {
+        if key == 'Backspace' { doc.execCommand?.('delete') }
+        else if key == 'Delete' { doc.execCommand?.('forwardDelete') }
+        else if key == 'Enter' and el instanceof HTMLTextAreaElement { insertText('\n') }
+        else if (key == 'ArrowLeft' or key == 'ArrowRight' or key == 'Home' or key == 'End') and (el instanceof HTMLInputElement or el instanceof HTMLTextAreaElement) { moveCaret(el, key, mods.shift) }
+        else if [...key].length == 1 and not mods.alt { insertText(key) }
+      }
+    }
+    el.dispatchEvent(new KeyboardEvent(message.a == 'down' ? 'keydown' : 'keyup', { key, bubbles: true, cancelable: true, composed: true, shiftKey: mods.shift, ctrlKey: mods.ctrl, altKey: mods.alt, metaKey: mods.meta }))
+    return true
+  }
+  const at = toHostPixels(message.x, message.y, viewportBox(win))
+  if message.t == 'wheel' {
+    const scroller = scrollableAbove(doc.elementFromPoint(at.x, at.y))
+    if not scroller { return false }
+    scroller.scrollBy({ left: message.dx, top: message.dy })
+    return true
+  }
+  const id = message.id
+  if message.a == 'down' {
+    const target = doc.elementFromPoint(at.x, at.y)
+    if not target { return false }
+    const scroller = message.kind == 'touch' and not target.closest(NO_SCROLL_START) ? scrollableAbove(target) : null
+    active.set(id, { target, x: at.x, y: at.y, at: Date.now(), moved: false, scroller })
+    if isEditable(target as Element) { (target as HTMLElement).focus() }
+    fire(target, 'pointerdown', pointerInit(at.x, at.y, id, message.kind, 1))
+    fire(target, 'mousedown', pointerInit(at.x, at.y, id, message.kind, 1))
+    return true
+  }
+  const hold = active.get(id)
+  if not hold { return false }
+  # The first target keeps receiving this finger's events, like pointer capture does for a real finger.
+  if message.a == 'move' {
+    const dx = at.x - hold.x, dy = at.y - hold.y
+    if Math.hypot(dx, dy) > TAP_PIXELS { hold.moved = true }
+    if hold.scroller and hold.moved { hold.scroller.scrollBy({ left: -dx, top: -dy }) }
+    hold.x = at.x; hold.y = at.y
+    fire(hold.target, 'pointermove', pointerInit(at.x, at.y, id, message.kind, 1))
+    fire(hold.target, 'mousemove', pointerInit(at.x, at.y, id, message.kind, 1))
+    return true
+  }
+  active.delete(id)
+  if message.a == 'cancel' { fire(hold.target, 'pointercancel', pointerInit(at.x, at.y, id, message.kind, 0)); return true }
+  fire(hold.target, 'pointerup', pointerInit(at.x, at.y, id, message.kind, 0))
+  fire(hold.target, 'mouseup', pointerInit(at.x, at.y, id, message.kind, 0))
+  if not hold.moved and Date.now() - hold.at <= TAP_MS {
+    const now = Date.now()
+    fire(hold.target, 'click', { ...pointerInit(at.x, at.y, id, message.kind, 0), detail: 1 })
+    if lastClick.target == hold.target and now - lastClick.at < 350 { fire(hold.target, 'dblclick', { ...pointerInit(at.x, at.y, id, message.kind, 0), detail: 2 }) }
+    lastClick = { at: now, target: hold.target }
+  }
+  return true
+}
+export const resetHostInput = () => { active.clear(); lastClick = { at: 0, target: null } }
+export { isInput }

@@ -1,0 +1,279 @@
+/**
+ * Markdown for the Markdown to PDF app (roadmap #139).
+ *
+ *   parseMarkdown(text)  -> Block[]      the document as plain data (this is what the PDF writer reads)
+ *   blocksToHtml(blocks) -> string       the on-screen preview
+ *   markdownToHtml(text)                 both chained
+ *
+ * Safety rules that never bend, because the files this opens can come from other people:
+ *  - Raw HTML is never passed through. Every piece of text is escaped when it becomes HTML.
+ *  - Only http:, https:, mailto: and relative URLs become links or images. javascript:, data: and the like
+ *    show as plain text instead.
+ */
+export type Inline =
+  | { type: 'text'; text: string }
+  | { type: 'strong'; children: Inline[] }
+  | { type: 'em'; children: Inline[] }
+  | { type: 'code'; text: string }
+  | { type: 'link'; href: string; children: Inline[] }
+  | { type: 'image'; src: string; alt: string }
+
+export type Align = '' | 'left' | 'center' | 'right'
+
+export type Block =
+  | { type: 'heading'; level: number; inlines: Inline[] }
+  | { type: 'paragraph'; inlines: Inline[] }
+  | { type: 'list'; ordered: boolean; items: Inline[][] }
+  | { type: 'code'; lang: string; text: string }
+  | { type: 'quote'; blocks: Block[] }
+  | { type: 'rule' }
+  | { type: 'table'; head: Inline[][]; rows: Inline[][][]; align: Align[] }
+
+const MAX_DEPTH = 6
+
+/** True for http, https, mailto and relative URLs without characters that could break out of an attribute. */
+export fn isSafeUrl(url: string): boolean {
+  if not url or /[\s"'<>`\\\u0000-\u001f]/.test(url) {
+    return false
+  }
+  if /^[a-z][a-z0-9+.-]*:/i.test(url) {
+    return /^(https?|mailto):/i.test(url)
+  }
+  return not url.startsWith('//')
+}
+
+const isWord = (ch: string | undefined) => ch != undefined and /[A-Za-z0-9]/.test(ch)
+
+/** Inline Markdown: `code`, **bold**, *italic*, _italic_, [text](url), ![alt](url). */
+export fn parseInline(source: string, depth: number = 0): Inline[] {
+  const out: Inline[] = []
+  let text = ''
+  const flush = () => {
+    if text {
+      out.push({ type: 'text', text })
+      text = ''
+    }
+  }
+  let i = 0
+  while i < source.length {
+    const ch = source[i]
+    if ch == '`' {
+      const end = source.indexOf('`', i + 1)
+      if end > i + 1 {
+        flush()
+        out.push({ type: 'code', text: source.slice(i + 1, end) })
+        i = end + 1
+        continue
+      }
+    }
+    if (ch == '[' or (ch == '!' and source[i + 1] == '[')) {
+      const image = ch == '!'
+      const open = image ? i + 1 : i
+      const close = source.indexOf(']', open + 1)
+      if close > 0 and source[close + 1] == '(' {
+        const end = source.indexOf(')', close + 2)
+        if end > 0 {
+          const label = source.slice(open + 1, close)
+          const url = source.slice(close + 2, end)
+          flush()
+          if isSafeUrl(url) {
+            if image {
+              out.push({ type: 'image', src: url, alt: label })
+            } elif depth < MAX_DEPTH {
+              out.push({ type: 'link', href: url, children: parseInline(label, depth + 1) })
+            } else {
+              out.push({ type: 'text', text: label })
+            }
+          } else {
+            # Unsafe or malformed target: keep only the words.
+            out.push({ type: 'text', text: label })
+          }
+          i = end + 1
+          continue
+        }
+      }
+    }
+    if ch == '*' and depth < MAX_DEPTH {
+      const strong = source[i + 1] == '*'
+      const mark = strong ? '**' : '*'
+      const end = source.indexOf(mark, i + mark.length)
+      if end > i + mark.length and source[i + mark.length] != ' ' {
+        flush()
+        const children = parseInline(source.slice(i + mark.length, end), depth + 1)
+        out.push(strong ? { type: 'strong', children } : { type: 'em', children })
+        i = end + mark.length
+        continue
+      }
+    }
+    if ch == '_' and depth < MAX_DEPTH and not isWord(source[i - 1]) {
+      const end = source.indexOf('_', i + 1)
+      if end > i + 1 and source[i + 1] != ' ' and not isWord(source[end + 1]) {
+        flush()
+        out.push({ type: 'em', children: parseInline(source.slice(i + 1, end), depth + 1) })
+        i = end + 1
+        continue
+      }
+    }
+    text += ch
+    i++
+  }
+  flush()
+  return out
+}
+
+const startsBlock = (line: string) => /^(#{1,6} |```|>|\s*[-*] +|\s*\d+\. +)/.test(line) or /^---+\s*$/.test(line)
+const isTableRow = (line: string) => /^\s*\|.*\|\s*$/.test(line)
+const isTableRule = (line: string) => /^\s*\|[\s:|-]+\|\s*$/.test(line) and line.includes('-')
+
+const splitRow = (line: string): string[] => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
+
+const alignOf = (cell: string): Align => {
+  const left = cell.startsWith(':')
+  const right = cell.endsWith(':')
+  return left and right ? 'center' : right ? 'right' : left ? 'left' : ''
+}
+
+/** Markdown text to blocks. Never throws, whatever the input. */
+export fn parseMarkdown(markdown: string, depth: number = 0): Block[] {
+  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const blocks: Block[] = []
+  let i = 0
+  while i < lines.length {
+    const line = lines[i]
+    if not line.trim() {
+      i++
+      continue
+    }
+    const fence = /^```(\S*)\s*$/.exec(line)
+    if fence {
+      const body: string[] = []
+      i++
+      while i < lines.length and not /^```\s*$/.test(lines[i]) {
+        body.push(lines[i++])
+      }
+      i++
+      blocks.push({ type: 'code', lang: fence[1].replace(/[^A-Za-z0-9_+-]/g, ''), text: body.join('\n') })
+      continue
+    }
+    const heading = /^(#{1,6}) +(.*)$/.exec(line)
+    if heading {
+      blocks.push({ type: 'heading', level: heading[1].length, inlines: parseInline(heading[2].trim()) })
+      i++
+      continue
+    }
+    if /^---+\s*$/.test(line) {
+      blocks.push({ type: 'rule' })
+      i++
+      continue
+    }
+    if line.startsWith('>') {
+      const body: string[] = []
+      while i < lines.length and lines[i].startsWith('>') {
+        body.push(lines[i++].replace(/^> ?/, ''))
+      }
+      blocks.push({ type: 'quote', blocks: depth < MAX_DEPTH ? parseMarkdown(body.join('\n'), depth + 1) : [] })
+      continue
+    }
+    const bullet = /^\s*[-*] +/
+    const numbered = /^\s*\d+\. +/
+    if bullet.test(line) or numbered.test(line) {
+      const ordered = numbered.test(line)
+      const marker = ordered ? numbered : bullet
+      const items: Inline[][] = []
+      while i < lines.length and marker.test(lines[i]) {
+        items.push(parseInline(lines[i++].replace(marker, '').trim()))
+      }
+      blocks.push({ type: 'list', ordered, items })
+      continue
+    }
+    if isTableRow(line) and i + 1 < lines.length and isTableRule(lines[i + 1]) {
+      const head = splitRow(line)
+      const align = splitRow(lines[i + 1]).map(alignOf)
+      i += 2
+      const rows: Inline[][][] = []
+      while i < lines.length and isTableRow(lines[i]) {
+        rows.push(splitRow(lines[i++]).map(cell => parseInline(cell)))
+      }
+      blocks.push({ type: 'table', head: head.map(cell => parseInline(cell)), rows, align })
+      continue
+    }
+    const paragraph: string[] = []
+    while i < lines.length and lines[i].trim() and (paragraph.length == 0 or not startsBlock(lines[i])) {
+      paragraph.push(lines[i++].trim())
+    }
+    if paragraph.length == 0 {
+      i++
+      continue
+    }
+    blocks.push({ type: 'paragraph', inlines: parseInline(paragraph.join(' ')) })
+  }
+  return blocks
+}
+
+/**
+ * Replace every image with a plain-text stand-in. The preview uses this so that opening a file never makes the
+ * device fetch a picture from someone else's server (that would tell them you opened it).
+ */
+export fn stripImages(blocks: Block[]): Block[] {
+  const inlines = (nodes: Inline[]): Inline[] => nodes.map((node: Inline): Inline => {
+    switch node.type {
+      case 'image': return { type: 'text', text: `[image: ${node.alt || 'picture'}]` }
+      case 'strong': return { type: 'strong', children: inlines(node.children) }
+      case 'em': return { type: 'em', children: inlines(node.children) }
+      case 'link': return { type: 'link', href: node.href, children: inlines(node.children) }
+      default: return node
+    }
+  })
+  return blocks.map((block: Block): Block => {
+    switch block.type {
+      case 'heading': return { ...block, inlines: inlines(block.inlines) }
+      case 'paragraph': return { ...block, inlines: inlines(block.inlines) }
+      case 'list': return { ...block, items: block.items.map(inlines) }
+      case 'quote': return { type: 'quote', blocks: stripImages(block.blocks) }
+      case 'table': return { ...block, head: block.head.map(inlines), rows: block.rows.map((row: Inline[][]) => row.map(inlines)) }
+      default: return block
+    }
+  })
+}
+
+export const escapeHtml = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+fn inlineHtml(nodes: Inline[]): string {
+  return nodes.map((node: Inline): string => {
+    switch node.type {
+      case 'text': return escapeHtml(node.text)
+      case 'code': return `<code>${escapeHtml(node.text)}</code>`
+      case 'strong': return `<strong>${inlineHtml(node.children)}</strong>`
+      case 'em': return `<em>${inlineHtml(node.children)}</em>`
+      case 'link': return `<a href="${escapeHtml(node.href)}">${inlineHtml(node.children)}</a>`
+      case 'image': return `<img src="${escapeHtml(node.src)}" alt="${escapeHtml(node.alt)}">`
+    }
+  }).join('')
+}
+
+/** Blocks to an HTML string. Safe to put in the preview: all text is escaped and links are pre-checked. */
+export fn blocksToHtml(blocks: Block[]): string {
+  return blocks.map((block: Block): string => {
+    switch block.type {
+      case 'heading': return `<h${block.level}>${inlineHtml(block.inlines)}</h${block.level}>`
+      case 'paragraph': return `<p>${inlineHtml(block.inlines)}</p>`
+      case 'rule': return '<hr>'
+      case 'quote': return `<blockquote>${blocksToHtml(block.blocks)}</blockquote>`
+      case 'list': {
+        const tag = block.ordered ? 'ol' : 'ul'
+        return `<${tag}>${block.items.map((item: Inline[]) => `<li>${inlineHtml(item)}</li>`).join('')}</${tag}>`
+      }
+      case 'code': return `<pre><code${block.lang ? ` class="language-${escapeHtml(block.lang)}"` : ''}>${escapeHtml(block.text)}\n</code></pre>`
+      case 'table': {
+        const head = block.head.map((cell: Inline[]) => `<th>${inlineHtml(cell)}</th>`).join('')
+        const body = block.rows.map((row: Inline[][]) => `<tr>${row.map((cell: Inline[]) => `<td>${inlineHtml(cell)}</td>`).join('')}</tr>`).join('')
+        return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`
+      }
+    }
+  }).join('\n')
+}
+
+export fn markdownToHtml(markdown: string): string {
+  return blocksToHtml(parseMarkdown(markdown))
+}

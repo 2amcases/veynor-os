@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  FILTER_OPS, MAX_CELL, MAX_COLUMNS, TITLE_COLUMN, addColumn, addRow, cellOf, columnName, columnsOf, isDatabase, makeDatabase, moveColumn, needsValue, removeColumn, renameColumn, rowsOf, setCell,
+  setFilters, setSort, unmakeDatabase,
+} from '../src/kernel/databases'
+import { childrenOf, deletePage, newBlock, type Page } from '../src/kernel/pages'
+
+# Invented data only.
+const base = (): Page[] => [{ id: 'db', parentId: null, order: 0, title: 'Books', blocks: [newBlock('text', 'my reading', 'b1')], updated: 100, rev: 1 }]
+const withTable = (): Page[] => makeDatabase(base(), 'db', 200)
+const col = (pages: Page[], i: number): string => columnsOf(pages.find(p => p.id == 'db'))[i].id
+
+test('a page becomes a database once, keeps its text, and can go back to a normal page', () => {
+  const pages = base()
+  assert.equal(isDatabase(pages[0]), false)
+  const table = makeDatabase(pages, 'db', 200)
+  assert.equal(isDatabase(table[0]), true)
+  assert.deepEqual(table[0].database, { columns: [], filters: [], sort: null })
+  assert.equal(table[0].blocks[0].text, 'my reading')
+  assert.deepEqual([table[0].updated, table[0].rev], [200, 2])
+  assert.equal(makeDatabase(table, 'db'), table, 'already a database: nothing changes')
+  assert.equal(makeDatabase(pages, 'nope'), pages)
+  assert.equal(pages[0].database, undefined, 'the old list is not changed')
+  const row = addRow(table, 'db', 'Dune', 300)
+  const normal = unmakeDatabase(row, 'db', 400)
+  assert.equal(isDatabase(normal[0]), false)
+  assert.deepEqual(childrenOf(normal, 'db').map(p => p.title), ['Dune'], 'rows stay as sub-pages')
+  assert.equal(unmakeDatabase(pages, 'db'), pages)
+})
+
+test('columns are added with a name or a default, and renamed, moved and capped', () => {
+  let t = withTable()
+  t = addColumn(t, 'db', 'Author', 300)
+  t = addColumn(t, 'db', '   ', 300)
+  t = addColumn(t, 'db', 'x'.repeat(100), 300)
+  const cols = columnsOf(t[0])
+  assert.deepEqual(cols.map(c => c.name), ['Author', 'Column 2', 'x'.repeat(40)])
+  assert.deepEqual(cols.map(c => c.type), ['text', 'text', 'text'])
+  assert.equal(new Set(cols.map(c => c.id)).size, 3)
+  const renamed = renameColumn(t, 'db', cols[0].id, '  Writer ', 400)
+  assert.equal(columnsOf(renamed[0])[0].name, 'Writer')
+  assert.equal(renameColumn(t, 'db', cols[0].id, '   '), t, 'a blank name is refused')
+  assert.equal(renameColumn(t, 'db', 'nope', 'x'), t)
+  assert.equal(renameColumn(t, 'db', cols[0].id, 'Author'), t, 'same name: nothing changes')
+  const moved = moveColumn(t, 'db', cols[2].id, 0, 500)
+  assert.deepEqual(columnsOf(moved[0]).map(c => c.id), [cols[2].id, cols[0].id, cols[1].id])
+  assert.equal(moveColumn(t, 'db', cols[0].id, 0), t, 'moving to where it already is changes nothing')
+  assert.equal(moveColumn(t, 'db', 'nope', 0), t)
+  let full = withTable()
+  for i in [...Array(MAX_COLUMNS + 5).keys()] {
+    full = addColumn(full, 'db', `c${i}`)
+  }
+  assert.equal(columnsOf(full[0]).length, MAX_COLUMNS)
+  assert.equal(addColumn(base(), 'db', 'x').length, 1)
+  assert.deepEqual(base()[0].database, undefined, 'a normal page gets no columns')
+})
+
+test('rows are sub-pages in the order added, and cells only exist for real columns', () => {
+  let t = addColumn(withTable(), 'db', 'Author', 300)
+  const author = col(t, 0)
+  t = addRow(t, 'db', 'Dune', 310)
+  t = addRow(t, 'db', 'Emma', 320)
+  const [dune, emma] = rowsOf(t, 'db')
+  assert.deepEqual([dune.title, emma.title], ['Dune', 'Emma'])
+  assert.deepEqual([dune.parentId, dune.order, emma.order], ['db', 0, 1])
+  const filled = setCell(t, dune.id, author, 'Herbert', 400)
+  assert.equal(cellOf(filled.find(p => p.id == dune.id)!, author), 'Herbert')
+  assert.equal(cellOf(filled.find(p => p.id == emma.id)!, author), '')
+  assert.equal(setCell(t, dune.id, 'ghost', 'x'), t, 'no such column: nothing is stored')
+  assert.equal(setCell(t, 'nope', author, 'x'), t)
+  assert.equal(setCell(filled, dune.id, author, 'Herbert'), filled, 'same text: nothing changes')
+  const cleared = setCell(filled, dune.id, author, '', 500)
+  assert.equal('cells' in cleared.find(p => p.id == dune.id)! and author in cleared.find(p => p.id == dune.id)!.cells!, false, 'an empty cell is not stored')
+  const titled = setCell(t, dune.id, TITLE_COLUMN, '  Dune Messiah ', 600)
+  assert.equal(titled.find(p => p.id == dune.id)!.title, 'Dune Messiah')
+  assert.equal(setCell(t, dune.id, author, 'x'.repeat(MAX_CELL + 50)).find(p => p.id == dune.id)!.cells![author].length, MAX_CELL)
+  assert.equal(addRow(base(), 'db', 'x').length, 1, 'a normal page cannot get rows')
+  assert.equal(setCell(base(), 'db', TITLE_COLUMN, 'x').length, 1)
+})
+
+test('removing a column removes its text, its filters and its sort, and leaves other columns alone', () => {
+  let t = addColumn(addColumn(withTable(), 'db', 'Author', 300), 'db', 'Year', 300)
+  const [author, year] = [col(t, 0), col(t, 1)]
+  t = addRow(t, 'db', 'Dune', 310)
+  const row = rowsOf(t, 'db')[0].id
+  t = setCell(setCell(t, row, author, 'Herbert', 320), row, year, '1965', 330)
+  t = setFilters(t, 'db', [{ columnId: author, op: 'filled', value: '' }, { columnId: year, op: 'contains', value: '19' }], 340)
+  t = setSort(t, 'db', { columnId: author, dir: 'asc' }, 350)
+  const after = removeColumn(t, 'db', author, 400)
+  assert.deepEqual(columnsOf(after[0]).map(c => c.name), ['Year'])
+  assert.deepEqual(after[0].database!.filters.map(f => f.columnId), [year])
+  assert.equal(after[0].database!.sort, null)
+  const rowAfter = after.find(p => p.id == row)!
+  assert.deepEqual(rowAfter.cells, { [year]: '1965' })
+  assert.equal(removeColumn(t, 'db', 'nope'), t)
+  assert.equal(t.find(p => p.id == row)!.cells![author], 'Herbert', 'the old list is not changed')
+})
+
+test('filters need every condition to match, and understand contains, is, empty and filled', () => {
+  let t = addColumn(withTable(), 'db', 'Author', 300)
+  const author = col(t, 0)
+  for pair in [['Dune', 'Herbert'], ['Emma', 'Austen'], ['Persuasion', 'Austen'], ['Untitled', '']] {
+    const [title, who] = pair
+    t = addRow(t, 'db', title, 310)
+    const id = rowsOf(t, 'db').at(-1)!.id
+    t = setCell(t, id, author, who, 320)
+  }
+  const show = (filters: any[]) => rowsOf(setFilters(t, 'db', filters, 400), 'db').map(r => r.title)
+  assert.deepEqual(show([]), ['Dune', 'Emma', 'Persuasion', 'Untitled'])
+  assert.deepEqual(show([{ columnId: author, op: 'contains', value: 'AUST' }]), ['Emma', 'Persuasion'])
+  assert.deepEqual(show([{ columnId: author, op: 'is', value: 'austen' }]), ['Emma', 'Persuasion'])
+  assert.deepEqual(show([{ columnId: author, op: 'is', value: 'aust' }]), [])
+  assert.deepEqual(show([{ columnId: author, op: 'empty', value: '' }]), ['Untitled'])
+  assert.deepEqual(show([{ columnId: author, op: 'filled', value: '' }]), ['Dune', 'Emma', 'Persuasion'])
+  assert.deepEqual(show([{ columnId: author, op: 'filled', value: '' }, { columnId: TITLE_COLUMN, op: 'contains', value: 'per' }]), ['Persuasion'], 'all filters must match')
+  assert.deepEqual(show([{ columnId: author, op: 'contains', value: '' }]), ['Dune', 'Emma', 'Persuasion', 'Untitled'], 'a blank contains matches everything')
+  assert.deepEqual(setFilters(t, 'db', [{ columnId: 'ghost', op: 'filled', value: '' }, { columnId: author, op: 'bad' as any, value: '' }], 400)[0].database!.filters, [], 'filters on unknown columns or unknown kinds are dropped')
+  assert.equal(setFilters(t, 'db', [], 500), t, 'same filters: nothing changes')
+  assert.equal(setFilters(base(), 'db', []).length, 1)
+})
+
+test('sorting is A to Z or Z to A, ignores case, reads numbers as numbers, and always puts empty last', () => {
+  let t = addColumn(withTable(), 'db', 'Year', 300)
+  const year = col(t, 0)
+  for pair in [['banana', '10'], ['Apple', '9'], ['cherry', ''], ['avocado', '100']] {
+    const [title, y] = pair
+    t = addRow(t, 'db', title, 310)
+    const id = rowsOf(t, 'db').at(-1)!.id
+    t = setCell(t, id, year, y, 320)
+  }
+  const order = (sort: any) => rowsOf(setSort(t, 'db', sort, 400), 'db').map(r => r.title)
+  assert.deepEqual(order(null), ['banana', 'Apple', 'cherry', 'avocado'], 'no sort: the order they were added')
+  assert.deepEqual(order({ columnId: TITLE_COLUMN, dir: 'asc' }), ['Apple', 'avocado', 'banana', 'cherry'])
+  assert.deepEqual(order({ columnId: TITLE_COLUMN, dir: 'desc' }), ['cherry', 'banana', 'avocado', 'Apple'])
+  assert.deepEqual(order({ columnId: year, dir: 'asc' }), ['Apple', 'banana', 'avocado', 'cherry'], '9, 10, 100, then the empty one')
+  assert.deepEqual(order({ columnId: year, dir: 'desc' }), ['avocado', 'banana', 'Apple', 'cherry'], 'empty is still last')
+  assert.equal(setSort(t, 'db', { columnId: 'ghost', dir: 'asc' }, 400)[0].database!.sort, null)
+  assert.equal(setSort(t, 'db', null, 400), t)
+  assert.equal(setSort(base(), 'db', null).length, 1)
+})
+
+test('rows in the bin and rows of a binned database are never shown', () => {
+  let t = addRow(addRow(withTable(), 'db', 'One', 300), 'db', 'Two', 310)
+  const one = rowsOf(t, 'db')[0].id
+  assert.deepEqual(rowsOf(deletePage(t, one, 400), 'db').map(r => r.title), ['Two'])
+  assert.deepEqual(rowsOf(deletePage(t, 'db', 400), 'db'), [])
+  assert.deepEqual(rowsOf(t, 'nope'), [])
+  assert.deepEqual(rowsOf(base(), 'db'), [], 'a normal page has no table rows')
+  assert.equal(setCell(deletePage(t, 'db', 400), one, TITLE_COLUMN, 'x', 500).find(p => p.id == one)!.title, 'One', 'cannot edit a binned row')
+})
+
+test('the screen words: every filter kind has a label, value boxes only where a value is needed, and column names are found', () => {
+  assert.deepEqual(FILTER_OPS.map(o => o.op), ['contains', 'is', 'empty', 'filled'])
+  assert.equal(FILTER_OPS.every(o => o.label.length > 3), true)
+  assert.deepEqual(['contains', 'is', 'empty', 'filled'].map(op => needsValue(op as any)), [true, true, false, false])
+  const t = addColumn(withTable(), 'db', 'Author', 300)
+  assert.equal(columnName(t[0], TITLE_COLUMN), 'Name')
+  assert.equal(columnName(t[0], col(t, 0)), 'Author')
+  assert.equal(columnName(t[0], 'gone'), 'Missing column')
+  assert.equal(columnName(undefined, 'x'), 'Missing column')
+})

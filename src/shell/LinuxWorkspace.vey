@@ -1,0 +1,142 @@
+import { useEffect, useState } from 'react'
+import { adoptDeviceKey, DEFAULT_PASSCODE, restorePasscodeVault, unlockWithDeviceKey } from '../kernel/security'
+import { commands, getApp, getAppOwner, setAppRouter, system } from '../kernel/system'
+import { linuxOpenMessage, parseLinuxTool } from '../kernel/linuxDesktop'
+import { deliverPose } from '../kernel/gestureSdk'
+import { setNativeApps, type NativeApp } from '../kernel/linuxApps'
+import { AppHost } from './Chrome'
+
+# On the Linux desktop each Veynor tool is its own native window. XFCE owns the
+# menu, dock, tray and window controls, so this shell draws no home screen,
+# taskbar or inner windows. The host loads /#tool=<app id> per window and
+# /#tool=launcher for the dock V (Smart Search).
+const bridge = typeof window == 'undefined' ? undefined : (window as Window & { webkit?: { messageHandlers?: {
+  veynorDesktop?: { postMessage(action: string): void }
+} } }).webkit?.messageHandlers?.veynorDesktop
+
+export const hasLinuxDesktop = Boolean(bridge)
+
+# Send a message to the Linux host (desktop windows, gestures). No-op off Linux.
+export fn postDesktop(message: string) {
+  bridge?.postMessage(message)
+}
+
+# The Linux login is the lock. The host hands this origin a private device key
+# (a file only the Linux user can read) that holds the encrypted vault, so the
+# Veynor passcode screen never appears on this desktop.
+# Native Linux apps the host found (desktop entries the menu shows), for Smart Search.
+if hasLinuxDesktop {
+  const list = (window as Window & { __veynorNativeApps?: NativeApp[] }).__veynorNativeApps
+  setNativeApps(Array.isArray(list) ? list.slice(0, 400) : [], id => bridge?.postMessage('native:' + id))
+}
+
+const deviceKey = hasLinuxDesktop ? (window as Window & { __veynorDeviceKey?: string }).__veynorDeviceKey : undefined
+
+export fn useLinuxAutoUnlock(ready: boolean, locked: boolean) {
+  useEffect(() => {
+    if not ready or not deviceKey { return }
+    if current?.tool == RESTORE and not locked { return }   # rolling back: never re-adopt the device key
+    if locked {
+      void unlockWithDeviceKey(deviceKey).then(result => {
+        if result == 'opened' { commands.unlock() }
+      })
+    } else {
+      # Unlocked with the old passcode (one last time): move the vault to the device key.
+      void adoptDeviceKey(deviceKey)
+    }
+  }, [ready, locked])
+}
+
+const current = hasLinuxDesktop ? parseLinuxTool(location.hash.slice(1)) : null
+
+# The always-on-top gesture hint window: it runs the desktop gesture engine and shows its state.
+export const isGestureHud = current?.tool == 'gesture-hud'
+
+const RESTORE = 'restore-passcode'
+
+# Used by the guest rollback script before it puts an older build back.
+fn RestorePasscode() {
+  const [code, setCode] = useState('')
+  const [msg, setMsg] = useState('Checking…')
+  const [ask, setAsk] = useState(false)
+  const done = () => {
+    setMsg('Notes vault switched back to your Veynor passcode. Rollback continues.')
+    bridge?.postMessage('passcode-restored')
+  }
+  useEffect(() => {
+    void restorePasscodeVault(DEFAULT_PASSCODE).then(ok => {
+      if ok { done() } else { setAsk(true); setMsg('Enter your Veynor passcode so the older build can open your notes.') }
+    })
+  }, [])
+  const submit = async () => {
+    if await restorePasscodeVault(code) { setAsk(false); done() }
+    else { setCode(''); setMsg('That passcode did not match. Try again.') }
+  }
+  return <div className="linux-tool linux-launcher"><div className="linux-restore">
+    <h2>Roll back Veynor</h2>
+    <p>{msg}</p>
+    {ask and <form onSubmit={e => { e.preventDefault(); void submit() }}>
+      <input className="field" type="password" inputMode="numeric" autoComplete="current-password" aria-label="Veynor passcode" value={code} onChange={e => setCode(e.target.value)} autoFocus />
+      <button className="btn" type="submit">Switch back</button>
+    </form>}
+  </div></div>
+}
+
+export fn LinuxToolShell() {
+  const tool = current?.tool ?? 'launcher'
+  if tool == RESTORE { return <RestorePasscode /> }
+  const app = tool == 'launcher' ? undefined : getApp(tool)
+  # An embedded tool (Clock in To-do) shows its parent app opened on that tool.
+  const owner = app ? getAppOwner(tool) : tool
+  const win = system.use(s => s.windows.find(w => w.appId == owner))
+  const searchOpen = system.use(s => s.searchOpen)
+  useEffect(() => {
+    if tool != 'launcher' { return }
+    const visible = () => bridge?.postMessage('search-visible')
+    window.addEventListener('veynor-search-visible', visible)
+    return () => window.removeEventListener('veynor-search-visible', visible)
+  }, [tool])
+  useEffect(() => {
+    # Every other app opens in its own native window.
+    setAppRouter((appId, target) => {
+      if appId == owner { return false }
+      bridge?.postMessage(linuxOpenMessage(appId, target))
+      return true
+    })
+    if tool == 'launcher' { commands.toggleSearch(true) }
+    elif app { commands.openApp(tool, current?.target) }
+    return () => setAppRouter(null)
+  }, [])
+  useEffect(() => {
+    document.title = tool == 'launcher' ? 'Smart Search' : tool == 'gesture-lab' ? 'Gesture Control' : app?.name ?? 'Veynor'
+  }, [app, tool])
+  # App gestures: the host sends a held free pose only to the focused window, so this app is in front.
+  useEffect(() => {
+    const onPose = (e: Event) => {
+      const pose = (e as CustomEvent<{ pose?: unknown }>).detail?.pose
+      if typeof pose == 'string' { deliverPose({ pose, focusedAppId: owner, paused: system.get().locked }) }
+    }
+    window.addEventListener('veynor-app-pose', onPose)
+    return () => window.removeEventListener('veynor-app-pose', onPose)
+  }, [owner])
+  # Closing the tool (or dismissing the launcher's search) closes the native window.
+  const opened = Boolean(win)
+  useEffect(() => {
+    if app and not opened and system.get().windows.length == 0 and wasOpened { bridge?.postMessage('close') }
+    if opened { wasOpened = true }
+  }, [opened])
+  useEffect(() => {
+    if tool == 'launcher' and not searchOpen and wasSearching { bridge?.postMessage('close') }
+    if searchOpen { wasSearching = true }
+  }, [searchOpen])
+  if tool == 'launcher' {
+    return <div className="linux-tool linux-launcher" />
+  }
+  if not app {
+    return <div className="linux-tool linux-missing">This Veynor tool is not installed.</div>
+  }
+  return <div className="linux-tool">{win and <AppHost appId={win.appId} windowId={win.id} />}</div>
+}
+
+let wasOpened = false
+let wasSearching = false

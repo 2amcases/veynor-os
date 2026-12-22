@@ -1,0 +1,129 @@
+import { useEffect, useState } from 'react'
+import { commands } from '../kernel/system'
+import { useBattery, useOnline } from '../kernel/platform'
+import { activeMode, DURATIONS, focus, isFocusOn, turnFocusOff, turnFocusOn } from '../kernel/focus'
+import { sheetControls, sheets } from '../kernel/homeScreen'
+import { device, hostHas, MIN_BRIGHTNESS, refreshDevice, setBrightness, setVolume, toggleMute, toggleSwitch } from '../kernel/quickControls'
+import { connect, disconnect, vpn, vpnSupported } from '../kernel/vpn'
+import { antiSpy, setAntiSpy } from '../kernel/antiSpy'
+import { Icon } from './icons'
+import { SOSButton } from './SOS'
+
+const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
+# Pull down from the top edge, anywhere. Top to bottom: VPN, Wi-Fi and Bluetooth tiles; brightness and sound; then Focus
+# (one tap on a mode turns it on, tap it again to turn it off). SOS is tucked at the bottom. Customizing the home screen is
+# a long press on the home screen, not a button here.
+export default fn ControlSheet() {
+  const open = sheets.use(s => s.controls)
+  const state = focus.use(s => s)
+  const dev = device.use(s => s)
+  const tunnel = vpn.use(s => s)
+  const spy = antiSpy.use(s => s)
+  const battery = useBattery()
+  const online = useOnline()
+  const [minutes, setMinutes] = useState<number | null>(null)
+  const [note, setNote] = useState('')
+  useEffect(() => {
+    if open {
+      setNote('')
+      void refreshDevice()
+    }
+  }, [open])
+  if not open {
+    return null
+  }
+  const on = isFocusOn(state)
+  const mode = activeMode(state)
+  const wifiHost = hostHas('wifi')
+  const btHost = hostHas('bluetooth')
+  const canVpn = vpnSupported()
+  const vpnLive = tunnel.status.state == 'on' or tunnel.status.state == 'connecting'
+  const profile = tunnel.profiles.find(p => p.id == tunnel.status.profileId) ?? tunnel.profiles[0]
+  const openSettings = (tool: string, id: string) => {
+    sheetControls.closeControls()
+    commands.openApp('settings', { id, tool })
+  }
+  const tapVpn = () => {
+    setNote('')
+    if not profile { return openSettings('vpn', 'VPN') }
+    if not canVpn { return setNote('VPN connections need a supported native host. Your profile is saved.') }
+    void (vpnLive ? disconnect() : connect(profile.id))
+  }
+  const tapWifi = () => {
+    setNote('')
+    if wifiHost { void toggleSwitch('wifi') } else { setNote('Change Wi-Fi in your device settings. This browser cannot switch the radio.') }
+  }
+  const tapBluetooth = () => {
+    setNote('')
+    if btHost { void toggleSwitch('bluetooth') } else { openSettings('main', 'Bluetooth') }
+  }
+  const wifiOn = wifiHost and dev.wifi == true
+  return (<div className="sheet-scrim top" onClick={sheetControls.closeControls}>
+    <div className="sheet top" role="dialog" aria-modal="true" aria-label="Control panel" onKeyDown={e => { if e.key == 'Escape' { sheetControls.closeControls() } }} onClick={e => e.stopPropagation()} onPointerDown={e => e.stopPropagation()}>
+      <div className="sheet-head"><h2>Control</h2><button autoFocus className="sheet-done" onClick={sheetControls.closeControls}>Done</button></div>
+      <div className="control-status">
+        <span><Icon name={battery?.charging ? 'bolt' : 'clock'} size={15} weight={2} />{battery ? `${Math.round(battery.level * 100)}%${battery.charging ? ' charging' : ''}` : 'Battery n/a'}</span>
+      </div>
+      <div className="tile-row" role="group" aria-label="Connections">
+        <button className={`tile ${tunnel.status.state == 'on' ? 'on' : ''}`} aria-pressed={tunnel.status.state == 'on'} onClick={tapVpn}>
+          <Icon name="shield" size={22} /><span className="tile-name">VPN</span>
+          <span className="tile-sub">{tunnel.status.state == 'on' ? 'On' : tunnel.status.state == 'connecting' ? 'Connecting…' : tunnel.status.state == 'error' ? 'Problem' : profile ? (canVpn ? 'Off' : 'Saved') : 'Set up'}</span>
+        </button>
+        <button className={`tile ${wifiOn ? 'on' : ''}`} aria-pressed={wifiHost ? wifiOn : undefined} onClick={tapWifi}>
+          <Icon name="wifi" size={22} /><span className="tile-name">Wi-Fi</span>
+          <span className="tile-sub">{wifiHost ? (dev.wifi ? 'On' : 'Off') : 'Device settings'}</span>
+        </button>
+        <button className={`tile ${btHost and dev.bluetooth ? 'on' : ''}`} aria-pressed={btHost ? dev.bluetooth == true : undefined} onClick={tapBluetooth}>
+          <Icon name="bluetooth" size={22} /><span className="tile-name">Bluetooth</span>
+          <span className="tile-sub">{btHost ? (dev.bluetooth ? 'On' : 'Off') : 'Devices'}</span>
+        </button>
+      </div>
+      <div className="tile-row single" role="group" aria-label="Privacy">
+        <button className={`tile wide ${spy.on ? 'on' : ''}`} aria-pressed={spy.on} onClick={() => void setAntiSpy(not spy.on)}>
+          <Icon name="eyeoff" size={22} /><span className="tile-name">Anti-spy</span>
+          <span className="tile-sub">{spy.on ? `Camera and microphone blocked${spy.hostCut ? ' by the device' : ' (software)'}` : 'Camera and microphone allowed'}</span>
+        </button>
+      </div>
+      <div className="tile-row single" role="group" aria-label="Second screen">
+        <button className="tile wide" onClick={() => { sheetControls.closeControls(); commands.openApp('second-screen') }}>
+          <Icon name="screen-recorder" size={22} /><span className="tile-name">Second Screen</span>
+          <span className="tile-sub">Use another Veynor device as a second screen, or share this one</span>
+        </button>
+      </div>
+      <div className="tile-row single" role="group" aria-label="Lock">
+        <button className="tile wide" onClick={() => { sheetControls.closeControls(); commands.lock() }}>
+          <Icon name="lock" size={22} /><span className="tile-name">Lock</span>
+          <span className="tile-sub">Lock now (on a computer: Alt+L; Alt+H goes home)</span>
+        </button>
+      </div>
+      {spy.on and <p className="control-note" role="status">{spy.camera + spy.microphone == 0 ? 'No app has tried to use them.' : `Stopped ${spy.camera} camera and ${spy.microphone} microphone ${spy.camera + spy.microphone == 1 ? 'try' : 'tries'}.`} {spy.hostCut ? '' : 'This blocks every app in Veynor OS. Only the hardware shutters and mic switch stop a bug in the software.'}</p>}
+      {not wifiHost and <p className="control-note">{online ? 'Internet connected.' : 'No internet connection.'} Wi-Fi and Bluetooth power are managed in device settings. Brightness and sound control Veynor.</p>}
+      {note and <p className="control-note" role="status">{note}</p>}
+      <div className="slider-group">
+        <label className="slider-row"><Icon name="sun" size={20} /><span className="sr-only">Brightness</span>
+          <input type="range" min={MIN_BRIGHTNESS * 100} max={100} step={1} value={Math.round(dev.brightness * 100)} aria-label="Brightness" onChange={e => setBrightness(Number(e.target.value) / 100)} />
+        </label>
+        <div className="slider-row">
+          <button className="slider-icon" aria-label={dev.muted ? 'Unmute' : 'Mute'} aria-pressed={dev.muted} onClick={toggleMute}><Icon name={dev.muted or dev.volume == 0 ? 'speaker-off' : 'speaker'} size={20} /></button>
+          <input type="range" min={0} max={100} step={1} value={dev.muted ? 0 : Math.round(dev.volume * 100)} aria-label="Sound" onChange={e => setVolume(Number(e.target.value) / 100)} />
+        </div>
+      </div>
+      <p className="sheet-label">Focus</p>
+      <div className="mode-grid" role="group" aria-label="Focus modes">{state.modes.map(m => {
+        const active = on and state.mode == m.id
+        return (<button key={m.id} className={`mode-tile ${active ? 'on' : ''}`} aria-pressed={active} onClick={() => active ? turnFocusOff() : turnFocusOn({ mode: m.id, minutes })}>
+          <span className="mode-name">{m.name}</span>
+          <span className="mode-status">{active ? (state.until ? `Until ${clock(state.until)}` : 'On') : m.status}</span>
+        </button>)
+      })}</div>
+      {on
+        ? <p className="control-note" role="status">Focus on: {state.status}. {mode.people.length} {mode.people.length == 1 ? 'person' : 'people'} and {mode.apps.length} {mode.apps.length == 1 ? 'app' : 'apps'} can still reach you.</p>
+        : <div className="duration-row" role="group" aria-label="How long">{DURATIONS.map(d => <button key={d.label} className={`duration-chip ${minutes == d.minutes ? 'on' : ''}`} onClick={() => setMinutes(d.minutes)}>{d.minutes == null ? 'Until off' : d.label.replace(' minutes', ' min').replace(' hours', ' hr').replace(' hour', ' hr')}</button>)}</div>}
+      <div className="sheet-group">
+        <button className="sheet-row" onClick={() => openSettings('focus', 'Focus')}><span>Focus settings: people and apps</span><Icon name="chevron" size={16} /></button>
+      </div>
+      <div className="sheet-sos"><SOSButton /><span className="muted small">Emergency SOS is also on the lock screen.</span></div>
+    </div>
+  </div>)
+}

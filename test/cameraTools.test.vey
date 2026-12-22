@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  cameraLibrary, clamp, clampZoom, clipFileName, createAlbum, deleteAlbum, digitalCrop, extensionForMime, filterItems, formatDuration,
+  kindOf, photoFileName, pickVideoMime, pruneLibrary, rangeOf, resolutionById, supportsFocusPoint, supportsTorch, timerSteps,
+  toggleFavorite, toggleInAlbum, albumsContaining, DIGITAL_ZOOM_MAX, zoomStops, zoomLabel, nextTimer, modeFromPosition, latestOf, resolutionShort,
+} from '../src/kernel/cameraTools.vey'
+
+# All values here are invented; no camera, network or storage is touched.
+const reset = () => cameraLibrary.set({ favorites: [], albums: [] })
+
+test('capability ranges are used only when the camera really offers a range', () => {
+  assert.deepEqual(rangeOf({ zoom: { min: 1, max: 5, step: 0.1 } }, 'zoom'), { min: 1, max: 5, step: 0.1 })
+  assert.equal(rangeOf({ zoom: { min: 2, max: 2, step: 1 } }, 'zoom'), null)
+  assert.equal(rangeOf({}, 'zoom'), null)
+  assert.equal(rangeOf(null, 'zoom'), null)
+  assert.equal(rangeOf({ zoom: { min: 'a', max: 5 } }, 'zoom'), null)
+  assert.equal(rangeOf({ exposureCompensation: { min: -2, max: 2 } }, 'exposureCompensation').step, 0.04)
+})
+
+test('torch and focus-point support are never assumed', () => {
+  assert.equal(supportsTorch({ torch: true }), true)
+  assert.equal(supportsTorch({ torch: false }), false)
+  assert.equal(supportsTorch(undefined), false)
+  assert.equal(supportsFocusPoint({}, []), false)
+  assert.equal(supportsFocusPoint({}, ['pointsOfInterest']), true)
+  assert.equal(supportsFocusPoint({ focusMode: ['continuous', 'single-shot'] }, []), true)
+})
+
+test('zoom stays inside the hardware range, or 1x to the digital limit without one', () => {
+  const hw = { min: 1, max: 3, step: 0.1 }
+  assert.equal(clampZoom(0.2, hw), 1)
+  assert.equal(clampZoom(9, hw), 3)
+  assert.equal(clampZoom(2.5, hw), 2.5)
+  assert.equal(clampZoom(9, null), DIGITAL_ZOOM_MAX)
+  assert.equal(clampZoom(0, null), 1)
+  assert.equal(clamp(NaN, 1, 4), 1)
+})
+
+test('digital zoom crops the centre so a photo matches the preview', () => {
+  assert.deepEqual(digitalCrop(1000, 500, 1), { sx: 0, sy: 0, sw: 1000, sh: 500 })
+  assert.deepEqual(digitalCrop(1000, 500, 2), { sx: 250, sy: 125, sw: 500, sh: 250 })
+  assert.equal(digitalCrop(1000, 500, 99).sw, 250)
+})
+
+test('self-timer counts down whole seconds and formats clip time', () => {
+  assert.deepEqual(timerSteps(3), [3, 2, 1])
+  assert.deepEqual(timerSteps(0), [])
+  assert.deepEqual(timerSteps(-4), [])
+  assert.equal(formatDuration(0), '0:00')
+  assert.equal(formatDuration(9_400), '0:09')
+  assert.equal(formatDuration(65_000), '1:05')
+  assert.equal(formatDuration(NaN), '0:00')
+})
+
+test('recording format is the first one the browser supports, else the browser default', () => {
+  assert.equal(pickVideoMime(type => type == 'video/webm'), 'video/webm')
+  assert.equal(pickVideoMime(() => true), 'video/webm;codecs=vp9,opus')
+  assert.equal(pickVideoMime(() => false), '')
+  assert.equal(pickVideoMime(() => { throw new Error('nope') }), '')
+  assert.equal(extensionForMime('video/webm;codecs=vp9,opus'), 'webm')
+  assert.equal(extensionForMime('video/mp4'), 'mp4')
+  assert.equal(extensionForMime(''), 'webm')
+})
+
+test('file names are stamped and typed correctly', () => {
+  const when = new Date('2026-11-09T10:20:30.456Z')
+  assert.equal(photoFileName(when), 'Veynor-Camera-2026-11-09T10-20-30-456Z.jpg')
+  assert.equal(clipFileName(when, 'video/webm'), 'Veynor-Video-2026-11-09T10-20-30-456Z.webm')
+  assert.equal(clipFileName(when, 'video/mp4'), 'Veynor-Video-2026-11-09T10-20-30-456Z.mp4')
+  assert.equal(kindOf('image/jpeg'), 'photo')
+  assert.equal(kindOf('video/webm'), 'video')
+  assert.equal(kindOf('text/plain'), 'other')
+  assert.equal(resolutionById('1080p').width, 1920)
+  assert.equal(resolutionById('nonsense').id, '720p')
+})
+
+test('favorites toggle on and off', () => {
+  reset()
+  toggleFavorite('a')
+  assert.deepEqual(cameraLibrary.get().favorites, ['a'])
+  toggleFavorite('a')
+  assert.deepEqual(cameraLibrary.get().favorites, [])
+})
+
+test('albums: trimmed, unique, membership toggles, deletion', () => {
+  reset()
+  assert.equal(createAlbum('   '), null)
+  const id = createAlbum('  Trip  ')
+  assert.ok(id)
+  assert.equal(cameraLibrary.get().albums[0].name, 'Trip')
+  assert.equal(createAlbum('trip'), null, 'names are unique ignoring case')
+  assert.equal(createAlbum('x'.repeat(80)) ? cameraLibrary.get().albums[1].name.length : 0, 40)
+  toggleInAlbum(id, 'p1')
+  toggleInAlbum(id, 'p2')
+  assert.deepEqual(albumsContaining('p1', cameraLibrary.get()).map(a => a.name), ['Trip'])
+  toggleInAlbum(id, 'p1')
+  assert.deepEqual(cameraLibrary.get().albums[0].items, ['p2'])
+  deleteAlbum(id)
+  assert.equal(cameraLibrary.get().albums.length, 1)
+})
+
+test('pruning drops favorites and album entries for files that are gone', () => {
+  reset()
+  const id = createAlbum('Keep')
+  toggleFavorite('gone'); toggleFavorite('kept')
+  toggleInAlbum(id, 'gone'); toggleInAlbum(id, 'kept')
+  pruneLibrary(['kept'])
+  assert.deepEqual(cameraLibrary.get().favorites, ['kept'])
+  assert.deepEqual(cameraLibrary.get().albums[0].items, ['kept'])
+})
+
+test('gallery filters: photos, videos, favorites and albums', () => {
+  reset()
+  const items = [
+    { id: '1', file: { type: 'image/jpeg' } },
+    { id: '2', file: { type: 'video/webm' } },
+    { id: '3', file: { type: 'image/jpeg' } },
+  ]
+  const album = createAlbum('Pair')
+  toggleInAlbum(album, '2'); toggleInAlbum(album, '3'); toggleFavorite('3')
+  const lib = cameraLibrary.get()
+  assert.deepEqual(filterItems(items, 'all', lib).map(i => i.id), ['1', '2', '3'])
+  assert.deepEqual(filterItems(items, 'photo', lib).map(i => i.id), ['1', '3'])
+  assert.deepEqual(filterItems(items, 'video', lib).map(i => i.id), ['2'])
+  assert.deepEqual(filterItems(items, 'favorites', lib).map(i => i.id), ['3'])
+  assert.deepEqual(filterItems(items, `album:${album}`, lib).map(i => i.id), ['2', '3'])
+  assert.deepEqual(filterItems(items, 'album:missing', lib), [])
+})
+
+test('zoom buttons: digital 1/2/4, hardware ranges trimmed to four evenly spread stops', () => {
+  assert.deepEqual(zoomStops(null), [1, 2, 4])
+  assert.deepEqual(zoomStops({ min: 1, max: 5, step: 0.1 }), [1, 2, 3, 5])
+  assert.deepEqual(zoomStops({ min: 0.5, max: 5, step: 0.1 }), [0.5, 1, 3, 5])
+  assert.deepEqual(zoomStops({ min: 1, max: 1.5, step: 0.1 }), [1, 1.5])
+  assert.equal(zoomLabel(1, true), '1×')
+  assert.equal(zoomLabel(0.5, false), '0.5')
+  assert.equal(zoomLabel(2, false), '2')
+})
+
+test('timer cycles off, 3s, 10s and back', () => {
+  assert.equal(nextTimer(0), 3)
+  assert.equal(nextTimer(3), 10)
+  assert.equal(nextTimer(10), 0)
+})
+
+test('the mode slider picks video on the left half and photo on the right', () => {
+  assert.equal(modeFromPosition(10, 216), 'video')
+  assert.equal(modeFromPosition(107, 216), 'video')
+  assert.equal(modeFromPosition(109, 216), 'photo')
+  assert.equal(modeFromPosition(200, 216), 'photo')
+  assert.equal(modeFromPosition(5, 0), 'photo')
+})
+
+test('the circle beside the shutter shows the newest photo or video and ignores other files', () => {
+  const items = [
+    { id: 'a', file: { type: 'image/jpeg', lastModified: 100 } },
+    { id: 'b', file: { type: 'text/plain', lastModified: 900 } },
+    { id: 'c', file: { type: 'video/webm', lastModified: 300 } },
+    { id: 'd', file: { type: 'image/jpeg', lastModified: 200 } },
+  ]
+  assert.equal(latestOf(items).id, 'c')
+  assert.equal(latestOf([]), null)
+  assert.equal(latestOf([items[1]]), null)
+  assert.equal(resolutionShort('4k'), '4K')
+  assert.equal(resolutionShort('1080p'), '1080p')
+})

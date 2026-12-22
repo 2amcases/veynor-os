@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Grok (Web)
+Comment=Open the official Grok site in its own Chrome window
+Exec=/usr/local/bin/veynor-web-app grok
+TryExec=google-chrome-stable
+Icon=web-browser
+Terminal=false
+Categories=Network;
+Keywords=AI;Chat;

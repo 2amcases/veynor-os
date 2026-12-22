@@ -1,0 +1,45 @@
+{
+  "name": "vey-language",
+  "displayName": "Vey",
+  "description": "Syntax highlighting, diagnostics, run and test commands for the Vey programming language (.vey).",
+  "version": "0.1.0",
+  "publisher": "veynor",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:vey", "workspaceContains:**/*.vey"],
+  "contributes": {
+    "languages": [{
+      "id": "vey",
+      "aliases": ["Vey", "vey"],
+      "extensions": [".vey"],
+      "configuration": "./language-configuration.json",
+      "icon": { "light": "./icon.svg", "dark": "./icon.svg" }
+    }],
+    "grammars": [{ "language": "vey", "scopeName": "source.vey", "path": "./syntaxes/vey.tmLanguage.json", "embeddedLanguages": { "source.css": "css" } }],
+    "snippets": [{ "language": "vey", "path": "./snippets/vey.json" }],
+    "commands": [
+      { "command": "vey.run", "title": "Vey: Run File", "icon": "$(play)" },
+      { "command": "vey.test", "title": "Vey: Run Tests" },
+      { "command": "vey.check", "title": "Vey: Check Workspace (syntax + types)" },
+      { "command": "vey.emit", "title": "Vey: Show Compiled JavaScript" }
+    ],
+    "menus": {
+      "editor/title/run": [{ "command": "vey.run", "when": "resourceLangId == vey", "group": "navigation" }],
+      "commandPalette": [
+        { "command": "vey.run", "when": "resourceLangId == vey" },
+        { "command": "vey.emit", "when": "resourceLangId == vey" }
+      ]
+    },
+    "keybindings": [{ "command": "vey.run", "key": "ctrl+alt+n", "mac": "cmd+alt+n", "when": "resourceLangId == vey" }],
+    "configuration": {
+      "title": "Vey",
+      "properties": {
+        "vey.toolchainPath": { "type": "string", "default": "", "description": "Folder that holds the Vey toolchain (the `lang/` directory with cli.ts). Empty: look for `lang/cli.ts` or `node_modules/vey/lang/cli.ts` in the workspace." },
+        "vey.nodePath": { "type": "string", "default": "node", "description": "Node.js executable (22.6 or newer)." },
+        "vey.checkOnSave": { "type": "boolean", "default": true, "description": "Report syntax errors when a .vey file is opened or saved." }
+      }
+    }
+  }
+}

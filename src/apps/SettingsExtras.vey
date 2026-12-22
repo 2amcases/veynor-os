@@ -1,0 +1,555 @@
+import { useEffect, useState } from 'react'
+import { commands, getApps, system, TUNING_PROFILES, type TuningProfile } from '../kernel/system'
+import { analyzeBottlenecks, applyFix, collectSample, describeSample, type Bottleneck, type BottleneckSample } from '../kernel/bottleneck'
+import { checkDrivers, drivers, setDriverAutoCheck, updateDriver, updatesAvailable } from '../kernel/drivers'
+import { cloud, homeCloud, syncNow } from '../kernel/homeCloud'
+import { ecosystem, ecosystemControls, refreshDevices } from '../kernel/ecosystem'
+import { device, setDeviceName } from '../kernel/device'
+import { PROFILE_NAMES } from '../kernel/automation'
+import { useFormFactor } from '../kernel/platform'
+import { flashEinkScreen } from '../kernel/eink'
+import { assistantConfig, assistantSettings, DEFAULT_ENDPOINT } from '../kernel/assistant'
+import { LOCAL_MODELS, localModelInfo, localStatus, stopLocalModel } from '../kernel/localLlm'
+import { requestPermission } from '../kernel/system'
+import { StatusNotice } from './ui'
+import { nightAccount, nightSession } from '../kernel/nightCloud'
+import { cancelPremium, FREE_CORE_PROMISE, PREMIUM_BENEFITS, premiumConfig, premiumStatus, startPremiumCheckout, type PremiumConfig, type PremiumStatus } from '../kernel/premium'
+import { isNightChatEndpoint } from '../kernel/nightBackend'
+import { musicReactive, startMusicReactive, stopMusicReactive } from '../kernel/musicReactive'
+import { musicVisual, setMusicVisual } from '../kernel/musicVisual'
+import { checkSoftwareUpdate, installSoftwareUpdate, setSoftwareAutoCheck, setSoftwareCheckFrequency, softwareUpdates, type UpdateCheckFrequency } from '../kernel/softwareUpdates'
+import { Section } from './ui'
+import { devLink, setDeveloperMode, statusText } from '../kernel/devLink'
+import { clearTestMadi, deviceMadi, formatMadi, hostMadi, maskMadi, setTestMadi, testCodeAllowed } from '../kernel/deviceIdentity'
+import { Icon } from '../shell/icons'
+
+# Current cross-computer workflow: encrypted Veynor snapshot sync plus optional
+# app handoff. Physical display/input aggregation remains native-host work.
+export fn ComputerSyncSection() {
+  const state = cloud.use(s => s)
+  const accountReady = nightAccount.use(s => !!s.account)
+  const handoff = ecosystem.use(s => s.config.handoff)
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<string | null>(null)
+  const cloudReady = state.enabled and !!state.url and (state.provider == 'home' or accountReady)
+  const openSyncSettings = () => commands.openApp('settings', { id: 'Home cloud sync', tool: 'main' })
+  const runSync = async () => {
+    if busy or not cloudReady {
+      return
+    }
+    setBusy(true)
+    try {
+      setResult(await syncNow('Computer sync'))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (<Section label="Computer sync">
+    <div className="computer-sync-summary">
+      <div className="computer-sync-mark" aria-hidden="true"><Icon name="all" size={22} /></div>
+      <strong>Bring your Veynor work to another computer</strong>
+      <p className="muted small">Encrypted cloud sync carries Veynor settings and app data between computers. Handoff can reopen the app you were using on the other one.</p>
+      <div className="row gap">
+        {cloudReady ? <button className="btn" disabled={busy or state.syncing} onClick={() => void runSync()}>{busy or state.syncing ? 'Syncing…' : 'Sync now'}</button> : <button className="btn" onClick={openSyncSettings}>Set up cloud sync</button>}
+        <button className="btn ghost" onClick={() => commands.openApp('settings', { id: 'Ecosystem', tool: 'main' })}>{handoff ? 'Handoff settings' : 'Set up Handoff'}</button>
+      </div>
+    </div>
+    <p className="muted small">Today this sync uses the newest encrypted snapshot; it does not reconcile separate offline edits. Two desktops cannot be combined into one screen by the browser app.</p>
+    <p className="muted small">A one-cable shared display needs a Veynor host on both computers plus compatible USB-C/Thunderbolt display routing or a supported dock/KVM. Veynor’s browser build cannot route video, keyboard, or pointer data through a USB-C port.</p>
+    {(result ?? state.status) and <p className="muted small" role="status">{result ?? state.status}</p>}
+    {state.lastSync and <p className="muted small">Last Veynor data sync: {new Date(state.lastSync).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}{state.lastDevice ? ` · from ${state.lastDevice}` : ''}.</p>}
+  </Section>)
+}
+
+# Settings sections for #68–#73. Kept apart from Settings.vey so each feature
+# reads on its own; Maintenance reuses the bottleneck panel.
+const Switch = ({ on, label, onChange, disabled }: { on: boolean; label: string; onChange: (on: boolean) => void; disabled?: boolean }) => (<button role="switch" aria-checked={on} aria-label={label} disabled={disabled} className={`switch ${on ? 'on' : ''}`} onClick={() => onChange(not on)} />)
+
+export fn MusicGlowSection() {
+  const v = musicVisual.use(s => s)
+  return <Section label="Music wallpaper">
+    <p className="muted small">The wallpaper glows and pulses with the song playing in the Music app, in the colours of its album cover. It listens to the Music app's own sound, not the microphone, so it needs no permission, works in a noisy room and with anti-spy mode on, and nothing is recorded. It runs smoothly (30+ pictures a second), which uses more battery while a song plays.</p>
+    <div className="row between"><span>On the wallpaper (home and lock screen)</span><Switch on={v.wallpaper} label="Music wallpaper on the wallpaper" onChange={on => setMusicVisual({ wallpaper: on })} /></div>
+    <div className="row between"><span>Behind the player in the Music app</span><Switch on={v.inPlayer} label="Music glow in the Music app" onChange={on => setMusicVisual({ inPlayer: on })} /></div>
+    <p className="muted small">{v.active ? (v.real ? 'Running now, following the song.' : 'Running now. This browser cannot share the sound with the wallpaper, so it breathes gently instead of following the beat.') : 'It runs only while a song from the Music app plays, and stops when Veynor goes to the background or switches on Low Power, Reduced Motion or E-ink.'}</p>
+  </Section>
+}
+
+export fn MusicReactiveSection() {
+  const state = musicReactive.use(s => s)
+  return <Section label="Music-reactive wallpaper">
+    <p className="muted small">Let the wallpaper glow and pulse with nearby music. Veynor analyzes microphone input on this device only; it never records or uploads audio. This can use extra battery.</p>
+    <div className="row between"><span className="row gap"><span className={`driver-status ${state.listening ? 'current' : 'managed'}`}>{state.listening ? 'Listening' : state.starting ? 'Starting' : 'Off'}</span><span>{state.message}</span></span><button className={state.listening ? 'btn ghost' : 'btn'} disabled={state.starting or system.get().locked or system.get().eink or system.get().perf.reduceMotion or system.get().perf.lowPower} onClick={() => state.listening ? stopMusicReactive() : void startMusicReactive()}>{state.listening ? 'Stop listening' : state.starting ? 'Starting…' : 'Start listening'}</button></div>
+    <p className="muted small">Listening stops when Veynor locks, enters the background, or switches on Low Power, Reduced Motion, or E-ink. Headphones and other apps’ protected audio may not be picked up.</p>
+  </Section>
+}
+
+export fn SoftwareUpdatesSection() {
+  const state = softwareUpdates.use(s => s)
+  useEffect(() => {
+    if not state.lastChecked and not state.checking { void checkSoftwareUpdate() }
+  }, [])
+  const status = state.installing ? 'Installing update…' : state.available ? 'Update ready' : state.downloading ? 'Downloading…' : state.checking ? 'Checking…' : state.lastChecked ? 'Up to date' : 'Not checked yet'
+  return <Section label="Software update">
+    <div className="row between"><strong>{status}</strong><button className="btn ghost compact" disabled={state.checking or state.installing or not navigator.onLine} onClick={() => void checkSoftwareUpdate()}>{state.checking ? 'Checking…' : 'Check for updates'}</button></div>
+    <p className="muted small">{state.message}</p>
+    {state.lastChecked and <p className="muted small">Last checked {new Date(state.lastChecked).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.</p>}
+    {state.available and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Veynor OS update</strong><small>Downloaded and ready. Save your work before installing; Veynor will restart.</small></span><button className="btn" disabled={state.installing} onClick={() => installSoftwareUpdate()}>Install and restart</button></div>}
+    <div className="toggle-row"><span>Check automatically<span className="muted">Check every 6 hours, every 12 hours, or daily. Updates wait for your approval.</span></span><Switch on={state.autoCheck} label="Check for Veynor OS updates automatically" onChange={setSoftwareAutoCheck} /></div>
+    <div className="row between"><span>Check frequency</span><select className="field update-frequency" aria-label="Automatic update check frequency" value={state.checkFrequency} disabled={not state.autoCheck} onChange={e => setSoftwareCheckFrequency(e.target.value as UpdateCheckFrequency)}><option value="6h">Every 6 hours</option><option value="12h">Every 12 hours</option><option value="daily">Daily</option></select></div>
+    <p className="muted small">This updates Veynor’s web OS. Your browser or device still manages firmware and Android system updates.</p>
+  </Section>
+}
+
+# One shared Veynor membership page. Server config controls whether an offer is
+# actually available; the browser never invents a price or enables Plus locally.
+export fn PremiumSection() {
+  const account = nightAccount.use(s => s.account)
+  const [config, setConfig] = useState<PremiumConfig | null>(null)
+  const [membership, setMembership] = useState<PremiumStatus | null>(null)
+  const [consent, setConsent] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const refresh = async () => {
+    if not account { setConfig(null); setMembership(null); return }
+    try {
+      const [nextConfig, nextStatus] = await Promise.all([premiumConfig(), premiumStatus()])
+      setConfig(nextConfig); setMembership(nextStatus); setMessage(null)
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Membership is unavailable.') }
+  }
+  useEffect(() => { void refresh() }, [account?.email])  # eslint-disable-line react-hooks/exhaustive-deps
+  const buy = async (plan: string) => {
+    if not config or busy { return }
+    setBusy(true); setMessage(null)
+    try { await startPremiumCheckout(plan, consent, config.policyVersion) }
+    catch (error) { setMessage(error instanceof Error ? error.message : 'Checkout could not be started.'); setBusy(false) }
+  }
+  const cancel = async () => {
+    setBusy(true); setMessage(null)
+    try { await cancelPremium(); await refresh(); setMessage('Renewal is turned off. Your Plus access continues through the current paid period.') }
+    catch (error) { setMessage(error instanceof Error ? error.message : 'Membership could not be canceled.') }
+    finally { setBusy(false) }
+  }
+  return (<Section label="Veynor Plus">
+    {!account ? <div className="premium-empty"><strong>Sign in to manage membership</strong><p className="muted small">Your subscription follows your Night Inc account across Veynor devices.</p><button className="btn" onClick={() => commands.openApp('settings', { id: 'Home cloud sync', tool: 'main' })}>Open account settings</button></div> : <>
+      <div className="premium-heading"><span className="premium-mark"><Icon name="star" size={21} /></span><div><strong>One membership across Veynor</strong><p className="muted small">Manage online assistant and encrypted sync upgrades here.</p></div></div>
+      {membership and <div className="premium-status" role="status"><span>{membership.tier == 'plus' ? 'Veynor Plus' : membership.status == 'pending' ? 'Checkout pending' : 'Free plan'}</span><span>{membership.status == 'cancel_scheduled' ? 'Renewal off' : membership.status.replace('_', ' ')}</span>{membership.currentPeriodEnd and <small>{membership.status == 'cancel_scheduled' ? 'Plus access through ' : 'Current period ends '}{new Date(membership.currentPeriodEnd).toLocaleDateString()}</small>}</div>}
+      <div className="premium-benefits">{PREMIUM_BENEFITS.map(item => <div key={item.id} className="premium-benefit"><Icon name={item.icon} size={18} /><span><strong>{item.name}</strong><small>{item.detail}</small></span></div>)}</div>
+      <div className="premium-free"><strong>Free stays useful</strong><p className="muted small">{FREE_CORE_PROMISE.join(' · ')}</p></div>
+      {config?.plans.map(plan => <article key={plan.id} className="premium-plan"><div><strong>{plan.name}</strong><p className="muted small">${(plan.priceCents / 100).toFixed(2)} USD / month · recurring through Square</p></div><button className="btn" disabled={busy or membership?.tier == 'plus' or not consent} onClick={() => void buy(plan.id)}>{busy ? 'Opening…' : membership?.tier == 'plus' ? 'Current plan' : 'Continue to Square'}</button></article>)}
+      {config and not config.ready and <p className="muted small">Checkout is being configured. No charge can be started yet.</p>}
+      {not config and not message and <p className="muted small">Loading membership…</p>}
+      {config?.plans.length and <>
+        <label className="premium-consent"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /><span>I understand this renews monthly until canceled. Square processes payment and stores the payment method. I can cancel in Veynor Plus settings.</span></label>
+        <div className="row gap small">{config.termsUrl and <a href={config.termsUrl} target="_blank" rel="noreferrer">Terms</a>}{config.privacyUrl and <a href={config.privacyUrl} target="_blank" rel="noreferrer">Privacy</a>}{config.refundUrl and <a href={config.refundUrl} target="_blank" rel="noreferrer">Cancellation &amp; refunds</a>}{config.supportUrl and <a href={config.supportUrl} target="_blank" rel="noreferrer">Support</a>}</div>
+      </>}
+      {membership?.canCancel and (confirmCancel ? <div className="premium-cancel-confirm" role="group" aria-label="Confirm membership cancellation"><p className="small">Turn off renewal? You keep Plus through the current paid period{membership.currentPeriodEnd ? `, ending ${new Date(membership.currentPeriodEnd).toLocaleDateString()}` : ''}.</p><button className="btn danger" disabled={busy} onClick={() => { setConfirmCancel(false); void cancel() }}>Turn off renewal</button><button className="btn ghost" onClick={() => setConfirmCancel(false)}>Keep membership</button></div> : <button className="btn ghost" disabled={busy} onClick={() => setConfirmCancel(true)}>Cancel membership</button>)}
+      <button className="btn ghost" disabled={busy} onClick={() => void refresh()}>Refresh status</button>
+      {message and <p className="muted small" role="status">{message}</p>}
+    </>}
+  </Section>)
+}
+
+# ── #68 E-ink ───────────────────────────────────────────────────────────────
+export fn EinkSection() {
+  const eink = system.use(s => s.eink)
+  const synced = cloud.use(s => s.enabled and !!s.url)
+  return (<Section label="E-ink display">
+    <div className="toggle-row">
+      <span>E-ink mode<span className="muted">Pure black on white, no motion, no blur, no gradients. For e-paper screens and anyone who wants a calmer display.</span></span>
+      <Switch on={eink} label="E-ink mode" onChange={on => commands.setEink(on)} />
+    </div>
+    {eink and <div className="row gap"><button className="btn ghost" onClick={() => flashEinkScreen()}>Clear ghosting</button><span className="muted small">Flashes the screen to clean up e-paper afterimages.</span></div>}
+    <p className="muted small">Off on every device until you turn it on. {synced ? 'Home cloud sync carries this choice to your other devices.' : 'Set up Home cloud sync below and your other devices follow this choice.'}</p>
+  </Section>)
+}
+
+# ── #69 Bottleneck check ────────────────────────────────────────────────────
+export fn BottleneckPanel({ autoRun = false }: { autoRun?: boolean }) {
+  const ff = useFormFactor()
+  const [sample, setSample] = useState<BottleneckSample | null>(null)
+  const [found, setFound] = useState<Bottleneck[] | null>(null)
+  const [running, setRunning] = useState(false)
+  const run = async () => {
+    if running {
+      return
+    }
+    setRunning(true)
+    try {
+      const s = await collectSample(ff)
+      setSample(s)
+      setFound(analyzeBottlenecks(s))
+    } finally {
+      setRunning(false)
+    }
+  }
+  useEffect(() => {
+    if not autoRun {
+      return
+    }
+    const timer = setTimeout(() => void run(), 0)
+    return () => clearTimeout(timer)
+  }, [autoRun])  # eslint-disable-line react-hooks/exhaustive-deps
+  return (<>
+    <div className="row gap"><button className="btn" disabled={running} onClick={run}>{running ? 'Measuring…' : found ? 'Check again' : 'Run check'}</button>{sample and <span className="muted small">{describeSample(sample)}</span>}</div>
+    {running and <p className="muted small">Watching frames for about a second, then timing the processor. Keep the screen visible.</p>}
+    {found and not found.length and <p className="small bottleneck-clear" role="status">No bottlenecks found. This device is keeping up.</p>}
+    {found and !!found.length and <div className="list bottleneck-list" role="list">{found.map(b => <div className={`list-row bottleneck ${b.severity}`} key={b.id} role="listitem">
+      <div className="list-title"><span className="bottleneck-dot" aria-label={b.severity} />{b.title}</div>
+      <div className="muted small">{b.detail}</div>
+      {b.fix and <div className="row gap"><button className="btn ghost" onClick={() => {
+        applyFix(b.fix!.action)
+        void run()
+      }}>{b.fix.label}</button></div>}
+    </div>)}</div>}
+    <p className="muted small">The check measures this device only and keeps nothing. Severity goes from what slows every tap (red) to what only costs a little (grey).</p>
+  </>)
+}
+export fn BottleneckSection() {
+  return <Section label="Bottleneck check"><BottleneckPanel /></Section>
+}
+
+# ── #70 Driver updates ──────────────────────────────────────────────────────
+export fn DriversSection() {
+  const state = drivers.use(s => s)
+  const [note, setNote] = useState<string | null>(null)
+  useEffect(() => {
+    if not state.drivers.length and not state.checking {
+      void checkDrivers()
+    }
+  }, [])  # eslint-disable-line react-hooks/exhaustive-deps
+  const available = updatesAvailable(state.drivers)
+  const labels: Record<string, string> = { current: 'Up to date', 'update-available': 'Update available', updating: 'Updating…', managed: 'Managed by the system', unknown: 'Unknown' }
+  return (<Section label="Driver updates">
+    <div className="row between">
+      <span>{state.checking ? 'Checking…' : available.length ? `${available.length} update${available.length == 1 ? '' : 's'} available` : 'Everything Veynor can update is current'}</span>
+      <button className="btn" disabled={state.checking} onClick={() => {
+        setNote(null)
+        void checkDrivers()
+      }}>Check now</button>
+    </div>
+    <p className="muted small">{state.lastChecked ? `Last checked ${new Date(state.lastChecked).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.` : 'Not checked yet.'}</p>
+    <div className="list">{state.drivers.map(d => <div className={`list-row driver ${d.status}`} key={d.id}>
+      <div className="row between"><div className="list-title">{d.name}</div><span className={`driver-status ${d.status}`}>{labels[d.status]}</span></div>
+      <div className="muted small ellipsis">{d.version}</div>
+      <div className="muted small">{d.detail}</div>
+      {d.status == 'update-available' and <div className="row gap"><button className="btn" onClick={() => void updateDriver(d.id).then(setNote)}>Install</button></div>}
+    </div>)}</div>
+    {(note ?? state.message) and <p className="small" role="status">{note ?? state.message}</p>}
+    <div className="toggle-row">
+      <span>Check automatically<span className="muted">Once after Veynor opens and once a day while it is open.</span></span>
+      <Switch on={state.autoCheck} label="Check for driver updates automatically" onChange={setDriverAutoCheck} />
+    </div>
+    <p className="muted small">In a browser, Veynor can update its own runtime. Graphics, audio, input and network drivers are reported for information and updated by the operating system. On a Veynor phone or Linux image the device host lists and installs its own drivers here.</p>
+  </Section>)
+}
+
+# ── #71 Performance limits ──────────────────────────────────────────────────
+export fn TuningSection() {
+  const tuning = system.use(s => s.tuning)
+  const ff = useFormFactor()
+  const cores = navigator.hardwareConcurrency or 0
+  const set = (patch: Parameters<typeof commands.setTuning>[0]) => commands.setTuning(patch)
+  return (<Section label="Performance limits">
+    <div className="segmented" aria-label="Performance profile">{(['battery', 'balanced', 'performance'] as const).map(p => <button key={p} className={tuning.profile == p ? 'on' : ''} aria-pressed={tuning.profile == p} onClick={() => commands.setTuningProfile(p)}>{PROFILE_NAMES[p]}</button>)}</div>
+    <p className="muted small">{tuning.profile == 'custom' ? 'Custom limits. Pick a profile to reset them.' : `${PROFILE_NAMES[tuning.profile as TuningProfile]}: ${describeProfile(tuning.profile as Exclude<TuningProfile, 'custom'>)}`}{ff == 'desktop' ? ' On a laptop these limits decide how much of the machine Veynor is allowed to use.' : ''}</p>
+    <label className="tuning-row">
+      Open apps at once
+      <strong>{tuning.maxWindows or 'No limit'}</strong>
+      <input type="range" min={0} max={16} value={tuning.maxWindows} aria-label="Maximum open apps" onChange={e => set({ maxWindows: Number(e.target.value) })} />
+      <span className="muted small">When the limit is reached the app minimized the longest closes first.</span>
+    </label>
+    <label className="tuning-row">
+      Close minimized apps after
+      <strong>{tuning.suspendMinutes ? `${tuning.suspendMinutes} min` : 'Never'}</strong>
+      <input type="range" min={0} max={240} step={5} value={tuning.suspendMinutes} aria-label="Close minimized apps after minutes" onChange={e => set({ suspendMinutes: Number(e.target.value) })} />
+      <span className="muted small">Minimized apps keep memory and timers. Closing them hands it back.</span>
+    </label>
+    <label className="tuning-row">
+      Worker threads
+      <strong>{tuning.workerThreads ? `${tuning.workerThreads}${cores ? ` of ${cores}` : ''}` : `Auto${cores ? ` (${cores} cores)` : ''}`}</strong>
+      <input type="range" min={0} max={Math.max(2, cores or 8)} value={tuning.workerThreads} aria-label="Worker thread limit" onChange={e => set({ workerThreads: Number(e.target.value) })} />
+      <span className="muted small">Caps heavy on-device work such as Subtitles so the fan stays quiet and other apps stay quick.</span>
+    </label>
+    <div className="toggle-row">
+      <span>Battery saver when unplugged<span className="muted">Switches to the Battery saver profile on battery and back when the charger returns.</span></span>
+      <Switch on={tuning.onBattery == 'battery'} label="Battery saver when unplugged" onChange={on => set({ profile: tuning.profile, onBattery: on ? 'battery' : 'keep' })} />
+    </div>
+  </Section>)
+}
+const describeProfile = (p: Exclude<TuningProfile, 'custom'>) => {
+  const t = TUNING_PROFILES[p]
+  return `${t.maxWindows ? `up to ${t.maxWindows} apps open` : 'no app limit'}, ${t.suspendMinutes ? `minimized apps close after ${t.suspendMinutes} min` : 'minimized apps stay'}, ${t.workerThreads ? `${t.workerThreads} worker threads` : 'all cores for workers'}.`
+}
+
+# ── #72 Home cloud sync ─────────────────────────────────────────────────────
+fn NightAccountPanel() {
+  const state = nightAccount.use(s => s)
+  const [mode, setMode] = useState<'login' | 'signup'>('login')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [name, setName] = useState('')
+  const authenticate = async () => {
+    try {
+      await nightSession.authenticate(mode, email, password, name)
+      homeCloud.resetSyncHistory()
+      setPassword('')
+    } catch {
+      setPassword('')
+    }
+  }
+  const [note, setNote] = useState('')
+  const [working, setWorking] = useState(false)
+  const run = async (task: () => Promise<string>) => {
+    setWorking(true)
+    setNote('')
+    try {
+      setNote(await task())
+    } catch (error) {
+      setNote((error as Error).message)
+    } finally {
+      setWorking(false)
+    }
+  }
+  if state.account {
+    return (<div className="glass-card">
+      <div className="row between"><span>Signed in as <strong>{state.account.email}</strong></span><button className="btn ghost" onClick={() => {
+        nightSession.signOut()
+        homeCloud.resetSyncHistory()
+      }}>Sign out</button></div>
+      <div className="row gap"><button className="btn ghost" disabled={working} onClick={() => void run(() => nightSession.signOutEverywhere())}>{working ? 'Working…' : 'Sign out other devices'}</button></div>
+      {note and <p className="muted small" role="status">{note}</p>}
+      <p className="muted small">Your account password is never saved. This device keeps its sign-in token in the encrypted Veynor vault.</p>
+    </div>)
+  }
+  return (<form onSubmit={e => {
+    e.preventDefault()
+    void authenticate()
+  }}>
+    <div className="segmented"><button type="button" disabled={state.busy} className={mode == 'login' ? 'on' : ''} onClick={() => setMode('login')}>Sign in</button><button type="button" disabled={state.busy} className={mode == 'signup' ? 'on' : ''} onClick={() => setMode('signup')}>Create account</button></div>
+    {mode == 'signup' and <input className="field" placeholder="Display name (optional)" aria-label="Night Inc display name" value={name} disabled={state.busy} maxLength={40} onChange={e => setName(e.target.value)} />}
+    <input className="field" type="email" autoComplete="username" placeholder="Account email" aria-label="Night Inc account email" required value={email} disabled={state.busy} onChange={e => setEmail(e.target.value)} />
+    <input className="field" type="password" autoComplete={mode == 'signup' ? 'new-password' : 'current-password'} placeholder="Account password" aria-label="Night Inc account password" required minLength={mode == 'signup' ? 8 : undefined} value={password} disabled={state.busy} onChange={e => setPassword(e.target.value)} />
+    <button className="btn" type="submit" disabled={state.busy}>{state.busy ? 'Connecting…' : mode == 'signup' ? 'Create account' : 'Sign in'}</button>
+    {mode == 'login' and <button type="button" className="btn ghost" disabled={state.busy or working} onClick={() => void run(() => nightSession.requestPasswordReset(email))}>{working ? 'Requesting…' : 'Forgot password? Email me a reset link'}</button>}
+    {state.error and <StatusNotice kind="error">{state.error}</StatusNotice>}
+    {note and <StatusNotice kind="empty">{note}</StatusNotice>}
+  </form>)
+}
+export fn HomeCloudSection() {
+  const state = cloud.use(s => s)
+  const signedIn = nightAccount.use(s => !!s.account)
+  const name = device.use(s => s.name)
+  const [edited, setUrl] = useState<string | null>(null)
+  const url = edited ?? state.url
+  const [passphrase, setPassphrase] = useState('')
+  const [token, setToken] = useState('')
+  const [result, setResult] = useState<string | null>(null)
+  const saveServer = () => {
+    homeCloud.configure(state.provider == 'night' ? { enabled: true } : { provider: 'home', url, enabled: !!url.trim() })
+    setUrl(null)
+    setResult(null)
+  }
+  const saveSecrets = () => {
+    if passphrase.trim().length < 8 {
+      setResult('Use a passphrase of at least 8 characters. Every device must use the same one.')
+      return
+    }
+    setResult(homeCloud.setSecrets(passphrase, token) ? 'Passphrase saved in the encrypted vault on this device.' : 'Unlock Veynor first.')
+    setPassphrase('')
+    setToken('')
+  }
+  return (<Section label="Home cloud sync">
+    <div className="segmented" aria-label="Cloud provider">{(['night', 'home'] as const).map(provider => <button key={provider} className={state.provider == provider ? 'on' : ''} aria-pressed={state.provider == provider} onClick={() => {
+      homeCloud.configure({ provider })
+      setUrl(null)
+      setResult(null)
+    }}>{provider == 'night' ? 'Night Inc' : 'Own server'}</button>)}</div>
+    <p className="muted small">{state.provider == 'night' ? 'Use your existing Night Inc backend to sync across devices. No additional hardware or home server needed. Free Night Inc sync includes 25 MB per account; Veynor Plus raises that to 250 MB.' : 'Use a server you run yourself; its storage allowance is set by that server.'} Settings and app data are encrypted on this device with your sync passphrase before they leave.</p>
+    {state.provider == 'night' ? <NightAccountPanel /> : <input className="field" type="url" placeholder="https://veynor-home.local:8787" value={url} aria-label="Home server address" onChange={e => setUrl(e.target.value)} />}
+    <div className="row gap"><button className="btn" disabled={state.provider == 'night' and not signedIn} onClick={saveServer}>{state.provider == 'night' ? state.enabled and signedIn ? 'Connected to Night Inc' : 'Connect Night Inc' : 'Save address'}</button>{state.enabled and <button className="btn ghost" onClick={() => {
+      homeCloud.forget()
+      setUrl(null)
+      setResult('Sync disconnected on this device. Nothing was deleted from the server.')
+    }}>Forget</button>}</div>
+    <input className="field" type="password" placeholder={state.hasSecrets ? 'Sync passphrase (saved)' : 'Sync passphrase'} value={passphrase} aria-label="Sync passphrase" onChange={e => setPassphrase(e.target.value)} />
+    {state.provider == 'home' and <input className="field" type="password" placeholder="Server token (optional)" value={token} aria-label="Server token" onChange={e => setToken(e.target.value)} />}
+    <div className="row gap"><button className="btn ghost" onClick={saveSecrets}>Save passphrase</button></div>
+    <div className="toggle-row">
+      <span>Sync automatically<span className="muted">After each unlock and every 15 minutes while unlocked.</span></span>
+      <Switch on={state.autoSync} label="Sync automatically" onChange={on => homeCloud.configure({ autoSync: on })} />
+    </div>
+    <div className="toggle-row">
+      <span>Include app data<span className="muted">Notes, journal, tasks, passwords, routines and the rest. Off syncs settings only.</span></span>
+      <Switch on={state.syncApps} label="Include app data" onChange={on => homeCloud.configure({ syncApps: on })} />
+    </div>
+    <div className="row gap">
+      <button className="btn" disabled={state.syncing or not state.enabled or not state.url or not state.hasSecrets or (state.provider == 'night' and not signedIn)} onClick={() => void syncNow().then(setResult)}>{state.syncing ? 'Syncing…' : 'Sync now'}</button>
+      <span className="muted small">{state.lastSync ? `Last synced ${new Date(state.lastSync).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}${state.lastDevice ? ` · before that: ${state.lastDevice}` : ''}` : 'Never synced from this device.'}</span>
+    </div>
+    {(result ?? state.error ?? state.status) and <p className={`small ${state.error and not result ? 'cloud-error' : ''}`} role="status">{result ?? state.error ?? state.status}</p>}
+    <p className="muted small">This device syncs as “{name}” (change it under Ecosystem). Use the same account and sync passphrase on your other devices. The most recently synced device wins.</p>
+  </Section>)
+}
+
+# ── #73 Ecosystem ───────────────────────────────────────────────────────────
+export fn EcosystemSection() {
+  const state = ecosystem.use(s => s)
+  const cloudState = cloud.use(s => s)
+  const signedIn = nightAccount.use(s => !!s.account)
+  const cloudReady = cloudState.enabled and !!cloudState.url and (cloudState.provider == 'home' or signedIn)
+  const deviceName = device.use(s => s.name)
+  const [name, setName] = useState(deviceName)
+  const [origin, setOrigin] = useState('')
+  const [note, setNote] = useState<string | null>(null)
+  const c = state.config
+  useEffect(() => {
+    if cloudReady and (c.handoff or c.presence) {
+      void refreshDevices()
+    }
+  }, [cloudReady, c.handoff, c.presence])
+  const hasEcoApps = getApps().length > 0
+  return (<Section label="Ecosystem">
+    <label className="tuning-row">
+      This device’s name
+      <span className="row gap-sm"><input className="field" value={name} maxLength={40} aria-label="Device name" onChange={e => setName(e.target.value)} /><button className="btn ghost" onClick={() => {
+        setDeviceName(name)
+        setNote('Device name saved.')
+      }}>Save</button></span>
+    </label>
+    <div className="toggle-row">
+      <span>Handoff<span className="muted">Continue the app you are using on another of your devices through Night Inc or your own server.</span></span>
+      <Switch on={c.handoff} label="Handoff" disabled={not cloudReady} onChange={on => ecosystemControls.set({ handoff: on })} />
+    </div>
+    <div className="toggle-row">
+      <span>Presence<span className="muted">Let your other devices see this one: its name, kind and when it was last seen. Nothing else.</span></span>
+      <Switch on={c.presence} label="Presence" disabled={not cloudReady} onChange={on => ecosystemControls.set({ presence: on })} />
+    </div>
+    {not cloudReady and <p className="muted small">Connect Night Inc or your own server above to use Handoff and Presence.</p>}
+    {cloudReady and (c.handoff or c.presence) and <div className="list">
+      {state.devices.map(d => <div className="list-row" key={d.id}>
+        <div className="row between"><div className="list-title">{d.name}</div><button className="btn ghost" onClick={() => void ecosystemControls.forgetDevice(d.id)}>Forget</button></div>
+        <div className="muted small">{d.formFactor or d.platform}· seen {new Date(d.seenAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}{d.handoff ? ` · using ${d.handoff.appName}` : ''}</div>
+      </div>)}
+      {not state.devices.length and <p className="muted small">No other devices yet. Turn these on there too.</p>}
+      <div className="row gap"><button className="btn ghost" onClick={() => void refreshDevices()}>Refresh</button></div>
+    </div>}
+    <div className="toggle-row">
+      <span>Open Veynor links<span className="muted">web+veynor:open/notes opens Notes here, from a browser or a sibling app such as Bettermade or CarSpotz.</span></span>
+      <Switch on={c.links} label="Open Veynor links" onChange={on => ecosystemControls.set({ links: on })} />
+    </div>
+    {c.links and <div className="row gap"><button className="btn ghost" onClick={() => setNote(ecosystemControls.registerLinks())}>Register with the browser</button></div>}
+    <div className="toggle-row">
+      <span>App bridge<span className="muted">Let sibling apps on trusted origins open and close Veynor apps (never while locked, never more than a tap could do).</span></span>
+      <Switch on={c.bridge} label="App bridge" onChange={on => ecosystemControls.set({ bridge: on })} />
+    </div>
+    {c.bridge and hasEcoApps and <>
+      <div className="row gap-sm origin-add"><input className="field" placeholder="https://bettermade.app" value={origin} aria-label="Trusted origin" onChange={e => setOrigin(e.target.value)} /><button className="btn ghost" onClick={() => {
+        if ecosystemControls.addTrustedOrigin(origin) {
+          setOrigin('')
+        }
+      }}>Trust</button></div>
+      <div className="origin-list">{c.trustedOrigins.map(o => <span className="tag-chip" key={o}>{o}<button aria-label={`Remove ${o}`} onClick={() => ecosystemControls.removeTrustedOrigin(o)}><Icon name="close" size={12} weight={2.5} /></button></span>)}{not c.trustedOrigins.length and <span className="muted small">No trusted origins. The bridge ignores everything until you add one.</span>}</div>
+    </>}
+    {(note ?? state.error) and <p className={`small ${state.error and not note ? 'cloud-error' : ''}`} role="status">{note ?? state.error}</p>}
+  </Section>)
+}
+
+# ── #76 Assistant ───────────────────────────────────────────────────────────
+export fn AssistantSection() {
+  const config = assistantConfig.use(c => c)
+  const model = localStatus.use(s => s)
+  const [edited, setEdited] = useState<string | null>(null)
+  const [token, setToken] = useState('')
+  const [note, setNote] = useState<string | null>(null)
+  const endpoint = edited ?? config.endpoint
+  const toggleOnline = async (on: boolean) => {
+    if on and not (await requestPermission('assistant', 'network')) {
+      setNote('Online answers need the Assistant\'s network permission.')
+      return
+    }
+    assistantSettings.set({ online: on })
+    setNote(null)
+  }
+  return (<Section label="Assistant">
+    <p className="muted small">{isNightChatEndpoint(config.endpoint) ? 'Uses the existing Night Inc AI service. Local commands stay on this device; online answers use the backend’s existing AI limits.' : 'Using a custom assistant server.'}</p>
+    <div className="toggle-row">
+      <span>AI on this device<span className="muted">Free and private: a small model runs here, with no internet after the first download. It is a small model, so it keeps answers short and can be wrong. Local commands still come first.</span></span>
+      <Switch on={config.local} label="AI on this device" onChange={on => {
+        assistantSettings.set({ local: on })
+        if not on { stopLocalModel() }
+      }} />
+    </div>
+    {config.local and <div className="vpn-form">
+      <label className="focus-field">Model
+        <select className="field" value={config.localModel} onChange={e => {
+          assistantSettings.set({ localModel: e.target.value })
+          stopLocalModel()
+        }}>{LOCAL_MODELS.map(m => <option key={m.id} value={m.id}>{m.name} · about {m.approxMB} MB download</option>)}</select>
+      </label>
+      <p className="muted small">{localModelInfo(config.localModel).note} The first question downloads it once over Wi-Fi (watch your data); after that it is kept on this device.{model.phase == 'downloading' ? ` Downloading… ${model.percent}%` : model.phase == 'ready' ? ' Loaded and ready.' : model.phase == 'error' ? ` Problem: ${model.message}` : ''}</p>
+      {(model.phase == 'ready' or model.phase == 'error') and <button className="btn ghost" onClick={stopLocalModel}>Free the memory</button>}
+    </div>}
+    <div className="toggle-row">
+      <span>Online answers<span className="muted">Anything the offline brain can't do goes to your selected backend. Off keeps everything on this device.</span></span>
+      <Switch on={config.online} label="Online answers" onChange={on => void toggleOnline(on)} />
+    </div>
+    {not isNightChatEndpoint(config.endpoint) and <button className="btn ghost" onClick={() => {
+      assistantSettings.set({ endpoint: DEFAULT_ENDPOINT })
+      setEdited(null)
+      setNote('Night Inc backend selected.')
+    }}>Use Night Inc backend</button>}
+    <input className="field" type="url" placeholder={DEFAULT_ENDPOINT} value={endpoint} aria-label="Assistant server address" onChange={e => setEdited(e.target.value)} />
+    <div className="row gap-sm origin-add">
+      {not isNightChatEndpoint(endpoint) and <input className="field" type="password" placeholder="Server token (optional)" value={token} aria-label="Assistant server token" onChange={e => setToken(e.target.value)} />}
+      <button className="btn ghost" onClick={() => {
+        const ok = assistantSettings.set({ endpoint })
+        if token {
+          assistantSettings.setToken(token)
+        }
+        setToken('')
+        setEdited(null)
+        setNote(ok ? 'Assistant server saved.' : 'Enter a full https:// address.')
+      }}>Save</button>
+    </div>
+    <div className="toggle-row">
+      <span>Speak replies<span className="muted">Reads answers out loud with the device's own voice.</span></span>
+      <Switch on={config.voice} label="Speak replies" onChange={on => assistantSettings.set({ voice: on })} />
+    </div>
+    {note and <p className="small" role="status">{note}</p>}
+    <p className="muted small">The backend holds the model key. The Assistant uses Night Inc by default; a compatible custom streaming server is optional. The model can act on the OS only through the same commands you could type.</p>
+  </Section>)
+}
+
+# ── The device's MADI code and Developer mode, shown under About this device. ──
+export fn DeveloperRows() {
+  const link = devLink.use(s => s)
+  const [code, setCode] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState(false)
+  const [shown, setShown] = useState(false)
+  const [note, setNote] = useState('')
+  const [hostCode, setHostCode] = useState<string | null>(null)
+  const [typed, setTyped] = useState('')
+  const reload = () => { void Promise.all([deviceMadi(), hostMadi()]).then(([c, h]) => { setCode(c); setHostCode(h); setLoaded(true) }) }
+  useEffect(reload, [])
+  const useTest = () => {
+    if not setTestMadi(typed) { setNote('That is not a MADI code. It is 16 letters and numbers, like MADI-XXXX-XXXX-XXXX-XXXX.'); return }
+    setTyped(''); setNote(''); reload()
+  }
+  const removeTest = () => { clearTestMadi(); setShown(false); setNote(''); void setDeveloperMode(false).then(reload) }
+  const copy = async () => {
+    if not code { return }
+    try { await navigator.clipboard.writeText(formatMadi(code)); setNote('Copied. Paste it into the IDE, then clear your clipboard.') } catch { setNote('Could not copy. Show the code and type it in.') }
+  }
+  return (<>
+    <div className="kv"><span>MADI code</span><span>{not loaded ? '…' : code ? (shown ? formatMadi(code) : maskMadi(code)) : 'None on this build'}</span></div>
+    {code and <div className="row"><button className="btn ghost compact" onClick={() => { setShown(!shown); setNote('') }}>{shown ? 'Hide' : 'Show'}</button><button className="btn ghost compact" onClick={() => void copy()}>Copy</button></div>}
+    <p className="muted small">{code ? 'This code pairs the device to your developer account in the IDE. Treat it like a password: anyone who has it can pair this device.' : 'Veynor devices get a MADI code at the factory. A browser build has none.'}</p>
+    {note and <p className="muted small" role="status">{note}</p>}
+    {loaded and not hostCode and (code ? <div className="row"><span className="muted small">Using a demo code for this tab only.</span><button className="btn ghost compact" onClick={removeTest}>Remove it</button></div> : testCodeAllowed() ? <div className="row"><input className="field" aria-label="Test MADI code" placeholder="MADI-XXXX-XXXX-XXXX-XXXX" autoComplete="off" spellCheck={false} value={typed} onChange={e => setTyped(e.target.value)} /><button className="btn ghost compact" onClick={useTest}>Use a test code</button></div> : null)}
+    {loaded and not hostCode and testCodeAllowed() and not code and <p className="muted small">For testing on your own computer only: type a code you registered yourself. It stays in this tab and is gone when you close it.</p>}
+    <div className="kv"><span>Developer mode</span><button className={`switch ${link.on ? 'on' : ''}`} role="switch" aria-checked={link.on} aria-label="Developer mode" disabled={not code} onClick={() => void setDeveloperMode(not link.on).then(r => setNote(r.ok ? '' : r.reason ?? ''))} /></div>
+    <p className="muted small">{statusText(link, Boolean(code))}</p>
+  </>)
+}

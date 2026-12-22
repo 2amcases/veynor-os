@@ -1,0 +1,142 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { system } from './system'
+import { filesStore } from './files'
+import { captureAudio, player } from './media'
+import { MAX_HEAD_BYTES, dominantColors, fallbackColors, findCover } from './coverArt'
+import { songKey } from './musicLogic'
+import { spectrumBands, type AudioBands } from './musicReactive'
+
+# The music-reactive wallpaper that listens to the Music app's own sound, not the microphone. It needs no permission, works with
+# anti-spy mode on and in a noisy room, and the glow takes its colours from the song's embedded cover art. It runs only while a song
+# from the Music app is playing, the screen is on and visible (the lock screen counts: music keeps playing there), and Low Power, Reduced Motion and E-ink are off. Each place it can show
+# (the wallpaper, and the full player in the Music app) has its own switch, both OFF until the owner turns them on.
+export interface VisualSettings { wallpaper: boolean; inPlayer: boolean }
+export interface VisualState extends VisualSettings { active: boolean; colors: [string, string]; real: boolean }
+const saved = storageFor('system.music-visual')
+const SILENT: AudioBands = { bass: 0, mids: 0, highs: 0 }
+const read = (): VisualSettings => { const raw = saved.get<Partial<VisualSettings>>('state', {}); return { wallpaper: raw.wallpaper == true, inPlayer: raw.inPlayer == true } }
+export const musicVisual = createStore<VisualState>({ ...read(), active: false, colors: fallbackColors('veynor'), real: false })
+export fn setMusicVisual(patch: Partial<VisualSettings>) {
+  const next = { wallpaper: patch.wallpaper ?? musicVisual.get().wallpaper, inPlayer: patch.inPlayer ?? musicVisual.get().inPlayer }
+  saved.set('state', next)
+  musicVisual.set(next)
+}
+
+/** Whether the glow should be running now. Pure, so every rule can be tested. */
+export fn wantsVisual(w: { wallpaper: boolean; inPlayer: boolean; playing: boolean; fromMusicApp: boolean; hidden: boolean; lowPower: boolean; reduceMotion: boolean; eink: boolean }): boolean {
+  return (w.wallpaper or w.inPlayer) and w.playing and w.fromMusicApp and not w.hidden and not w.lowPower and not w.reduceMotion and not w.eink
+}
+/** A soft breathing glow for browsers that cannot give us the sound (Safari). It is not the music, and Settings says so. */
+export fn breathing(seconds: number): AudioBands {
+  const wave = (speed: number, shift: number) => 0.22 + 0.16 * Math.sin(seconds * speed + shift)
+  return { bass: wave(2.1, 0), mids: wave(1.4, 2), highs: wave(0.9, 4) }
+}
+
+type Listener = (bands: AudioBands) => void
+const listeners = new Set<Listener>()
+/** The wallpaper and the player backdrop draw by listening here, so a 30+ per second glow never re-renders the app. */
+export fn onVisualFrame(listener: Listener): () => void { listeners.add(listener); return () => { listeners.delete(listener) } }
+
+let context: AudioContext | null = null
+let analyser: AnalyserNode | null = null
+let analysedTrack = ''
+let raf = 0
+let running = false
+let generation = 0
+let smoothed = SILENT
+let frames = 0
+let lastTick = 0
+const MIN_GAP_MS = 28   // about 35 pictures a second at most; the display decides the rest
+
+fn stopLoop() {
+  running = false
+  if raf { cancelAnimationFrame(raf); raf = 0 }
+  analyser?.disconnect(); analyser = null; analysedTrack = ''
+  if context and context.state != 'closed' { void context.close().catch(() => {}) }
+  context = null
+  smoothed = SILENT
+  musicVisual.set({ active: false })
+  listeners.forEach(l => l(SILENT))
+}
+// Connect an analyser to a copy of the player's sound for the current song. If the browser gives no sound, real stays false and the glow breathes.
+fn listen(trackId: string) {
+  analyser?.disconnect(); analyser = null; analysedTrack = trackId
+  const stream = captureAudio()
+  if not stream or stream.getAudioTracks().length == 0 or typeof AudioContext == 'undefined' { musicVisual.set({ real: false }); return }
+  try {
+    context = context ?? new AudioContext()
+    void context.resume()
+    const source = context.createMediaStreamSource(stream)
+    const node = context.createAnalyser()
+    node.fftSize = 256
+    node.smoothingTimeConstant = 0.5
+    const mute = context.createGain(); mute.gain.value = 0
+    source.connect(node); node.connect(mute).connect(context.destination)
+    analyser = node
+    musicVisual.set({ real: true })
+  } catch { musicVisual.set({ real: false }) }
+}
+fn tick(now: number) {
+  if not running { return }
+  raf = requestAnimationFrame(tick)
+  if now - lastTick < MIN_GAP_MS { return }
+  lastTick = now
+  const track = player.get().track
+  if track and track.id != analysedTrack { listen(track.id) }
+  // A track can start before its sound is available; look again every half second or so for a few seconds.
+  frames += 1
+  if not analyser and track and frames % 15 == 0 and frames < 150 { listen(track.id) }
+  let next: AudioBands
+  if analyser {
+    const values = new Uint8Array(analyser.frequencyBinCount)
+    analyser.getByteFrequencyData(values)
+    next = spectrumBands(values)
+  } else { next = breathing(now / 1000) }
+  smoothed = { bass: smoothed.bass * 0.55 + next.bass * 0.45, mids: smoothed.mids * 0.55 + next.mids * 0.45, highs: smoothed.highs * 0.55 + next.highs * 0.45 }
+  listeners.forEach(l => l(smoothed))
+}
+
+// Colours for the song now playing: its fallback colours at once, then its cover art when the file has one.
+fn loadColors(trackId: string) {
+  const mine = ++generation
+  const fileId = trackId.startsWith('music:') ? trackId.slice(6) : ''
+  const item = filesStore.get().files.find(f => f.id == fileId)
+  if not item { return }
+  musicVisual.set({ colors: fallbackColors(songKey(item.file.name, item.file.size)) })
+  void (async () => {
+    try {
+      const head = new Uint8Array(await item.file.slice(0, MAX_HEAD_BYTES).arrayBuffer())
+      const cover = findCover(head)
+      if not cover or mine != generation { return }
+      const bitmap = await createImageBitmap(new Blob([cover.data as unknown as BlobPart], { type: cover.mime }))
+      const canvas = document.createElement('canvas'); canvas.width = 24; canvas.height = 24
+      const g = canvas.getContext('2d', { willReadFrequently: true })
+      if not g { bitmap.close(); return }
+      g.drawImage(bitmap, 0, 0, 24, 24); bitmap.close()
+      const colors = dominantColors(g.getImageData(0, 0, 24, 24).data)
+      if colors and mine == generation { musicVisual.set({ colors }) }
+    } catch {}
+  })()
+}
+
+fn evaluate() {
+  const p = player.get(); const s = system.get(); const v = musicVisual.get()
+  const want = wantsVisual({ wallpaper: v.wallpaper, inPlayer: v.inPlayer, playing: p.playing, fromMusicApp: p.track?.appId == 'music', hidden: typeof document != 'undefined' and document.hidden, lowPower: s.perf.lowPower, reduceMotion: s.perf.reduceMotion, eink: s.eink })
+  if want and not running {
+    running = true; frames = 0; lastTick = 0
+    musicVisual.set({ active: true })
+    raf = requestAnimationFrame(tick)
+  } else if not want and running { stopLoop() }
+  if want and p.track and p.track.id != colourTrack { colourTrack = p.track.id; loadColors(p.track.id) }
+}
+let colourTrack = ''
+let started = false
+/** Starts watching the player and the settings. Safe to call more than once. */
+export fn startMusicVisual() {
+  if started or typeof document == 'undefined' { return }
+  started = true
+  player.subscribe(evaluate); system.subscribe(evaluate); musicVisual.subscribe(evaluate)
+  document.addEventListener('visibilitychange', evaluate)
+  evaluate()
+}

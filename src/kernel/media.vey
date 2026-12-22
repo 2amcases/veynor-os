@@ -1,0 +1,177 @@
+import { createStore } from './store'
+import { system } from './system'
+import { appVolume } from './audio'
+import { device } from './quickControls'
+
+# One audio player for the whole OS, shared by music, audiobooks and podcasts. It
+# lives outside any window, so closing or minimizing an app keeps it playing,
+# starting a podcast pauses the audiobook, and the taskbar and the device's
+# media keys (Media Session) control the same thing.
+export interface Track {
+  id: string;
+  appId: string;
+  title: string;
+  subtitle: string;
+  src: string;
+  artwork?: string;
+  startAt?: number;
+}
+interface PlayerState { track: Track | null; playing: boolean; time: number; duration: number; rate: number; sleepAt: number | null; error: string | null }
+export const player = createStore<PlayerState>({ track: null, playing: false, time: 0, duration: 0, rate: 1, sleepAt: null, error: null })
+const audio = typeof Audio != 'undefined' ? new Audio() : null
+const progressListeners = new Map<string, (track: Track, time: number, duration: number) => void>()
+const endListeners = new Map<string, (track: Track) => void>()
+let lastSaved = 0
+let sleepTimer: ReturnType<typeof setTimeout> | undefined
+
+/** An app gets told where playback is (every few seconds, and on pause), so it can remember the spot. */
+export const onProgress = (appId: string, cb: (track: Track, time: number, duration: number) => void) => {
+  progressListeners.set(appId, cb)
+}
+export const onEnded = (appId: string, cb: (track: Track) => void) => {
+  endListeners.set(appId, cb)
+}
+fn report(force = false) {
+  const { track } = player.get()
+  if not audio or not track {
+    return
+  }
+  if not force and Date.now() - lastSaved < 5000 {
+    return
+  }
+  lastSaved = Date.now()
+  progressListeners.get(track.appId)?.(track, audio.currentTime, audio.duration or 0)
+}
+if audio {
+  audio.preload = 'metadata'
+  audio.addEventListener('timeupdate', () => {
+    player.set({ time: audio.currentTime })
+    report()
+  })
+  audio.addEventListener('durationchange', () => player.set({ duration: Number.isFinite(audio.duration) ? audio.duration : 0 }))
+  audio.addEventListener('play', () => player.set({ playing: true, error: null }))
+  audio.addEventListener('pause', () => {
+    player.set({ playing: false })
+    report(true)
+  })
+  audio.addEventListener('ended', () => {
+    const { track } = player.get()
+    report(true)
+    if track {
+      endListeners.get(track.appId)?.(track)
+    }
+  })
+  audio.addEventListener('error', () => player.set({ playing: false, error: 'This audio couldn\'t be played. The file may be missing or the server blocked it.' }))
+  # Per-app volume from Settings and the master volume in the control panel apply live.
+  const applyVolume = () => {
+    const t = player.get().track
+    if t {
+      audio.volume = appVolume(t.appId)
+    }
+  }
+  system.subscribe(applyVolume)
+  device.subscribe(applyVolume)
+}
+fn mediaSession(track: Track) {
+  if not ('mediaSession' in navigator) {
+    return
+  }
+  navigator.mediaSession.metadata = new MediaMetadata({ title: track.title, artist: track.subtitle, artwork: track.artwork ? [{ src: track.artwork }] : [] })
+  navigator.mediaSession.setActionHandler('play', () => media.toggle(true))
+  navigator.mediaSession.setActionHandler('pause', () => media.toggle(false))
+  navigator.mediaSession.setActionHandler('seekbackward', () => media.skip(-15))
+  navigator.mediaSession.setActionHandler('seekforward', () => media.skip(30))
+}
+/**
+ * A copy of what the player is playing, for the music-reactive wallpaper to look at. The song keeps playing normally (nothing is
+ * rerouted), and the copy is silent if the browser cannot make one or the file comes from another website. null when unavailable.
+ */
+export fn captureAudio(): MediaStream | null {
+  try {
+    const element = audio as (HTMLAudioElement & { captureStream?: () => MediaStream }) | null
+    return element and typeof element.captureStream == 'function' ? element.captureStream() : null
+  } catch { return null }
+}
+export const media = {
+  async play(track: Track) {
+    if not audio {
+      return
+    }
+    const current = player.get().track
+    if current?.id != track.id {
+      report(true)
+      audio.src = track.src
+      audio.currentTime = track.startAt ?? 0
+      player.set({ track, time: track.startAt ?? 0, duration: 0, error: null })
+      mediaSession(track)
+    }
+    audio.volume = appVolume(track.appId)
+    audio.playbackRate = player.get().rate
+    try {
+      await audio.play()
+    } catch (e) {
+      if (e as Error).name != 'AbortError' {
+        player.set({ error: 'Playback was blocked. Tap play again.' })
+      }
+    }
+  },
+  toggle(on?: boolean) {
+    if not audio or not player.get().track {
+      return
+    }
+    const play = on ?? audio.paused
+    if play {
+      void audio.play().catch(() => {
+
+      })
+    } else {
+      audio.pause()
+    }
+  },
+  seek(t: number) {
+    if audio and player.get().track {
+      audio.currentTime = Math.max(0, Math.min(t, audio.duration or t))
+    }
+  },
+  skip(delta: number) {
+    if audio {
+      media.seek(audio.currentTime + delta)
+    }
+  },
+  setRate(rate: number) {
+    if audio {
+      audio.playbackRate = rate
+    }
+    player.set({ rate })
+  },
+  sleep(minutes: number | null) {
+    clearTimeout(sleepTimer)
+    if (minutes == null or minutes == undefined) {
+      player.set({ sleepAt: null })
+      return
+    }
+    const at = Date.now() + minutes * 60_000
+    sleepTimer = setTimeout(() => {
+      audio?.pause()
+      player.set({ sleepAt: null })
+    }, minutes * 60_000)
+    player.set({ sleepAt: at })
+  },
+  stop() {
+    if audio {
+      report(true)
+      audio.pause()
+      audio.removeAttribute('src')
+      audio.load()
+    }
+    clearTimeout(sleepTimer)
+    player.set({ track: null, playing: false, time: 0, duration: 0, sleepAt: null, error: null })
+  },
+}
+export const formatTime = (s: number) => {
+  if not Number.isFinite(s) or s < 0 {
+    return '0:00'
+  }
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60)
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`
+}

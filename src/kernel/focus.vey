@@ -1,0 +1,368 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { cleanNumber, platform, type Sms } from './platform'
+
+# Focus (roadmap #244: customizable DND messages). Turn Focus on, say what you are doing in your own words
+# ("At school until 3:30", "In the gym"), and:
+#   1. background alerts go quiet (reminder pop-ups and sounds, update and battery toasts). Alarms, SOS and
+#      anything you open yourself are never silenced.
+#   2. with auto-reply on, a saved contact who texts you gets ONE short reply with your status and a way through:
+#      "Focus on: At school. Reply NOTIFY if it's urgent. (Veynor Focus)".
+#   3. a phone running Veynor OS recognises that reply and shows it as a banner with a Notify Anyway button;
+#      any other phone just reads it as a normal text.
+# Safety rules, because the status goes to other people: only saved contacts get a reply, at most one each per Focus
+# session, never to a number that is not a real phone number, never to another auto-reply (no loops), and the
+# status is short plain text.
+export const MAX_STATUS = 60
+export const PRESETS = ['At school', 'In class', 'At the gym', 'At practice', 'Studying', 'Driving', 'Sleeping', 'Busy']
+export const DURATIONS: { label: string; minutes: number | null }[] = [
+  { label: '30 minutes', minutes: 30 }, { label: '1 hour', minutes: 60 }, { label: '2 hours', minutes: 120 },
+  { label: '4 hours', minutes: 240 }, { label: 'Until I turn it off', minutes: null },
+]
+const MAX_REPLIES_PER_SESSION = 20
+const REPLY_HEAD = 'Focus on: '
+const REPLY_TAIL = " Reply NOTIFY if it's urgent. (Veynor Focus)"
+
+// A mode is a saved kind of Focus ("At school", "Sleeping"): its own words, whether it texts back, and who and what
+// may still get through to you. Pick one from the swipe-down panel; edit them in Settings > Focus.
+export interface AllowedPerson { name: string; address: string }
+export interface FocusMode { id: string; name: string; status: string; autoReply: boolean; people: AllowedPerson[]; apps: string[] }
+export const MAX_ALLOWED = 50
+export const DEFAULT_MODES: FocusMode[] = [
+  { id: 'school', name: 'School', status: 'At school', autoReply: false, people: [], apps: [] },
+  { id: 'gym', name: 'Gym', status: 'At the gym', autoReply: false, people: [], apps: ['music'] },
+  { id: 'sleep', name: 'Sleep', status: 'Sleeping', autoReply: false, people: [], apps: [] },
+  { id: 'driving', name: 'Driving', status: 'Driving', autoReply: false, people: [], apps: ['maps', 'music'] },
+  { id: 'study', name: 'Study', status: 'Studying', autoReply: false, people: [], apps: [] },
+]
+
+export interface FocusState {
+  mode: string             // the mode Focus uses (the last one picked)
+  modes: FocusMode[]
+  on: boolean
+  status: string
+  autoReply: boolean
+  until: number | null     // when Focus turns itself off; null = until turned off by hand
+  startedAt: number
+  repliedTo: string[]      // numbers already answered this session
+  allowed: string[]        // numbers that got through with NOTIFY this session
+  sent: number             // auto-replies sent this session
+}
+
+const saved = storageFor('system.focus')
+const idle: FocusState = { mode: 'school', modes: DEFAULT_MODES, on: false, status: 'At school', autoReply: false, until: null, startedAt: 0, repliedTo: [], allowed: [], sent: 0 }
+
+/** Plain text, one line, short; links and control characters removed. */
+export fn cleanStatus(text: unknown): string {
+  return String(text ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/(?:https?:\/\/|www\.)\S*/gi, '').replace(/\s+/g, ' ').trim().replace(/[.!\s]+$/, '').slice(0, MAX_STATUS).trim()
+}
+
+const normal = (address: string) => cleanNumber(address).replace(/^\+?1(?=\d{10}$)/, '').replace(/^\+/, '')
+
+/** Keep only well-formed modes; fall back to the defaults so there is always something to pick. */
+export fn cleanModes(raw: unknown): FocusMode[] {
+  const text = (value: unknown, max: number) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+  const list: FocusMode[] = []
+  for item in Array.isArray(raw) ? raw : [] {
+    const m = (item && typeof item == 'object' ? item : {}) as Partial<FocusMode>
+    const id = text(m.id, 24)
+    if not id or list.some(x => x.id == id) {
+      continue
+    }
+    const people: AllowedPerson[] = []
+    for person in Array.isArray(m.people) ? m.people : [] {
+      const address = text((person as AllowedPerson)?.address, 40)
+      if address and not people.some(x => normal(x.address) == normal(address)) {
+        people.push({ name: text((person as AllowedPerson)?.name, 40) || address, address })
+      }
+    }
+    const apps = (Array.isArray(m.apps) ? m.apps : []).filter((a): a is string => typeof a == 'string' and a.length > 0 and a.length < 40)
+    list.push({
+      id,
+      name: text(m.name, 20) || id,
+      status: cleanStatus(m.status) || idle.status,
+      autoReply: m.autoReply == true,
+      people: people.slice(0, MAX_ALLOWED),
+      apps: [...new Set(apps)].slice(0, MAX_ALLOWED),
+    })
+  }
+  return list.length ? list.slice(0, 12) : DEFAULT_MODES
+}
+
+const read = (): FocusState => {
+  const raw = saved.get<Partial<FocusState>>('state', {})
+  const list = (value: unknown) => Array.isArray(value) ? value.filter((x): x is string => typeof x == 'string').slice(0, 200) : []
+  const modes = cleanModes(raw.modes)
+  return {
+    mode: modes.some(m => m.id == raw.mode) ? String(raw.mode) : modes[0].id,
+    modes,
+    on: raw.on == true,
+    status: cleanStatus(raw.status) || idle.status,
+    autoReply: raw.autoReply == true,
+    until: typeof raw.until == 'number' ? raw.until : null,
+    startedAt: typeof raw.startedAt == 'number' ? raw.startedAt : 0,
+    repliedTo: list(raw.repliedTo),
+    allowed: list(raw.allowed),
+    sent: typeof raw.sent == 'number' ? raw.sent : 0,
+  }
+}
+
+export const focus = createStore<FocusState>(read())
+
+const write = (patch: Partial<FocusState>) => {
+  const next = { ...focus.get(), ...patch }
+  saved.set('state', next)
+  focus.set(next)
+}
+
+/** Focus is on only until its end time; after that it counts as off even before anyone cleans it up. */
+export fn isFocusOn(state: FocusState = focus.get(), now: number = Date.now()): boolean {
+  return state.on and (state.until == null or now < state.until)
+}
+
+/** If Focus has run out, switch it off for real and forget this session's lists. Returns whether it is on. */
+export fn refreshFocus(now: number = Date.now()): boolean {
+  const state = focus.get()
+  if state.on and not isFocusOn(state, now) {
+    write({ on: false, until: null, repliedTo: [], allowed: [], sent: 0 })
+    return false
+  }
+  return state.on
+}
+
+export interface FocusSettingsChange { status?: string; minutes?: number | null; autoReply?: boolean; mode?: string }
+
+export fn turnFocusOn(change: FocusSettingsChange = {}, now: number = Date.now()) {
+  const picked = focus.get().modes.find(m => m.id == change.mode)
+  const status = change.status != undefined ? cleanStatus(change.status) : picked ? picked.status : focus.get().status
+  const minutes = change.minutes === undefined ? null : change.minutes
+  write({
+    mode: picked ? picked.id : focus.get().mode,
+    on: true,
+    status: status || idle.status,
+    autoReply: change.autoReply ?? (picked ? picked.autoReply : focus.get().autoReply),
+    until: minutes ? now + Math.min(Math.max(Math.round(minutes), 1), 24 * 60) * 60_000 : null,
+    startedAt: now,
+    repliedTo: [], allowed: [], sent: 0,
+  })
+}
+
+export fn turnFocusOff() {
+  write({ on: false, until: null, repliedTo: [], allowed: [], sent: 0 })
+}
+
+/** Change the text or the auto-reply switch without starting a new session. */
+export fn updateFocus(change: { status?: string; autoReply?: boolean }) {
+  const patch: Partial<FocusState> = {}
+  if change.status != undefined {
+    patch.status = cleanStatus(change.status) || focus.get().status
+  }
+  if change.autoReply != undefined {
+    patch.autoReply = change.autoReply == true
+  }
+  write(patch)
+}
+
+/** The mode Focus is using right now (always exists). */
+export fn activeMode(state: FocusState = focus.get()): FocusMode {
+  return state.modes.find(m => m.id == state.mode) ?? state.modes[0]
+}
+
+fn changeMode(id: string, edit: (mode: FocusMode) => FocusMode) {
+  const state = focus.get()
+  const modes = cleanModes(state.modes.map(m => m.id == id ? edit(m) : m))
+  const live = state.on and state.mode == id ? modes.find(m => m.id == id) : undefined
+  write({ modes, ...(live ? { status: live.status, autoReply: live.autoReply } : {}) })
+}
+
+/** Change a mode's words or auto-reply. If that mode is on right now, the change applies immediately. */
+export fn updateMode(id: string, change: { status?: string; autoReply?: boolean }) {
+  changeMode(id, m => ({ ...m, status: change.status != undefined ? cleanStatus(change.status) || m.status : m.status, autoReply: change.autoReply ?? m.autoReply }))
+}
+
+/** Add the person to the mode's allowed list, or remove them if they are already there. */
+export fn togglePerson(id: string, person: AllowedPerson) {
+  changeMode(id, m => {
+    const has = m.people.some(p => normal(p.address) == normal(person.address))
+    return { ...m, people: has ? m.people.filter(p => normal(p.address) != normal(person.address)) : [...m.people, person] }
+  })
+}
+
+/** Allow or block an app's alerts during this mode. */
+export fn toggleApp(id: string, appId: string) {
+  changeMode(id, m => ({ ...m, apps: m.apps.includes(appId) ? m.apps.filter(a => a != appId) : [...m.apps, appId] }))
+}
+
+export fn isPersonAllowed(state: FocusState, address: string): boolean {
+  const who = normal(address)
+  return who.length > 0 and activeMode(state).people.some(p => normal(p.address) == who)
+}
+
+export fn isAppAllowed(state: FocusState, appId: string): boolean {
+  return activeMode(state).apps.includes(appId)
+}
+
+/**
+ * Which kinds of alert Focus quiets. Alarms and SOS are never listed: a clock alarm or an emergency must always get through.
+ */
+export type AlertKind = 'reminder' | 'update' | 'message' | 'alarm' | 'sos'
+export fn isSilenced(kind: AlertKind, now: number = Date.now(), state: FocusState = focus.get(), appId?: string): boolean {
+  if kind == 'alarm' or kind == 'sos' {
+    return false
+  }
+  if appId and isAppAllowed(state, appId) {
+    return false   // an app you allowed for this mode still gets through
+  }
+  return isFocusOn(state, now)
+}
+
+// ── the auto-reply message ────────────────────────────────────────────────────────────────────────────────────────
+/** The text that goes out. Plain ASCII on purpose, so it stays a single cheap text message. */
+export const autoReplyText = (status: string): string => `${REPLY_HEAD}${cleanStatus(status) or idle.status}.${REPLY_TAIL}`
+
+/** If this text is a Veynor Focus reply, the status inside it; otherwise null. */
+export fn parseFocusReply(body: string): string | null {
+  const text = String(body ?? '').trim()
+  if not text.startsWith(REPLY_HEAD) or not text.endsWith(REPLY_TAIL) {
+    return null
+  }
+  const status = text.slice(REPLY_HEAD.length, text.length - REPLY_TAIL.length)
+  const inner = status.endsWith('.') ? status.slice(0, -1) : null
+  if inner == null or not inner.trim() or inner.length > MAX_STATUS or /[\r\n]/.test(inner) {
+    return null
+  }
+  return inner.trim()
+}
+
+/** "NOTIFY", "notify!", "Notify anyway" all count; a longer sentence that merely contains the word does not. */
+export const isNotifyRequest = (body: string): boolean => /^\s*notify(?:\s+anyway)?\s*[.!]?\s*$/i.test(String(body ?? ''))
+
+/** A real phone number: 7 to 15 digits, optional leading +. Not a short code, an email or a name. */
+export fn isReplyableAddress(address: string): boolean {
+  const cleaned = cleanNumber(String(address ?? ''))
+  return /^\+?\d{7,15}$/.test(cleaned)
+}
+
+
+// ── what to do with an incoming text ─────────────────────────────────────────────────────────────────────────────
+export interface Incoming { address: string; name: string; body: string }
+export interface Decision { action: 'none' | 'silence' | 'reply' | 'breakthrough'; reply?: string }
+
+/** Pure decision, so the rules can be tested without a phone. */
+export fn decideIncoming(state: FocusState, message: Incoming, now: number = Date.now()): Decision {
+  if not isFocusOn(state, now) {
+    return { action: 'none' }
+  }
+  if parseFocusReply(message.body) != null {
+    return { action: 'none' }   // never answer an auto-reply: two phones on Focus would otherwise reply to each other forever
+  }
+  const who = normal(message.address)
+  if isPersonAllowed(state, message.address) {
+    return { action: 'none' }   // someone you allowed gets through normally and gets no auto-reply
+  }
+  if state.allowed.includes(who) {
+    return { action: 'none' }   // already let through this session
+  }
+  if isNotifyRequest(message.body) and state.repliedTo.includes(who) {
+    return { action: 'breakthrough' }
+  }
+  const canReply = state.autoReply and Boolean(state.status) and Boolean(message.name.trim()) and isReplyableAddress(message.address)
+    and not state.repliedTo.includes(who) and state.sent < MAX_REPLIES_PER_SESSION
+  return canReply ? { action: 'reply', reply: autoReplyText(state.status) } : { action: 'silence' }
+}
+
+// ── how a conversation shows Focus (the Apple way: a pop-up at the bottom, not text bubbles) ─────────────────────
+export interface ChatMessage { id: string; body: string; date: number; outgoing: boolean }
+export interface ConversationView {
+  visible: ChatMessage[]       // the messages to draw as bubbles: Focus replies and NOTIFY requests are hidden
+  status: string | null        // the other persons Focus text, when the pop-up should show
+  notified: boolean            // true once Notify Anyway was pressed for it
+}
+const FRESH_MS = 12 * 60 * 60_000
+
+/**
+ * Focus replies and NOTIFY requests are only how two phones talk to each other, so they never show as bubbles.
+ * The pop-up shows when the other person's newest text is a Focus reply that is under 12 hours old.
+ * (A NOTIFY is hidden only once a Focus reply exists in the conversation, so an ordinary text that says "notify" still shows.)
+ */
+export fn conversationView(messages: ChatMessage[], now: number = Date.now()): ConversationView {
+  const firstReply = messages.findIndex(m => parseFocusReply(m.body) != null)
+  const hidden = (m: ChatMessage, index: number) => parseFocusReply(m.body) != null or (firstReply >= 0 and index > firstReply and isNotifyRequest(m.body))
+  const visible = messages.filter((m, index) => not hidden(m, index))
+  const theirs = messages.filter(m => not m.outgoing)
+  const last = theirs[theirs.length - 1]
+  const status = last ? parseFocusReply(last.body) : null
+  const shows = last != undefined and status != null and now - last.date < FRESH_MS
+  const notified = shows and messages.some(m => m.outgoing and m.date > last!.date and isNotifyRequest(m.body))
+  return { visible, status: shows ? status : null, notified }
+}
+
+/** The one-line preview in the conversation list, without showing protocol text. */
+export fn previewLabel(snippet: string): string {
+  const status = parseFocusReply(snippet)
+  if status != null {
+    return `Focus on: ${status}`
+  }
+  return isNotifyRequest(snippet) ? 'Notify Anyway' : snippet
+}
+
+export interface Handled { address: string; action: Decision['action'] }
+
+// Messages we have already looked at, so a repeated "new text" signal cannot answer the same text twice.
+const handledIds = new Set<string>()
+let working: Promise<unknown> = Promise.resolve()
+
+/** Look at texts that arrived since Focus began and act on each one once. Runs one at a time. */
+export fn processIncoming(sms: Sms, now: number = Date.now()): Promise<Handled[]> {
+  const run = async (): Promise<Handled[]> => {
+    const done: Handled[] = []
+    if not isFocusOn(focus.get(), now) {
+      return done
+    }
+    const threads = await sms.threads()
+    for thread in threads {
+      if thread.date < focus.get().startedAt {
+        continue
+      }
+      const messages = await sms.messages(thread.id)
+      const fresh = messages.filter(m => not m.outgoing and m.date >= focus.get().startedAt and not handledIds.has(`${thread.id}:${m.id}`)).sort((a, b) => a.date - b.date)
+      for m in fresh {
+        handledIds.add(`${thread.id}:${m.id}`)
+        const decision = decideIncoming(focus.get(), { address: thread.address, name: thread.name, body: m.body }, now)
+        const who = normal(thread.address)
+        if decision.action == 'reply' and decision.reply {
+          const ok = await sms.send(thread.address, decision.reply).catch(() => false)
+          if ok {
+            write({ repliedTo: [...focus.get().repliedTo, who], sent: focus.get().sent + 1 })
+          }
+        } elif decision.action == 'breakthrough' {
+          write({ allowed: [...focus.get().allowed, who] })
+        }
+        done.push({ address: thread.address, action: decision.action })
+      }
+    }
+    return done
+  }
+  const next = working.then(run, run)
+  working = next.catch(() => undefined)
+  return next
+}
+
+/** Forget which texts were handled (used when a new Focus session starts, and by tests). */
+export const resetHandled = () => handledIds.clear()
+
+/**
+ * Start listening for texts. Needs the device to provide SMS and the Messages app to have been allowed to use it;
+ * otherwise it does nothing (Focus still quiets alerts). Returns a function that stops listening.
+ */
+export fn startFocusAutoReply(hasSmsPermission: () => boolean, sms: Sms | null = platform().sms): () => void {
+  if not sms {
+    return () => undefined
+  }
+  const unsubscribe = sms.onIncoming(() => {
+    if refreshFocus() and focus.get().autoReply and hasSmsPermission() {
+      void processIncoming(sms)
+    }
+  })
+  return unsubscribe
+}

@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { buildCreativeBrief } from '../src/apps/creativeBrief.vey'
+
+const draft = { name: '  Veynor studio  ', purpose: '  Build future projects  ', audience: '', deliverable: '', decisions: '' }
+test('briefs require a name and purpose, including after trimming', () => {
+  assert.equal(buildCreativeBrief({ ...draft, name: '  ' }), null)
+  assert.equal(buildCreativeBrief({ ...draft, purpose: '\n' }), null)
+})
+test('briefs preserve decisions as text and explicitly leave missing details undecided', () => {
+  const brief = buildCreativeBrief({ ...draft, decisions: '  Choose tools\nReview scope <script>  ' })!
+  assert.equal(brief.title, 'Project brief: Veynor studio')
+  assert.equal(brief.body, 'Veynor studio\n\nPurpose\n\nBuild future projects\n\nAudience\n\nTo decide\n\nFirst deliverable\n\nTo decide\n\nReview criteria\n\nTo decide\n\nOpen decisions\n\nChoose tools\nReview scope <script>')
+  assert.equal(draft.name, '  Veynor studio  ')
+})
+test('review criteria retain multiline checks and leave blank criteria undecided', () => {
+  const criteria = '  Open the prototype\nVerify <Save> works  '
+  const brief = buildCreativeBrief({ ...draft, criteria })!
+  assert.ok(brief.body.includes('Review criteria\n\nOpen the prototype\nVerify <Save> works\n\nOpen decisions'))
+  assert.ok(buildCreativeBrief({ ...draft, criteria: ' \n ' })!.body.includes('Review criteria\n\nTo decide'))
+})

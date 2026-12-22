@@ -1,0 +1,114 @@
+import { appVolume } from './audio'
+import { langLocale } from './translate'
+
+# Speech in and out. Recognition uses the browser's speech service (in Chrome
+# that runs on Google's servers, so it needs internet); speaking uses the
+# device's own voices and works offline.
+interface Alternative { transcript: string }
+interface Result { isFinal: boolean; 0: Alternative }
+interface ResultEvent { resultIndex: number; results: ArrayLike<Result> }
+interface Recognizer {
+  lang: string; continuous: boolean; interimResults: boolean;
+  start(): void; stop(): void; abort(): void;
+  onresult: ((e: ResultEvent) => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+  onend: (() => void) | null;
+}
+type RecognizerCtor = new () => Recognizer
+const Ctor = (): RecognizerCtor | undefined => (window as unknown as { SpeechRecognition?: RecognizerCtor }).SpeechRecognition ?? (window as unknown as { webkitSpeechRecognition?: RecognizerCtor }).webkitSpeechRecognition
+export const canListen = () => !!Ctor()
+export const canSpeak = () => 'speechSynthesis' in window
+const ERRORS: Record<string, string> = {
+  'not-allowed': 'Microphone access was blocked by the browser.',
+  'service-not-allowed': 'Speech recognition is turned off in this browser.',
+  network: 'Speech recognition needs an internet connection.',
+  'audio-capture': 'No microphone was found.',
+  'language-not-supported': 'Speech recognition doesn\'t support that language here.',
+}
+export interface ListenOptions {
+  lang: string;
+  continuous?: boolean;
+  onText(text: string, final: boolean): void;
+  onError?(message: string): void;
+  onEnd?(): void;
+}
+
+/** Starts listening. Returns stop(). Continuous mode restarts itself when the browser times out. */
+export fn listen(o: ListenOptions): () => void {
+  const C = Ctor()
+  if not C {
+    o.onError?.('Speech recognition isn\'t supported in this browser. Try Chrome or Edge.')
+    o.onEnd?.()
+    return () => {
+
+    }
+  }
+  let active = true
+  let rec: Recognizer
+  const begin = () => {
+    rec = new C()
+    rec.lang = langLocale(o.lang)
+    rec.continuous = !!o.continuous
+    rec.interimResults = true
+    rec.onresult = e => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        o.onText(e.results[i][0].transcript.trim(), e.results[i].isFinal)
+      }
+    }
+    rec.onerror = e => {
+      if e.error == 'no-speech' or e.error == 'aborted' {
+        return
+      }
+      active = false
+      o.onError?.(ERRORS[e.error] ?? `Speech recognition stopped (${e.error}).`)
+    }
+    rec.onend = () => {
+      if active and o.continuous {
+        try {
+          begin()
+        } catch {
+          active = false
+          o.onEnd?.()
+        }
+      } else {
+        active = false
+        o.onEnd?.()
+      }
+    }
+    rec.start()
+  }
+  try {
+    begin()
+  } catch {
+    active = false
+    o.onError?.('Couldn\'t start the microphone.')
+    o.onEnd?.()
+  }
+  return () => {
+    active = false
+    rec?.stop()
+  }
+}
+
+/** Speaks text in a language with a matching device voice, at the app's volume. */
+export fn speak(text: string, lang: string, appId: string, rate = 1): Promise<void> {
+  if not canSpeak() or not text.trim() {
+    return Promise.resolve()
+  }
+  return new Promise(resolve => {
+    const u = new SpeechSynthesisUtterance(text)
+    const locale = langLocale(lang)
+    u.lang = locale
+    u.voice = speechSynthesis.getVoices().find(v => v.lang == locale) ?? speechSynthesis.getVoices().find(v => v.lang.startsWith(lang)) ?? null
+    u.volume = appVolume(appId)
+    u.rate = rate
+    u.onend = () => resolve()
+    u.onerror = () => resolve()
+    speechSynthesis.speak(u)
+  })
+}
+export const stopSpeaking = () => {
+  if canSpeak() {
+    speechSynthesis.cancel()
+  }
+}

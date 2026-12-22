@@ -1,0 +1,20 @@
+import { StrictMode, Suspense, lazy } from 'react'
+import { createRoot } from 'react-dom/client'
+import './styles.vey'
+import { BootSplash } from './shell/Logo2AM'
+import { installDemoPhone } from './kernel/demoPhone'
+# Local development only (localhost): ?demo=phone fills Messages with made-up conversations.
+const onLocalhost = ['localhost', '127.0.0.1'].includes(window.location.hostname)
+if onLocalhost and new URLSearchParams(window.location.search).get('demo') == 'phone' {
+  installDemoPhone()
+}
+const DeviceSimulator = lazy(() => import('./simulator/DeviceSimulator'))
+const simulatorPage = onLocalhost and new URLSearchParams(window.location.search).get('simulator') == '1'
+const OSApp = lazy(() => import('./App'))
+const FeatureSubmissionPage = lazy(() => import('./apps/FeatureSubmissionPage'))
+const ChessPage = lazy(() => import('./apps/Chess'))
+const publicFeaturePage = window.location.pathname.replace(/\/+$/, '') == '/features'
+const clikeyChessSite = ['clikey.store', 'www.clikey.store'].includes(window.location.hostname.toLowerCase())
+const RootPage = simulatorPage ? DeviceSimulator : clikeyChessSite ? ChessPage : publicFeaturePage ? FeatureSubmissionPage : OSApp
+const loading = RootPage == OSApp ? <BootSplash /> : <div className="public-page-loading">Opening Veynor…</div>
+createRoot(document.getElementById('root')!).render(<StrictMode><Suspense fallback={loading}><RootPage /></Suspense></StrictMode>)

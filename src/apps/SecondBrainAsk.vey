@@ -1,0 +1,49 @@
+import { useRef, useState } from 'react'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { brainStore, type BrainAnswer } from '../kernel/secondBrain'
+import { askBrainStandalone } from '../kernel/assistantChat'
+import { localStatus } from '../kernel/localLlm'
+import { AppPage, EmptyState } from './ui'
+
+# Answers come from the on-device model only. The matching passages are always shown with their source and location.
+export default fn SecondBrainAsk(_props: AppProps) {
+  const sources = brainStore.use(s => s.sources)
+  const status = localStatus.use(s => s)
+  const [question, setQuestion] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [live, setLive] = useState('')
+  const [result, setResult] = useState<BrainAnswer | null>(null)
+  const abort = useRef<AbortController | null>(null)
+  const ask = async () => {
+    if not question.trim() or busy { return }
+    const controller = new AbortController()
+    abort.current = controller
+    setBusy(true); setLive(''); setResult(null)
+    try {
+      setResult(await askBrainStandalone(question, {
+        signal: controller.signal,
+        onToken: t => setLive(prev => prev + t),
+        // Only reached when the on-device model is switched on in Settings → Assistant. The grant is the Assistant's own network permission, used once to download the model.
+        networkAllowed: async () => hasPermission('assistant', 'network') or (await requestPermission('assistant', 'network')),
+      }))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (<AppPage title="Ask your Second Brain">
+    <p className="muted small">Written answers use the on-device model you switch on in Settings → Assistant, using only your notes. If it is off, you still get the matching passages. Nothing is sent online.</p>
+    {sources.length == 0 and <EmptyState icon="notes" title="No notes to ask about">Add some in the Library first.</EmptyState>}
+    <textarea className="field" placeholder="Ask a question, for example: How do I declare a div?" value={question} onChange={e => setQuestion(e.target.value)} />
+    <button className="btn" disabled={busy or not question.trim() or sources.length == 0} onClick={ask}>{busy ? 'Thinking…' : 'Ask'}</button>
+    {busy and <button className="btn ghost" onClick={() => abort.current?.abort()}>Stop</button>}
+    {busy and status.phase == 'downloading' and <p role="status" className="small">Downloading the model: {Math.round(status.percent)}%</p>}
+    {busy and live and <p role="status">{live}</p>}
+    {result and result.answer and <div><h3>Answer</h3><p>{result.answer}</p><p className="muted small">Drafted by a small on-device model. Check it against the sources below.</p></div>}
+    {result and not result.answer and <p role="status">{result.message}</p>}
+    {result and result.passages.length > 0 and <div><h3>Sources</h3><div className="list">{result.passages.map((p, i) => (<div key={`${p.sourceId}-${p.location}`} className="list-row">
+      <div className="list-title">[{i + 1}] {p.title}</div>
+      <div className="muted small">{p.location}</div>
+      <div className="small" style={{ whiteSpace: 'pre-wrap' }}>{p.text}</div>
+    </div>))}</div></div>}
+  </AppPage>)
+}

@@ -1,0 +1,19 @@
+# Run: npm run vey -- run examples/guide/basics.vey
+struct Task { title: string, minutes: number = 25 }
+fn describe(task: Task): string {
+  if task.minutes >= 45 { return f"Deep work: {task.title}" }
+  elif task.minutes > 0 { return f"Focus: {task.title}" }
+  else { return "Choose a duration" }
+}
+const tasks = [Task("Learn Vey"), Task("Build an app", 50)]
+const total = sum([t.minutes for t in tasks])
+for i, task in enumerate(tasks) { print(f"{i + 1}. {describe(task)}") }
+print(f"Total: {total} minutes")
+assert(total == 75)
+assert("Vey" in tasks[0].title)
+const label = match total {
+  case 0 => "Rest",
+  case 1..=90 => "Balanced",
+  else => "Take breaks"
+}
+print(label)

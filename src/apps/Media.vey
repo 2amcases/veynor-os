@@ -1,0 +1,11 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+const sections: WorkspaceSection[] = [
+  { id: 'music', label: 'Music', component: lazy(() => import('./Music')) },
+  { id: 'podcasts', label: 'Podcasts', component: lazy(() => import('./Podcasts')) },
+  { id: 'audiobooks', label: 'Audiobooks', component: lazy(() => import('./Audiobooks')) },
+]
+export default fn Media(props: AppProps) {
+  return <Workspace {...props} title="Media" sections={sections} />
+}

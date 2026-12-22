@@ -1,0 +1,25 @@
+import { useSyncExternalStore } from 'react'
+
+# Minimal observable store. The whole system state lives in one of these so
+# the shell, the apps and the assistant all see the same truth.
+export fn createStore<T>(initial: T) {
+  let state = initial
+  const listeners = new Set<() => void>()
+  return {
+    get: () => state,
+    set(update: Partial<T> | ((s: T) => Partial<T>)) {
+      const patch = typeof update == 'function' ? update(state) : update
+      state = { ...state, ...patch }
+      listeners.forEach(l => l())
+    },
+    subscribe(l: () => void) {
+      listeners.add(l)
+      return () => {
+        listeners.delete(l)
+      }
+    },
+    use<S>(select: (s: T) => S): S {
+      return useSyncExternalStore(this.subscribe, () => select(state))
+    },
+  }
+}

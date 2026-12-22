@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Assistant commands for Focus (roadmap #244).
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { interpret } = await import('../src/apps/assistantBrain.vey')
+const { focus, isFocusOn, turnFocusOff, updateFocus } = await import('../src/kernel/focus.vey')
+const { closeVault } = await import('../src/kernel/vault.vey')
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+beforeEach(() => {
+  turnFocusOff()
+  updateFocus({ status: 'At school' })
+})
+
+test('"focus at school for 2 hours" turns Focus on with that status and an end time', () => {
+  const before = Date.now()
+  assert.equal(interpret('focus at school for 2 hours'), 'Focus on: At school for 120 minutes.')
+  assert.equal(focus.get().status, 'At school')
+  assert.ok(isFocusOn())
+  assert.ok(focus.get().until! >= before + 119 * 60_000 and focus.get().until! <= Date.now() + 121 * 60_000)
+})
+
+test('other ways to say it', () => {
+  assert.equal(interpret('Focus: In the gym'), 'Focus on: In the gym until you turn it off.')
+  assert.equal(interpret('focus at the gym'), 'Focus on: At the gym until you turn it off.')
+  assert.equal(interpret('Focus: In the gym'), 'Focus on: In the gym until you turn it off.')
+  assert.equal(interpret('turn on do not disturb'), 'Focus on: In the gym until you turn it off.')   // keeps the last status
+  assert.equal(interpret('set focus to At practice for 45 minutes'), 'Focus on: At practice for 45 minutes.')
+  assert.equal(interpret('dnd'), 'Focus on: At practice until you turn it off.')
+  assert.equal(interpret('focus for 1 hour'), 'Focus on: At practice for 60 minutes.')
+  assert.equal(interpret('please start focus'), 'Focus on: At practice until you turn it off.')
+})
+
+test('turning it off', () => {
+  interpret('focus at school')
+  assert.equal(interpret('turn off focus'), 'Focus is off.')
+  assert.equal(isFocusOn(), false)
+  assert.equal(interpret('dnd off'), 'Focus was already off.')
+  assert.equal(interpret('stop do not disturb'), 'Focus was already off.')
+})
+
+test('an ordinary sentence that starts with the word focus is not a command', () => {
+  assert.equal(isFocusOn(), false)
+  assert.equal(interpret('focus on math tomorrow'), null)
+  assert.equal(isFocusOn(), false)
+})
+
+test('the status is cleaned like everywhere else: no links, short', () => {
+  interpret('focus: at the gym https://evil.example/x')
+  assert.equal(focus.get().status, 'at the gym')
+  interpret('focus at practice www.spam.com')
+  assert.equal(focus.get().status, 'At practice')
+  interpret(`focus: ${'x'.repeat(100)}`)
+  assert.equal(focus.get().status.length, 60)
+})
+
+test('Messages calls its hooks before any early return (a conversation view must not change the hook count)', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('../src/apps/Messages.vey', import.meta.url), 'utf8')
+  const body = source.slice(source.indexOf('export default fn Messages'), source.indexOf('fn Composer'))
+  const earlyReturn = body.indexOf('if open and sms {')
+  assert.ok(earlyReturn > 0)
+  assert.ok(body.indexOf('focus.use(') > 0 and body.indexOf('focus.use(') < earlyReturn, 'focus.use must come before the early return')
+})

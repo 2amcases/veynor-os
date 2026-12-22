@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { APPS } from '../src/apps/registry.vey'
+import { linuxLaunchers, nativeRoleApp, nativeSearchDocuments, openNative, setNativeApps, getNativeSearchDocuments } from '../src/kernel/linuxApps.vey'
+import { searchDocuments } from '../src/kernel/search.vey'
+
+const registry = APPS.map(app => ({ id: app.id, name: app.name, embeddedIn: app.embeddedIn }))
+const native = [{ id: 'thunar.desktop', name: 'File Manager' }, { id: 'firefox-esr.desktop', name: 'Firefox ESR' }, { id: 'veynor-app-notes.desktop', name: 'Notes' }, { id: 'veynor-workspace.desktop', name: 'Veynor Workspace' }, { id: 'xfce4-terminal.desktop', name: 'Terminal' }]
+
+test('every registry app and embedded tool gets a menu entry, plus Smart Search', () => {
+  const launchers = linuxLaunchers(registry)
+  assert.equal(launchers[0].id, 'search')
+  assert.deepEqual(new Set(launchers.slice(1).map(l => l.id)), new Set(registry.map(a => a.id)))
+  assert.ok(registry.some(a => a.embeddedIn), 'registry has embedded tools')
+  const clock = launchers.find(l => l.id == 'clock')!
+  assert.equal(clock.owner, 'todo')
+  assert.equal(launchers.find(l => l.id == 'gesture-lab')!.name, 'Gesture Control')
+})
+
+test('overlapping roles point at the native app but keep the Veynor entry', () => {
+  const files = linuxLaunchers(registry, native).find(l => l.id == 'files')!
+  assert.equal(files.nativeRole, 'files')
+  assert.match(files.comment, /File Manager is the Linux app/)
+  assert.equal(nativeRoleApp('files', native)?.id, 'thunar.desktop')
+  assert.equal(nativeRoleApp('calculator', native), undefined)
+})
+
+test('native apps are searchable, by name and by role, without Veynor duplicates', () => {
+  const docs = nativeSearchDocuments(native)
+  assert.deepEqual(docs.map(d => d.id), ['native:thunar.desktop', 'native:firefox-esr.desktop', 'native:xfce4-terminal.desktop'])
+  assert.equal(searchDocuments(docs, 'terminal')[0].appId, 'native:xfce4-terminal.desktop')
+  assert.equal(searchDocuments(docs, 'folders')[0].appId, 'native:thunar.desktop')
+  assert.equal(nativeSearchDocuments([{ id: '../evil', name: 'x' }]).length, 0)
+  assert.equal(nativeSearchDocuments([{ id: 'veynor-probro.desktop', name: 'ProBro Browser' }]).length, 1)
+})
+
+test('native results open through the host only when it provided a list', () => {
+  const opened: string[] = []
+  assert.equal(openNative('native:thunar.desktop'), false)
+  assert.equal(getNativeSearchDocuments().length, 0)
+  setNativeApps(native, id => opened.push(id))
+  assert.equal(openNative('native:thunar.desktop'), true)
+  assert.equal(openNative('notes'), false)
+  assert.deepEqual(opened, ['thunar.desktop'])
+  assert.equal(getNativeSearchDocuments().length, 3)
+})

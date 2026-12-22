@@ -1,0 +1,106 @@
+import { env, pipeline, TextStreamer, InterruptableStoppingCriteria, type TextGenerationPipeline } from '@huggingface/transformers'
+import ortMjs from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
+import ortWasm from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
+import type { WorkerMessage, WorkerRequest } from '../kernel/localLlm'
+
+# The on-device language model (see kernel/localLlm.vey). Runs in a worker so the OS stays smooth while it thinks. The model
+# downloads from Hugging Face once and the browser caches it; the ONNX runtime ships with Veynor, not from a third-party CDN.
+env.allowLocalModels = false
+env.useWasmCache = false
+const onnx = env.backends.onnx as { wasm?: { wasmPaths?: unknown; numThreads?: number } }
+if onnx.wasm {
+  onnx.wasm.wasmPaths = {
+    mjs: new URL(ortMjs, self.location.href).href,
+    wasm: new URL(ortWasm, self.location.href).href,
+  }
+}
+type Backend = 'webgpu' | 'wasm'
+const loaded = new Map<string, Promise<TextGenerationPipeline>>()
+const stops = new Map<number, InterruptableStoppingCriteria>()
+const post = (m: WorkerMessage) => self.postMessage(m)
+let gpuOk: boolean | null = null
+# The graphics chip runs the model many times faster than the CPU when the browser offers it (WebGPU with half-precision
+# floats). Anything else, or any failure, falls back to the CPU build, which works everywhere.
+async fn gpuUsable(): Promise<boolean> {
+  if gpuOk != null { return gpuOk }
+  try {
+    const gpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<{ features: { has(name: string): boolean } } | null> } }).gpu
+    const adapter = gpu ? await gpu.requestAdapter() : null
+    gpuOk = !!adapter and adapter.features.has('shader-f16')
+  } catch {
+    gpuOk = false
+  }
+  return gpuOk
+}
+fn load(model: string, backend: Backend): Promise<TextGenerationPipeline> {
+  const key = `${model}:${backend}`
+  if not loaded.has(key) {
+    const files = new Map<string, { loaded: number; total: number }>()
+    loaded.set(key, pipeline('text-generation', model, {
+      dtype: backend == 'webgpu' ? 'q4f16' : 'q8',
+      device: backend,
+      progress_callback: (p: { status: string; file?: string; loaded?: number; total?: number }) => {
+        if p.status != 'progress' or not p.file or not p.total {
+          return
+        }
+        files.set(p.file, { loaded: p.loaded ?? 0, total: p.total })
+        const all = [...files.values()]
+        post({ type: 'download', percent: Math.round(100 * all.reduce((a, f) => a + f.loaded, 0) / all.reduce((a, f) => a + f.total, 0)) })
+      },
+    }) as Promise<TextGenerationPipeline>)
+  }
+  return loaded.get(key)!.catch(err => {
+    loaded.delete(key)
+    throw err
+  })
+}
+async fn generate(generator: TextGenerationPipeline, r: Extract<WorkerRequest, { type: 'generate' }>): Promise<string> {
+  const stopper = new InterruptableStoppingCriteria()
+  stops.set(r.id, stopper)
+  let text = ''
+  const streamer = new TextStreamer(generator.tokenizer, {
+    skip_prompt: true,
+    skip_special_tokens: true,
+    callback_function: (piece: string) => {
+      text += piece
+      post({ type: 'token', id: r.id, text: piece })
+    },
+  })
+  try {
+    await generator(r.messages, { max_new_tokens: r.maxNewTokens, do_sample: true, temperature: 0.4, top_p: 0.9, repetition_penalty: 1.1, streamer, stopping_criteria: stopper })
+  } finally {
+    stops.delete(r.id)
+  }
+  return text
+}
+self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
+  const r = e.data
+  if r.type == 'stop' {
+    stops.get(r.id)?.interrupt()
+    return
+  }
+  try {
+    if onnx.wasm and r.threads and r.threads > 0 {
+      onnx.wasm.numThreads = r.threads
+    }
+    let text = ''
+    if await gpuUsable() {
+      try {
+        const generator = await load(r.model, 'webgpu')
+        post({ type: 'loading' })
+        text = await generate(generator, r)
+        post({ type: 'done', id: r.id, text })
+        return
+      } catch {
+        # Do not try the graphics chip again this session; answer on the CPU instead.
+        gpuOk = false
+      }
+    }
+    const generator = await load(r.model, 'wasm')
+    post({ type: 'loading' })
+    text = await generate(generator, r)
+    post({ type: 'done', id: r.id, text })
+  } catch (err) {
+    post({ type: 'error', id: r.id, message: (err as Error).message or 'The local model failed.' })
+  }
+}

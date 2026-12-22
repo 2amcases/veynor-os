@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { COOLDOWN_MS, cycleWindow, dockTiles, makeGate, runShortcut, tileAt, type ShortcutCommands } from '../src/kernel/gestureShortcuts'
+import { START, cursorFrom, stepGesture, type Point } from '../src/kernel/gestures'
+
+# Dock, window switching and shortcut safety, with fake windows and invented hands. No camera, no real OS windows.
+const apps = [{ id: 'notes', name: 'Notes', icon: 'N' }, { id: 'music', name: 'Music', icon: 'M' }, { id: 'files', name: 'Files', icon: 'F' }, { id: 'settings', name: 'Settings', icon: 'S' }, { id: 'extra', name: 'Extra', icon: 'X' }]
+const win = (id: string) => ({ id, minimized: false })
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+
+test('dock: Previous, at most four apps, Next, in one row inside the stage with no overlaps', () => {
+  const tiles = dockTiles(apps)
+  assert.deepEqual(tiles.map(t => t.id), ['prev', 'app:notes', 'app:music', 'app:files', 'app:settings', 'next'], 'a fifth app is left out')
+  tiles.forEach((t, i) => {
+    assert.ok(t.x >= 0 and t.x + t.w <= 1 and t.y >= 0.8 and t.y + t.h <= 1, t.id)
+    if i > 0 { assert.ok(t.x > tiles[i - 1].x + tiles[i - 1].w, `${t.id} does not touch the tile before it`) }
+  })
+  assert.equal(dockTiles([]).length, 2, 'with no apps there are still Previous and Next')
+})
+
+test('tileAt finds the tile under the ring and nothing in empty space', () => {
+  const tiles = dockTiles(apps)
+  const mid = (i: number) => at(tiles[i].x + tiles[i].w / 2, tiles[i].y + tiles[i].h / 2)
+  tiles.forEach((t, i) => assert.equal(tileAt(mid(i), tiles)?.id, t.id))
+  assert.equal(tileAt(at(0.5, 0.5), tiles), null)
+  assert.equal(tileAt(at(0.5, 0.80), tiles), null, 'just above the dock is not a tile')
+  assert.equal(tileAt(null, tiles), null)
+})
+
+test('cycleWindow: next and previous wrap around, and need two windows', () => {
+  const w = [win('a'), win('b'), win('c')]
+  assert.equal(cycleWindow(w, 'a', 1), 'b')
+  assert.equal(cycleWindow(w, 'c', 1), 'a')
+  assert.equal(cycleWindow(w, 'a', -1), 'c')
+  assert.equal(cycleWindow(w, 'b', -1), 'a')
+  assert.equal(cycleWindow(w, null, 1), 'a', 'nothing focused: next starts at the first')
+  assert.equal(cycleWindow(w, null, -1), 'c', 'nothing focused: previous starts at the last')
+  assert.equal(cycleWindow([win('a')], 'a', 1), null)
+  assert.equal(cycleWindow([], null, 1), null)
+})
+
+const fakeCommands = () => {
+  const calls: string[] = []
+  const commands: ShortcutCommands = { openApp: id => { calls.push(`open ${id}`); return id != 'missing' }, focus: id => { calls.push(`focus ${id}`) } }
+  return { calls, commands }
+}
+
+test('runShortcut: open runs openApp, next and previous run focus, and failures say so without touching anything', () => {
+  const tiles = dockTiles(apps), w = [win('a'), win('b')]
+  const { calls, commands } = fakeCommands()
+  assert.deepEqual(runShortcut(tiles[1], commands, w, 'a'), { ran: true, message: 'Opened Notes.' })
+  assert.deepEqual(runShortcut(tiles[5], commands, w, 'a'), { ran: true, message: 'Switched to the next window.' })
+  assert.deepEqual(runShortcut(tiles[0], commands, w, 'a'), { ran: true, message: 'Switched to the previous window.' })
+  assert.deepEqual(calls, ['open notes', 'focus b', 'focus b'])
+  const one = fakeCommands()
+  assert.equal(runShortcut(tiles[5], one.commands, [win('a')], 'a').ran, false)
+  assert.deepEqual(one.calls, [])
+  const missing = runShortcut({ ...tiles[1], appId: 'missing', label: 'Ghost' }, one.commands, w, 'a')
+  assert.deepEqual(missing, { ran: false, message: 'Ghost could not be opened.' })
+})
+
+test('gate: off means never, and after one action nothing else runs until the cooldown has passed', () => {
+  const gate = makeGate()
+  assert.equal(gate.allow(0, false), false, 'switch off')
+  assert.equal(gate.allow(10, true), true)
+  assert.equal(gate.allow(10 + COOLDOWN_MS - 1, true), false)
+  assert.equal(gate.allow(10 + COOLDOWN_MS, true), true)
+  assert.equal(gate.allow(10 + COOLDOWN_MS + 5, false), false, 'switching off blocks even after the cooldown')
+  gate.reset()
+  assert.equal(gate.allow(0, true), true)
+})
+
+# End to end with synthetic hands: point at a tile, pinch, and see exactly one action. Hands as in gestureAim.test.vey.
+const makeHand = (open: boolean[], thumb: number, dx: number, dy: number): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[9] = at(0.5, 0.6)
+  ;[[8, 6, 0.44], [12, 10, 0.5], [16, 14, 0.46], [20, 18, 0.4]].forEach(([tip, joint, x], i) => {
+    hand[joint] = at(x, 0.66)
+    hand[tip] = open[i] ? at(x, 0.5) : at(x, 0.7)
+  })
+  hand[4] = at(hand[8].x + thumb * 0.2, hand[8].y)
+  return hand.map(p => at(p.x + dx, p.y + dy))
+}
+# Move the whole hand so the fingertip (camera 0.44, 0.5) lands on screen point (sx, sy).
+const aimAt = (sx: number, sy: number) => ({ dx: (1 - sx) - 0.44, dy: sy - 0.5 })
+
+const session = (sx: number, sy: number, holdFrames: number, enabled: boolean) => {
+  const tiles = dockTiles(apps), gate = makeGate(), { calls, commands } = fakeCommands()
+  const { dx, dy } = aimAt(sx, sy)
+  let state = START, t = 0
+  const frame = (hand: Point[]) => {
+    const r = stepGesture(state, hand, t); state = r.state; t += 33
+    if r.act == 'click' { const tile = tileAt(r.cursor, tiles); if tile and gate.allow(t, enabled) { runShortcut(tile, commands, [win('a'), win('b')], 'a') } }
+  }
+  for (let i = 0; i < 10; i++) { frame(makeHand([true, true, true, true], 1.2, dx, dy)) }
+  for (let i = 0; i < holdFrames; i++) { frame(makeHand([true, false, false, false], 0.1, dx, dy)) }
+  return calls
+}
+
+test('end to end: pointing at Notes and pinching opens it once; a long hold does not repeat', () => {
+  const tiles = dockTiles(apps), c = { x: tiles[1].x + tiles[1].w / 2, y: tiles[1].y + tiles[1].h / 2 }
+  assert.deepEqual(session(c.x, c.y, 12, true), ['open notes'])
+  assert.deepEqual(session(c.x, c.y, 60, true), ['open notes'])
+})
+
+test('end to end: a pinch in empty space, a pinch that is too short, and a pinch with shortcuts switched off do nothing', () => {
+  const tiles = dockTiles(apps), c = { x: tiles[1].x + tiles[1].w / 2, y: tiles[1].y + tiles[1].h / 2 }
+  assert.deepEqual(session(0.5, 0.5, 12, true), [])
+  assert.deepEqual(session(c.x, c.y, 3, true), [])
+  assert.deepEqual(session(c.x, c.y, 12, false), [])
+})
+
+test('end to end: the ring crossing the dock while pointing never acts, only a confirmed pinch does', () => {
+  const tiles = dockTiles(apps), { calls, commands } = fakeCommands(), gate = makeGate()
+  let state = START
+  for (let i = 0; i < 90; i++) {
+    const sx = 0.05 + (i / 89) * 0.9, { dx, dy } = aimAt(sx, 0.92)
+    const r = stepGesture(state, makeHand([true, true, true, true], 1.2, dx, dy), i * 33); state = r.state
+    if r.act == 'click' { const tile = tileAt(r.cursor, tiles); if tile and gate.allow(i * 33, true) { runShortcut(tile, commands, [win('a'), win('b')], 'a') } }
+  }
+  assert.deepEqual(calls, [])
+})

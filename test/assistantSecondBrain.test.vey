@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# The main Assistant and the Second Brain: routing, and proof that notes never reach a backend request. Synthetic notes only.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const NIGHT = 'https://mega-backend-production.up.railway.app/api/assistant/chat'
+const writes: string[] = []
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false'], ['veynor:system.prefs:assistant', JSON.stringify({ online: true, endpoint: NIGHT })]])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+const previousFetch = globalThis.fetch
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => { writes.push(key); values.set(key, String(value)) },
+  removeItem: (key: string) => values.delete(key),
+} })
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } })
+;(globalThis as { window?: unknown }).window = {}
+const L = await import('../src/kernel/localLlm.vey')
+const B = await import('../src/kernel/secondBrain.vey')
+const C = await import('../src/kernel/assistantChat.vey')
+const R = await import('../src/kernel/assistantSecondBrain.vey')
+const { askOnline, assistantConfig, assistantSettings } = await import('../src/kernel/assistant.vey')
+const { createVault, openVault, closeVault, secureStorageFor } = await import('../src/kernel/vault.vey')
+
+const outbound: { url: string; body: string }[] = []
+globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+  outbound.push({ url: String(url), body: String(init?.body ?? '') })
+  return new Response(JSON.stringify({ reply: 'Online reply.' }), { status: 200, headers: { 'content-type': 'application/json' } })
+}) as typeof fetch
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  globalThis.fetch = previousFetch
+  delete (globalThis as { window?: unknown }).window
+  if previousNavigator { Object.defineProperty(globalThis, 'navigator', previousNavigator) } else { delete (globalThis as { navigator?: unknown }).navigator }
+  if previousStorage { Object.defineProperty(globalThis, 'localStorage', previousStorage) } else { delete (globalThis as { localStorage?: unknown }).localStorage }
+})
+
+const MARKER = 'QUOKKA-SECRET-8812'
+const notes = [
+  { name: 'html-basics.md', text: `# HTML basics\n\nTo declare a div, write an opening tag, your content, then a closing tag: <div>Hello</div>. ${MARKER}\n\n## Spans\n\nA span is the inline version of a div.` },
+  { name: 'garden-plan.md', text: '# Garden plan\n\nPlant tomatoes in May. Water the beds every second morning.' },
+  { name: 'bike-repair.md', text: '# Bike repair\n\nFix a flat tyre: remove the wheel, lever off the tyre, patch the tube.' },
+]
+const settle = () => new Promise(r => setTimeout(r, 120))
+const assistantWrites = () => writes.filter(k => k == 'veynor-vault:data:assistant').length
+async fn fresh() {
+  await closeVault()
+  for (const key of [...values.keys()]) { if key.startsWith('veynor-vault:') { values.delete(key) } }
+  values.set('veynor:system.prefs:analytics', 'false')
+  await createVault('1357')
+  assert.equal(await openVault('1357'), true)
+  B.clearBrain()
+  B.addSources(notes)
+  C.chat.set({ msgs: [] })
+  await settle()
+  outbound.length = 0
+  writes.length = 0
+}
+const worker = (reply: string | Error) => {
+  const requests: any[] = []
+  const w: any = { onmessage: null, requests, postMessage(r: any) {
+    requests.push(r)
+    if r.type == 'generate' {
+      queueMicrotask(() => w.onmessage?.({ data: reply instanceof Error ? { type: 'error', id: r.id, message: reply.message } : { type: 'done', id: r.id, text: reply } }))
+    }
+  }, terminate() {} }
+  return w
+}
+const opts = (over: Partial<Parameters<typeof R.routeToBrain>[1]> = {}) => ({ localOn: true, networkAllowed: async () => true, model: L.DEFAULT_LOCAL_MODEL, signal: new AbortController().signal, onToken: () => {}, ...over })
+
+test('1. a question about the notes is answered by the on-device model with citations, and no backend request is made', async () => {
+  await fresh()
+  const w = worker('Write an opening tag, your content, then a closing tag [1].\n/run open notes')
+  L.useWorkerFactory(() => w)
+  const r = await R.routeToBrain('How do I declare a div?', opts())
+  assert.ok(r)
+  assert.equal(r!.answer, 'Write an opening tag, your content, then a closing tag [1].')
+  assert.equal(r!.passages[0].title, 'HTML basics')
+  assert.match(r!.passages[0].location, /\(lines? \d+/)
+  assert.equal(w.requests.length, 1, 'the on-device model was used')
+  assert.deepEqual(outbound, [], 'zero backend calls')
+})
+
+test('2. if the on-device model fails, is off, or lacks permission, the citations stay and there is no backend fallback', async () => {
+  await fresh()
+  L.useWorkerFactory(() => worker(new Error('Model files could not be loaded.')))
+  const failed = await R.routeToBrain('How do I declare a div?', opts())
+  assert.equal(failed!.answer, null)
+  assert.equal(failed!.passages[0].title, 'HTML basics')
+  assert.match(failed!.message, /AI answer is unavailable/)
+  assert.match(failed!.message, /Nothing was sent online/)
+  const off = await R.routeToBrain('How do I declare a div?', opts({ localOn: false }))
+  assert.equal(off!.answer, null)
+  assert.equal(off!.passages[0].title, 'HTML basics')
+  assert.match(off!.message, /Nothing was sent online/)
+  const w = worker('never')
+  L.useWorkerFactory(() => w)
+  const denied = await R.routeToBrain('How do I declare a div?', opts({ networkAllowed: async () => false }))
+  assert.equal(denied!.answer, null)
+  assert.equal(denied!.passages.length > 0, true)
+  assert.equal(w.requests.length, 0)
+  assert.deepEqual(outbound, [], 'zero backend calls in every failure mode')
+})
+
+test('3. a question that is not in the notes returns null, so the existing Assistant path runs, with no Brain content in its request', async () => {
+  await fresh()
+  const w = worker('never')
+  L.useWorkerFactory(() => w)
+  assert.equal(await R.routeToBrain('What is the capital of Atlantis?', opts()), null)
+  assert.equal(w.requests.length, 0, 'the model is not used for Brain')
+  const reply = await askOnline(R.onlineHistory([{ role: 'user', text: 'What is the capital of Atlantis?' }]), { signal: new AbortController().signal, onToken: () => {} })
+  assert.equal(reply, 'Online reply.')
+  assert.equal(outbound.length, 1, 'the existing online path still works')
+  const body = outbound[0].body
+  assert.ok(body.includes('Atlantis'))
+  for (const secret of [MARKER, 'HTML basics', 'Garden plan', 'Bike repair', 'declare a div', 'Hello</div>']) { assert.ok(not body.includes(secret), `request has no "${secret}"`) }
+})
+
+test('4. on later turns neither Brain source text, titles, locations nor Brain-derived answers appear in the outbound request history', async () => {
+  await fresh()
+  L.useWorkerFactory(() => worker(`You write <div>Hello</div> [1]. ${MARKER}`))
+  const question = 'How do I declare a div?'
+  const r = (await R.routeToBrain(question, opts()))!
+  assert.equal(r.answer?.includes(MARKER), true, 'the local answer does carry Brain text')
+  const chat = [
+    { role: 'user' as const, text: question, brain: true },
+    { role: 'assistant' as const, text: r.answer!, brain: true },
+    { role: 'user' as const, text: 'What is the capital of Atlantis?' },
+  ]
+  assert.deepEqual(R.onlineHistory(chat), [{ role: 'user', text: 'What is the capital of Atlantis?' }])
+  await askOnline(R.onlineHistory(chat), { signal: new AbortController().signal, onToken: () => {} })
+  const next = [...chat, { role: 'assistant' as const, text: 'Online reply.' }, { role: 'user' as const, text: 'And the capital of Narnia?' }]
+  await askOnline(R.onlineHistory(next), { signal: new AbortController().signal, onToken: () => {} })
+  assert.equal(outbound.length, 2)
+  for (const sent of outbound) {
+    for (const secret of [MARKER, 'HTML basics', r.passages[0].location, r.answer!, question, 'Hello</div>', 'Garden plan']) { assert.ok(not sent.body.includes(secret), `no "${secret}" in ${sent.body.slice(0, 80)}`) }
+  }
+  assert.ok(outbound[1].body.includes('Narnia') and outbound[1].body.includes('Online reply.'), 'ordinary turns still travel')
+})
+
+test('5. without Second Brain notes (or while locked) the Assistant behaves as before and its settings are untouched', async () => {
+  await fresh()
+  B.clearBrain()
+  const before = JSON.stringify(assistantConfig.get())
+  const w = worker('never')
+  L.useWorkerFactory(() => w)
+  assert.equal(await R.routeToBrain('How do I declare a div?', opts()), null)
+  assert.deepEqual(R.brainMatches('declare a div'), [])
+  assert.equal(w.requests.length, 0)
+  const plain = Array.from({ length: 14 }, (_, i) => ({ role: i % 2 ? 'assistant' as const : 'user' as const, text: `turn ${i}` }))
+  assert.deepEqual(R.onlineHistory(plain), plain.slice(-12), 'ordinary history is the same last 12 turns as before')
+  B.addSources(notes)
+  await closeVault()
+  assert.deepEqual(R.brainMatches('declare a div'), [], 'locked: no Brain access')
+  assert.equal(JSON.stringify(assistantConfig.get()), before, 'Assistant settings unchanged')
+  assert.deepEqual(outbound, [])
+})
+
+const standalone = async (q: string, allow: () => Promise<boolean>) => C.askBrainStandalone(q, { signal: new AbortController().signal, onToken: () => {}, networkAllowed: allow })
+const route = (over: Record<string, unknown> = {}) => ({ localOn: true, networkAllowed: async () => true, model: L.DEFAULT_LOCAL_MODEL, signal: new AbortController().signal, ...over })
+const saved = () => JSON.stringify(secureStorageFor('assistant').get('history', []))
+
+test('screen flow: a matched question is shown for the session but the Assistant history is never written, before, during or after routing', async () => {
+  await fresh()
+  L.useWorkerFactory(() => worker(`Use <div>Hello</div> [1]. ${MARKER}`))
+  const q = 'How do I declare a div?'
+  const matches = C.beginQuestion(q)
+  await settle()
+  assert.ok(matches.length > 0)
+  assert.equal(assistantWrites(), 0, 'classified first: nothing written when the question was shown')
+  assert.deepEqual(C.chat.get().msgs.map(m => [m.role, m.text, m.brain]), [['user', q, true]], 'but it is visible in the session')
+  await C.answerFromBrain(q, matches, route())
+  await settle()
+  assert.equal(assistantWrites(), 0, 'nothing written after the answer either')
+  const shown = C.chat.get().msgs
+  assert.equal(shown.length, 2)
+  assert.ok(shown[1].text.includes('declare') or shown[1].text.includes('div'))
+  assert.equal(shown[1].sources![0].title, 'HTML basics')
+  assert.match(shown[1].sources![0].location, /\(lines? \d+/)
+  assert.deepEqual(outbound, [], 'no backend call')
+})
+
+test('screen flow: a later ordinary turn saves only itself; no Brain question, answer, passage, title or location is persisted, outbound, or restored after lock and reload', async () => {
+  await fresh()
+  L.useWorkerFactory(() => worker(`Use <div>Hello</div> [1]. ${MARKER}`))
+  const q = 'How do I declare a div?'
+  const matches = C.beginQuestion(q)
+  await C.answerFromBrain(q, matches, route())
+  const location = matches[0].location
+  C.beginQuestion('What is the capital of Atlantis?')
+  await settle()
+  assert.equal(assistantWrites() > 0, true, 'an ordinary question is saved as before')
+  const disk = saved()
+  for (const secret of [q, MARKER, 'HTML basics', location, 'Hello</div>', 'declare a div']) { assert.ok(not disk.includes(secret), `not on disk: ${secret}`) }
+  assert.ok(disk.includes('Atlantis'))
+  await askOnline(R.onlineHistory(C.chat.get().msgs.filter(m => not m.pending)), { signal: new AbortController().signal, onToken: () => {} })
+  assert.equal(outbound.length, 1)
+  for (const secret of [q, MARKER, 'HTML basics', location, 'Hello</div>']) { assert.ok(not outbound[0].body.includes(secret), `not outbound: ${secret}`) }
+  assert.ok(outbound[0].body.includes('Atlantis'))
+  await closeVault()
+  assert.deepEqual(C.chat.get().msgs, [], 'locked: nothing in memory')
+  assert.equal(await openVault('1357'), true)
+  const restored = JSON.stringify(C.chat.get().msgs)
+  for (const secret of [q, MARKER, 'HTML basics', location]) { assert.ok(not restored.includes(secret), `not restored after reload: ${secret}`) }
+  assert.ok(restored.includes('Atlantis'))
+})
+
+test('screen flow: cancelling or a model failure leaves nothing saved and nothing sent, and shows the citations', async () => {
+  await fresh()
+  const q = 'How do I declare a div?'
+  L.useWorkerFactory(() => worker(new Error('Model files could not be loaded.')))
+  const m1 = C.beginQuestion(q)
+  await C.answerFromBrain(q, m1, route())
+  await settle()
+  const failed = C.chat.get().msgs.at(-1)!
+  assert.match(failed.text, /AI answer is unavailable/)
+  assert.equal(failed.sources![0].title, 'HTML basics')
+  assert.equal(assistantWrites(), 0)
+  // Cancel while the model is "thinking".
+  const silent: any = { onmessage: null, postMessage(_r: any) {}, terminate() {} }
+  L.useWorkerFactory(() => silent)
+  C.chat.set({ msgs: [] })
+  const controller = new AbortController()
+  const m2 = C.beginQuestion(q)
+  const running = C.answerFromBrain(q, m2, route({ signal: controller.signal }))
+  await settle()
+  controller.abort()
+  await running
+  await settle()
+  const stopped = C.chat.get().msgs.at(-1)!
+  assert.equal(stopped.meta, 'stopped')
+  assert.equal(stopped.sources![0].title, 'HTML basics')
+  assert.equal(assistantWrites(), 0, 'cancelled: still nothing written')
+  assert.equal(saved(), '[]')
+  assert.deepEqual(outbound, [])
+})
+
+test('screen flow: looking up notes asks for no system-control permission, only the network permission to download the model', async () => {
+  await fresh()
+  L.useWorkerFactory(() => worker('Use div tags [1].'))
+  const asked: string[] = []
+  const q = 'How do I declare a div?'
+  const matches = C.beginQuestion(q)
+  await C.answerFromBrain(q, matches, route({ networkAllowed: async () => { asked.push('network'); return true } }))
+  assert.deepEqual(asked, ['network'])
+  const off = C.beginQuestion(q)
+  asked.length = 0
+  await C.answerFromBrain(q, off, route({ localOn: false, networkAllowed: async () => { asked.push('network'); return true } }))
+  assert.deepEqual(asked, [], 'with the model off, not even the network permission is requested; the passages are shown')
+  assert.equal(C.chat.get().msgs.at(-1)!.sources![0].title, 'HTML basics')
+  const screen = readFileSync(new URL('../src/apps/Assistant.vey', import.meta.url), 'utf8')
+  const begin = screen.indexOf('beginQuestion(text)')
+  const brainEnd = screen.indexOf("const allowed = hasPermission(appId, 'system.control')")
+  assert.ok(begin > 0 and brainEnd > begin, 'the Brain branch comes before the system-control permission')
+  assert.doesNotMatch(screen.slice(begin, brainEnd), /system\.control|askOnline|fetch\(|persist\(\)|push\(/, 'the Brain branch asks for no system-control permission, calls no backend, and does not save')
+  assert.ok(screen.indexOf("push({ role: 'user'") < 0, 'the screen no longer saves the question before classifying it')
+})
+
+test('a command-style text keeps the normal path and is saved as before; ordinary questions are unaffected', async () => {
+  await fresh()
+  assert.deepEqual(C.beginQuestion('open the div notes'), [])
+  assert.equal(C.looksLikeCommand('open notes'), true)
+  assert.equal(C.looksLikeCommand('How do I declare a div?'), false)
+  await settle()
+  assert.ok(assistantWrites() > 0)
+  assert.equal(C.chat.get().msgs[0].brain, undefined)
+  assert.deepEqual(C.beginQuestion('What is the capital of Atlantis?'), [])
+  B.clearBrain()
+  assert.deepEqual(C.beginQuestion('How do I declare a div?'), [], 'with no notes, the same question is ordinary')
+  assert.deepEqual(outbound, [])
+})
+
+test('standalone Ask: with the on-device model off, denied or cancelled, no worker is built, nothing is fetched or asked, and the citations stay', async () => {
+  await fresh()
+  let built = 0
+  L.useWorkerFactory(() => { built += 1; return worker('never') })
+  const q = 'How do I declare a div?'
+  let asked = 0
+  const spy = (answer: boolean | 'throw') => async () => { asked += 1; if answer == 'throw' { throw new Error('prompt cancelled') } return answer }
+  // 1. Not enabled (the default). Even a cached model (status ready) does not change that.
+  assert.equal(assistantConfig.get().local, false)
+  L.localStatus.set({ phase: 'ready', percent: 100, message: '', model: L.DEFAULT_LOCAL_MODEL })
+  const off = await standalone(q, spy(true))
+  assert.equal(off.status, 'unavailable')
+  assert.equal(off.answer, null)
+  assert.equal(off.passages[0].title, 'HTML basics')
+  assert.match(off.message, /Nothing was sent online/)
+  assert.equal(asked, 0, 'off: no permission is even requested')
+  // 2. Enabled, but the permission is denied, or the prompt is cancelled.
+  assistantSettings.set({ local: true })
+  try {
+    for (const answer of [false, 'throw'] as const) {
+      const r = await standalone(q, spy(answer))
+      assert.equal(r.status, 'unavailable')
+      assert.equal(r.passages[0].title, 'HTML basics')
+      assert.match(r.message, /Nothing was sent online/)
+    }
+    assert.equal(asked, 2)
+    assert.equal(built, 0, 'no model worker was ever constructed')
+    assert.deepEqual(outbound, [], 'nothing was fetched')
+  } finally {
+    assistantSettings.set({ local: false })
+    L.localStatus.set({ phase: 'idle', percent: 0, message: '', model: '' })
+  }
+})
+
+test('standalone Ask: with the model explicitly enabled and permission granted, a mocked model answers with no network access', async () => {
+  await fresh()
+  let built = 0
+  const w = worker('Write a tag around your content [1].')
+  L.useWorkerFactory(() => { built += 1; return w })
+  assistantSettings.set({ local: true })
+  try {
+    const r = await standalone('How do I declare a div?', async () => true)
+    assert.equal(r.status, 'answered')
+    assert.equal(r.answer, 'Write a tag around your content [1].')
+    assert.equal(r.passages[0].title, 'HTML basics')
+    assert.equal(built, 1, 'one fake worker, built only after permission')
+    assert.equal(w.requests.length, 1)
+    assert.deepEqual(outbound, [], 'the mocked loader needed no network')
+    const none = await standalone('What is the capital of Atlantis?', async () => true)
+    assert.equal(none.status, 'no-match')
+    assert.equal(w.requests.length, 1, 'no match: the model is not asked')
+  } finally {
+    assistantSettings.set({ local: false })
+  }
+})
+
+test('the routing and chat code cannot reach the network', () => {
+  for (const file of ['src/kernel/assistantSecondBrain.vey', 'src/kernel/assistantChat.vey']) {
+    const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+    assert.doesNotMatch(source, /fetch\(|nightFetch|nightCloud|nightBackend|askOnline|XMLHttpRequest|sendBeacon|WebSocket|EventSource|https?:\/\//, `${file} has no network code`)
+  }
+})

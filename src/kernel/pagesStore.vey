@@ -1,0 +1,80 @@
+# Notes workspace, stage 3: where pages live.
+# Same encrypted storage as the old Notes (app id 'notes'), new key 'pages'.
+# On the first unlock after the upgrade every old note is turned into a page.
+# The old list under the key 'notes' is left exactly as it was, as a backup,
+# and 'pagesMigratedAt' records when the move happened.
+import { childrenOf, newBlock, savePage, type NoteLike, type Page } from './pages'
+import { startingPages } from './pagesCompat'
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+
+const disk = secureStorageFor('notes')
+export const pagesStore = createStore<{ pages: Page[] }>({ pages: [] })
+let loading = false
+
+fn clearPages() {
+  loading = true
+  pagesStore.set({ pages: [] })
+  loading = false
+}
+
+onVaultOpen(() => {
+  loading = true
+  const start = startingPages(disk.get<unknown>('pages', null), disk.get<NoteLike[]>('notes', []))
+  pagesStore.set({ pages: start.pages })
+  if start.migrated {
+    disk.set('pages', start.pages)
+    disk.set('pagesMigratedAt', Date.now())
+  }
+  loading = false
+})
+onVaultClose(clearPages)
+onAppDataCleared('notes', clearPages)
+pagesStore.subscribe(() => {
+  if not loading {
+    disk.set('pages', pagesStore.get().pages)
+  }
+})
+
+# The notes as they were before the upgrade (empty if there were none).
+export fn legacyNotesBackup(): NoteLike[] {
+  return disk.get<NoteLike[]>('notes', [])
+}
+
+# When the move happened, or null if it has not yet.
+export fn pagesMigratedAt(): number | null {
+  return disk.get<number | null>('pagesMigratedAt', null)
+}
+
+# A new empty page under a parent (null = top level), placed after its siblings.
+export fn createPage(parentId: string | null, title = ''): string {
+  const id = crypto.randomUUID()
+  pagesStore.set(s => {
+    const last = childrenOf(s.pages, parentId).reduce((m, p) => Math.max(m, p.order), -1)
+    return { pages: savePage(s.pages, { id, parentId, order: last + 1, title: title.trim(), blocks: [newBlock()], updated: Date.now(), rev: 1 }) }
+  })
+  return id
+}
+
+# Saves what the editing screen holds (title, blocks, pin, tags, ink) into the
+# stored page. If the page has been deleted or removed in the meantime, nothing
+# is written, so a late save can never bring a deleted page back.
+export fn writePage(draft: Page) {
+  pagesStore.set(s => {
+    const existing = s.pages.find(p => p.id == draft.id)
+    if not existing or existing.deleted {
+      return s
+    }
+    const next: Page = { ...existing, title: draft.title, blocks: draft.blocks, pinned: draft.pinned, tags: draft.tags, strokes: draft.strokes }
+    if not next.pinned {
+      delete next.pinned
+    }
+    if not next.tags or next.tags.length == 0 {
+      delete next.tags
+    }
+    if not next.strokes or next.strokes.length == 0 {
+      delete next.strokes
+    }
+    return { pages: savePage(s.pages, next) }
+  })
+}

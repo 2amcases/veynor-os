@@ -1,0 +1,203 @@
+import { createStore } from './store'
+import { onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+import { device } from './device'
+import { NIGHT_BACKEND_URL } from './nightBackend'
+
+# Uses Mambru's existing Veynor account and JSONB sync APIs. Account tokens
+# stay in this device's encrypted vault; the account password is never saved.
+export interface NightAccount { email: string; display_name: string | null }
+interface Session { token: string; account: NightAccount }
+const secrets = secureStorageFor('system.night-account')
+export const nightAccount = createStore<{ account: NightAccount | null; busy: boolean; error: string | null }>({ account: null, busy: false, error: null })
+let generation = 0
+onVaultOpen(() => {
+  const session = secrets.get<Session | null>('session', null)
+  nightAccount.set({ account: typeof session?.token == 'string' and typeof session.account?.email == 'string' ? session.account : null, busy: false, error: null })
+})
+onVaultClose(() => {
+  generation++
+  nightAccount.set({ account: null, busy: false, error: null })
+})
+export const nightSignedIn = () => vaultOpen() and !!nightAccount.get().account and !!secrets.get<Session | null>('session', null)?.token
+export const nightSessionVersion = () => generation
+export fn assertNightSession(version: number) {
+  if version != generation or not nightSignedIn() {
+    throw new Error('Veynor locked or the Night Inc account changed during the request.')
+  }
+}
+async fn errorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = await response.json() as { error?: unknown }
+    return typeof body.error == 'string' ? body.error.slice(0, 300) : fallback
+  } catch {
+    return fallback
+  }
+}
+export const nightSession = {
+  async authenticate(mode: 'login' | 'signup', email: string, password: string, displayName = ''): Promise<void> {
+    if not vaultOpen() {
+      throw new Error('Unlock Veynor before signing in.')
+    }
+    if nightAccount.get().busy {
+      throw new Error('A sign-in is already in progress.')
+    }
+    const current = ++generation
+    nightAccount.set({ busy: true, error: null })
+    try {
+      const response = await fetch(`${NIGHT_BACKEND_URL}/api/veynor/account/${mode}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: email.trim(), password, display_name: displayName.trim() or undefined, device_id: device.get().id, device_name: device.get().name }),
+      })
+      if not response.ok {
+        throw new Error(await errorMessage(response, `Sign-in failed (${response.status}).`))
+      }
+      const session = await response.json() as Session
+      if typeof session.token != 'string' or not session.token or typeof session.account?.email != 'string' {
+        throw new Error('The backend returned an invalid account session.')
+      }
+      if current != generation or not vaultOpen() {
+        throw new Error('Veynor locked before sign-in finished. Unlock and try again.')
+      }
+      secrets.set('session', session)
+      nightAccount.set({ account: session.account, error: null })
+    } catch (error) {
+      if current == generation {
+        nightAccount.set({ error: (error as Error).message })
+      }
+      throw error
+    } finally {
+      if current == generation {
+        nightAccount.set({ busy: false })
+      }
+    }
+  },
+  signOut() {
+    generation++
+    if vaultOpen() {
+      secrets.remove('session')
+    }
+    nightAccount.set({ account: null, busy: false, error: null })
+  },
+  # Backend always answers the same text whether or not the email exists, so
+  # this never reveals which accounts are registered. Needs no session.
+  async requestPasswordReset(email: string): Promise<string> {
+    const address = email.trim()
+    if not /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address) {
+      throw new Error('Enter the email address for your Night Inc account.')
+    }
+    const response = await fetch(`${NIGHT_BACKEND_URL}/api/veynor/account/forgot-password`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: address }),
+    })
+    if not response.ok {
+      throw new Error(await errorMessage(response, `Could not request a reset (${response.status}).`))
+    }
+    const body = await response.json() as { message?: unknown }
+    return typeof body.message == 'string' ? body.message.slice(0, 200) : 'If an account exists for that email, a reset link is on its way.'
+  },
+  # Ends every other device's session; this device keeps working on the fresh
+  # token the backend returns.
+  async signOutEverywhere(): Promise<string> {
+    const version = generation
+    const response = await nightFetch('/api/veynor/account/sessions/revoke-all', { method: 'POST' })
+    if not response.ok {
+      throw new Error(await errorMessage(response, `Could not sign out other devices (${response.status}).`))
+    }
+    const body = await response.json() as { token?: unknown; message?: unknown }
+    assertNightSession(version)
+    const session = secrets.get<Session | null>('session', null)
+    if typeof body.token != 'string' or not body.token or not session {
+      throw new Error('The backend returned an invalid account session.')
+    }
+    secrets.set('session', { ...session, token: body.token })
+    return typeof body.message == 'string' ? body.message.slice(0, 200) : 'Every other device has been signed out.'
+  },
+}
+export async fn nightFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const session = secrets.get<Session | null>('session', null)
+  if not nightSignedIn() or not session {
+    throw new Error('Sign in to Night Inc in Settings → Home cloud sync first.')
+  }
+  const current = generation
+  const headers = new Headers(init.headers)
+  headers.set('authorization', `Bearer ${session.token}`)
+  if init.body {
+    headers.set('content-type', 'application/json')
+  }
+  const response = await fetch(`${NIGHT_BACKEND_URL}${path}`, { ...init, headers, cache: 'no-store' })
+  if current != generation or not vaultOpen() {
+    throw new Error('Veynor locked or signed out during the request.')
+  }
+  if response.status == 401 {
+    nightSession.signOut()
+    throw new Error('Your Night Inc session expired. Sign in again.')
+  }
+  return response
+}
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+const syncPath = (key: string) => `/api/veynor/sync/${encodeURIComponent(key)}`
+const SNAPSHOT_KEY = 'universal-os-snapshot'
+const deviceKey = (id: string) => `universal-os-device-${id}`
+interface Presence { id: string; name: string; platform: string; formFactor: string; seenAt: number; handoff: unknown; forgotten?: boolean }
+async fn putValue(key: string, value: unknown): Promise<Response> {
+  return nightFetch(syncPath(key), { method: 'PUT', body: JSON.stringify({ value }) })
+}
+
+# Adapt the Home Cloud contract without needing a new backend deployment.
+# Snapshot values already contain end-to-end encrypted ciphertext. Device
+# presence and handoff metadata are scoped to the authenticated account.
+export async fn nightCloudFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const version = nightSessionVersion()
+  const finish = (body: unknown, status = 200) => {
+    assertNightSession(version)
+    return json(body, status)
+  }
+  const method = (init.method ?? 'GET').toUpperCase()
+  if path == '/v1/snapshot' {
+    if method == 'PUT' {
+      return putValue(SNAPSHOT_KEY, JSON.parse(String(init.body)))
+    }
+    if method == 'GET' {
+      const response = await nightFetch(syncPath(SNAPSHOT_KEY))
+      if not response.ok {
+        return response
+      }
+      const body = await response.json() as { value?: unknown }
+      return finish(body.value)
+    }
+  }
+  if path == '/v1/devices' and method == 'GET' {
+    const response = await nightFetch('/api/veynor/account/devices')
+    if not response.ok {
+      return response
+    }
+    const body = await response.json() as { devices?: { device_id: string }[] }
+    const linked = Array.isArray(body.devices) ? body.devices.filter(d => typeof d?.device_id == 'string').slice(0, 50) : []
+    const devices = await Promise.all(linked.map(async d => {
+      const record = await nightFetch(syncPath(deviceKey(d.device_id)))
+      if record.status == 404 {
+        return null
+      }
+      if not record.ok {
+        throw new Error(await errorMessage(record, `Could not read devices (${record.status}).`))
+      }
+      const { value } = await record.json() as { value?: Presence }
+      return value and not value.forgotten and typeof value.name == 'string' ? { ...value, id: d.device_id } : null
+    }))
+    return finish({ devices: devices.filter(Boolean) })
+  }
+  const match = path.match(/^\/v1\/devices\/([^/]+)$/)
+  if match {
+    const id = decodeURIComponent(match[1])
+    if method == 'DELETE' {
+      return putValue(deviceKey(id), { forgotten: true })
+    }
+    if method == 'PUT' {
+      const value = JSON.parse(String(init.body)) as Omit<Presence, 'id' | 'seenAt'>
+      return putValue(deviceKey(id), { ...value, id, seenAt: Date.now() })
+    }
+  }
+  return json({ error: 'Unsupported cloud request.' }, 400)
+}

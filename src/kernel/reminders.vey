@@ -1,0 +1,265 @@
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+
+# #75 Reminders. Plain reminders with a time and an optional repeat, stored
+# in the encrypted vault. parseReminder() understands how people actually
+# phrase them ("call mom tomorrow at 9", "stretch in 20 minutes", "every
+# weekday at 8:30 stand-up"), so the Assistant and the app share one brain.
+export type Repeat = 'none' | 'daily' | 'weekdays' | 'weekly'
+export interface Reminder { id: string; title: string; at: number | null; repeat: Repeat; done: boolean; created: number; notified: number | null }
+interface State { items: Reminder[]; alerts: string[]; notifyHidden: boolean }
+const store = secureStorageFor('reminders')
+export const remindersStore = createStore<State>({ items: [], alerts: [], notifyHidden: false })
+const valid = (r: unknown): r is Reminder => !!r and typeof r == 'object' and typeof (r as Reminder).id == 'string' and typeof (r as Reminder).title == 'string'
+onVaultOpen(() => remindersStore.set({
+  items: (store.get<unknown[]>('items', []) ?? []).filter(valid).map(r => ({ ...r, at: typeof r.at == 'number' ? r.at : null, repeat: r.repeat ?? 'none', done: !!r.done, created: r.created ?? Date.now(), notified: r.notified ?? null })),
+  notifyHidden: store.get<boolean>('notifyHidden', false) == true,
+}))
+onVaultClose(() => remindersStore.set({ items: [], alerts: [] }))
+onAppDataCleared('reminders', () => remindersStore.set({ items: [], alerts: [] }))
+fn save(items: Reminder[]) {
+  remindersStore.set({ items })
+  store.set('items', items)
+}
+const DAY = 86_400_000
+/** The next time a repeating reminder should fire after `after`. */
+export fn nextOccurrence(at: number, repeat: Repeat, after = Date.now()): number | null {
+  if repeat == 'none' {
+    return null
+  }
+  const d = new Date(at)
+  while d.getTime() <= after {
+    d.setDate(d.getDate() + (repeat == 'weekly' ? 7 : 1))
+    if repeat == 'weekdays' {
+      while d.getDay() == 0 or d.getDay() == 6 {
+        d.setDate(d.getDate() + 1)
+      }
+    }
+  }
+  return d.getTime()
+}
+export const reminders = {
+  add(input: { title: string; at?: number | null; repeat?: Repeat }): Reminder | null {
+    const title = input.title.trim().slice(0, 120)
+    if not title {
+      return null
+    }
+    const r: Reminder = { id: crypto.randomUUID(), title, at: input.at ?? null, repeat: input.repeat ?? 'none', done: false, created: Date.now(), notified: null }
+    save([r, ...remindersStore.get().items])
+    return r
+  },
+  update(id: string, patch: Partial<Reminder>) {
+    save(remindersStore.get().items.map(r => r.id == id ? { ...r, ...patch, id } : r))
+  },
+  remove(id: string) {
+    save(remindersStore.get().items.filter(r => r.id != id))
+    remindersStore.set({ alerts: remindersStore.get().alerts.filter(a => a != id) })
+  },
+  complete(id: string, now = Date.now()) {
+    const r = remindersStore.get().items.find(x => x.id == id)
+    if not r {
+      return
+    }
+    const next = r.at ? nextOccurrence(r.at, r.repeat, now) : null
+    reminders.update(id, next ? { at: next, notified: null } : { done: true, notified: now })
+    remindersStore.set({ alerts: remindersStore.get().alerts.filter(a => a != id) })
+  },
+  reopen(id: string) {
+    reminders.update(id, { done: false, notified: null })
+  },
+  snooze(id: string, minutes: number, now = Date.now()) {
+    reminders.update(id, { at: now + minutes * 60_000, notified: null, done: false })
+    remindersStore.set({ alerts: remindersStore.get().alerts.filter(a => a != id) })
+  },
+  dismiss(id: string) {
+    reminders.update(id, { notified: Date.now() })
+    remindersStore.set({ alerts: remindersStore.get().alerts.filter(a => a != id) })
+  },
+  clearDone() {
+    save(remindersStore.get().items.filter(r => not r.done))
+  },
+  setNotifyHidden(on: boolean) {
+    store.set('notifyHidden', on)
+    remindersStore.set({ notifyHidden: on })
+  },
+}
+
+/** Marks reminders that have come due. Returns the newly due ones. */
+export fn checkReminders(now = Date.now()): Reminder[] {
+  const due = remindersStore.get().items.filter(r => not r.done and r.at != null and r.at <= now and r.notified == null)
+  if not due.length {
+    return []
+  }
+  save(remindersStore.get().items.map(r => due.includes(r) ? { ...r, notified: now } : r))
+  remindersStore.set({ alerts: [...remindersStore.get().alerts, ...due.map(r => r.id)] })
+  return due
+}
+
+# ── Natural language ────────────────────────────────────────────────────────
+export interface ParsedReminder { title: string; at: number | null; repeat: Repeat }
+const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+const dayIndex = (word: string) => DAYS.findIndex(d => d.startsWith(word.slice(0, 3)))
+fn parseClock(h: string, m: string | undefined, ampm: string | undefined): [number, number] | null {
+  let hour = Number(h)
+  const minute = Number(m ?? 0)
+  if not Number.isFinite(hour) or hour > 23 or minute > 59 {
+    return null
+  }
+  if ampm {  # "at 5" means 5 pm; "at 5:00" is taken literally
+    const pm = ampm.toLowerCase().startsWith('p')
+    if hour == 12 {
+      hour = pm ? 12 : 0
+    } elif pm {
+      hour += 12
+    }
+  } elif not m and hour <= 6 and hour >= 1 {
+    hour += 12
+  }
+  return [hour, minute]
+}
+
+/** Understands "tomorrow at 9", "in 20 minutes", "every weekday at 8:30", "friday 5pm", "tonight", "noon". */
+export fn parseReminder(input: string, now = Date.now()): ParsedReminder {
+  let text = input.trim().replace(/^(?:hey veynor,?\s*)?(?:please\s+)?(?:remind me|reminder|remind)\s*(?:to|that|about|:)?\s*/i, '').replace(/[.!]+$/, '').trim()
+  const st = { repeat: 'none' as Repeat, time: null as [number, number] | null, date: new Date(now), dateSet: false }
+  st.date.setSeconds(0, 0)
+  const take = (re: RegExp, fn: (m: RegExpMatchArray) => void) => {
+    const found = text.match(re)
+    if found {
+      fn(found)
+      text = text.replace(re, ' ').replace(/\s{2,}/g, ' ').trim()
+    }
+  }
+  take(/\b(?:in|after)\s+(\d+|an?|half an)\s*(minutes?|mins?|hours?|hrs?|days?|weeks?)\b/i, f => {
+    const n = f[1] == 'a' or f[1] == 'an' ? 1 : f[1].startsWith('half') ? 0.5 : Number(f[1])
+    const unit = f[2].toLowerCase()
+    const ms = unit.startsWith('min') ? 60_000 : unit.startsWith('h') ? 3_600_000 : unit.startsWith('d') ? DAY : 7 * DAY
+    st.date = new Date(now + n * ms)
+    st.date.setSeconds(0, 0)
+    st.dateSet = true
+    st.time = [st.date.getHours(), st.date.getMinutes()]
+  })
+  take(/\bevery\s+(day|morning|evening|night|weekday|weekdays|week|(?:sun|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?)(?:day)?)\b/i, f => {
+    const w = f[1].toLowerCase()
+    if w == 'day' or w == 'morning' or w == 'evening' or w == 'night' {
+      st.repeat = 'daily'
+      if w == 'morning' {
+        st.time ??= [9, 0]
+      }
+      if w == 'evening' {
+        st.time ??= [18, 0]
+      }
+      if w == 'night' {
+        st.time ??= [21, 0]
+      }
+    } elif w.startsWith('weekday') {
+      st.repeat = 'weekdays'
+    } else {
+      st.repeat = 'weekly'
+      const idx = w == 'week' ? st.date.getDay() : dayIndex(w)
+      if idx >= 0 {
+        while st.date.getDay() != idx {
+          st.date.setDate(st.date.getDate() + 1)
+        }
+        st.dateSet = true
+      }
+    }
+  })
+  take(/\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)\b/i, f => {
+    st.time = parseClock(f[1], f[2], f[3])
+  })
+  if not st.time {
+    take(/\bat\s+(\d{1,2})(?::(\d{2}))?\b/i, f => {
+      st.time = parseClock(f[1], f[2], undefined)
+    })
+  }
+  if not st.time {
+    take(/\b(\d{1,2}):(\d{2})\b/, f => {
+      st.time = parseClock(f[1], f[2], undefined)
+    })
+  }
+  take(/\b(?:at\s+)?(noon|midday|midnight)\b/i, f => {
+    st.time = f[1].toLowerCase() == 'midnight' ? [0, 0] : [12, 0]
+  })
+  take(/\b(today|tonight|this evening|this afternoon|this morning|tomorrow|tmrw|tmr|day after tomorrow)\b/i, f => {
+    const w = f[1].toLowerCase()
+    if w == 'day after tomorrow' {
+      st.date.setDate(st.date.getDate() + 2)
+    } elif w.startsWith('tomorrow') or w.startsWith('tm') {
+      st.date.setDate(st.date.getDate() + 1)
+    }
+    if w == 'tonight' or w == 'this evening' {
+      st.time ??= [20, 0]
+    }
+    if w == 'this afternoon' {
+      st.time ??= [15, 0]
+    }
+    if w == 'this morning' {
+      st.time ??= [9, 0]
+    }
+    st.dateSet = true
+  })
+  take(/\b(?:on\s+|next\s+)?(sun|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?)(?:day)?\b/i, f => {
+    const idx = dayIndex(f[1].toLowerCase())
+    if idx < 0 {
+      return
+    }
+    st.date.setDate(st.date.getDate() + 1)
+    while st.date.getDay() != idx {
+      st.date.setDate(st.date.getDate() + 1)
+    }
+    st.dateSet = true
+  })
+  take(/\b(?:on\s+)?(\d{4})-(\d{2})-(\d{2})\b/, f => {
+    st.date = new Date(Number(f[1]), Number(f[2]) - 1, Number(f[3]), st.date.getHours(), st.date.getMinutes())
+    st.dateSet = true
+  })
+  let at: number | null = null
+  const { date, time, repeat, dateSet } = st
+  if time {
+    date.setHours(time[0], time[1], 0, 0)
+    if not dateSet and date.getTime() <= now {
+      date.setDate(date.getDate() + 1)
+    }
+    if repeat == 'weekdays' {
+      while date.getDay() == 0 or date.getDay() == 6 {
+        date.setDate(date.getDate() + 1)
+      }
+    }
+    at = date.getTime()
+  } elif dateSet {
+    date.setHours(9, 0, 0, 0)
+    if date.getTime() <= now {
+      date.setDate(date.getDate() + 1)
+    }
+    at = date.getTime()
+  }
+  const title = text.replace(/^(?:to|that|about|and)\s+/i, '').replace(/\s+(?:at|on|in)$/i, '').trim()
+  return { title: title ? title[0].toUpperCase() + title.slice(1) : '', at, repeat }
+}
+export const describeWhen = (r: { at: number | null; repeat: Repeat }, now = Date.now()): string => {
+  if r.at == null {
+    return r.repeat == 'none' ? 'No time' : REPEAT_LABEL[r.repeat]
+  }
+  const d = new Date(r.at)
+  const today = new Date(now)
+  const sameDay = (a: Date, b: Date) => a.toDateString() == b.toDateString()
+  const tomorrow = new Date(now + DAY)
+  const day = sameDay(d, today) ? 'Today' : sameDay(d, tomorrow) ? 'Tomorrow' : r.at - now < 6 * DAY and r.at > now ? d.toLocaleDateString([], { weekday: 'long' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return `${day} ${time}${r.repeat == 'none' ? '' : ` · ${REPEAT_LABEL[r.repeat]}`}`
+}
+export const REPEAT_LABEL: Record<Repeat, string> = { none: 'Once', daily: 'Every day', weekdays: 'Weekdays', weekly: 'Every week' }
+export type Bucket = 'overdue' | 'today' | 'upcoming' | 'someday' | 'done'
+export fn bucketOf(r: Reminder, now = Date.now()): Bucket {
+  if r.done {
+    return 'done'
+  }
+  if r.at == null {
+    return 'someday'
+  }
+  if r.at < now {
+    return 'overdue'
+  }
+  return new Date(r.at).toDateString() == new Date(now).toDateString() ? 'today' : 'upcoming'
+}

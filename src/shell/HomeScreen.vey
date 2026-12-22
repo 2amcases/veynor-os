@@ -1,0 +1,133 @@
+import { useEffect, useRef, type ReactNode } from 'react'
+import { commands, getApp, getApps } from '../kernel/system'
+import { useBattery, useNow, useOnline } from '../kernel/platform'
+import { activeMode, focus, isFocusOn } from '../kernel/focus'
+import { LONG_PRESS_MS, MAX_WIDGETS, contactSize, home, homeControls, movedTooFar, sheetControls, sheets } from '../kernel/homeScreen'
+import { remindersStore } from '../kernel/reminders'
+import { AppGlyph, Icon } from './icons'
+
+# The phone home screen: time and date, quick controls, your app widgets, and the page pill. Apps live in the
+# carousel (hold a swipe up). Hold an empty part of the screen to customize.
+export default fn HomeScreen() {
+  const layout = home.use(s => s)
+  const now = useNow('minute')
+  const editing = sheets.use(s => s.editor)
+  const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number; contact: number } | null>(null)
+  const fired = useRef(false)
+  const cancel = () => {
+    if press.current {
+      clearTimeout(press.current.timer)
+      press.current = null
+    }
+  }
+  useEffect(() => {
+    window.addEventListener('blur', cancel)
+    return () => {
+      window.removeEventListener('blur', cancel)
+      cancel()
+    }
+  }, [])
+  const time = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M/i, '')
+  // A long press anywhere on the home screen (on a widget or a chip too) customizes it. The tap that follows the hold is
+  // swallowed so it does not also open the thing under the finger.
+  return (<div className="home-screen" onPointerDown={e => {
+    if editing or sheets.get().controls { return }
+    if e.isPrimary == false { cancel(); return }
+    if (e.button != 0 and e.pointerType == 'mouse') { return }
+    cancel()
+    fired.current = false
+    press.current = { x: e.clientX, y: e.clientY, contact: contactSize(e.width, e.height), timer: setTimeout(() => {
+      fired.current = true
+      press.current = null
+      try { navigator.vibrate?.(12) } catch {}
+      sheetControls.openEditor()
+    }, LONG_PRESS_MS) }
+  }} onPointerMove={e => {
+    if press.current and movedTooFar(e.clientX - press.current.x, e.clientY - press.current.y, press.current.contact) { cancel() }
+  }} onPointerUp={cancel} onPointerLeave={cancel} onPointerCancel={cancel} onContextMenu={e => e.preventDefault()} onClickCapture={e => {
+    if fired.current {
+      fired.current = false
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }}>
+    <button className="sr-only-focus" onClick={sheetControls.openEditor}>Customize home screen</button>
+    {layout.showClock and <div className="home-clock"><span className="home-time">{time}</span><span className="home-date">{now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</span></div>}
+    {layout.showQuick and <QuickControls onOpen={sheetControls.openControls} />}
+    {layout.widgets.length > 0 and <div className="home-widgets">{layout.widgets.map(id => <HomeWidget key={id} appId={id} />)}</div>}
+    {not layout.showClock and not layout.showQuick and layout.widgets.length == 0 and <p className="home-empty">Your home screen is empty. Hold here to add things.</p>}
+    <button className="page-pill" aria-label="Search apps and settings" onClick={() => commands.toggleSearch(true)}><span className="on" /><span /></button>
+    {editing and <HomeEditor onClose={sheetControls.closeEditor} />}
+  </div>)
+}
+
+fn QuickControls({ onOpen }: { onOpen: () => void }) {
+  const battery = useBattery()
+  const online = useOnline()
+  const focusState = focus.use(s => s)
+  const quiet = isFocusOn(focusState)
+  const percent = battery ? `${Math.round(battery.level * 100)}%` : 'Battery'
+  return (<div className="quick-row" role="group" aria-label="Quick controls">
+    <button className="quick-chip" onClick={onOpen} aria-label={`Battery ${percent}${battery?.charging ? ', charging' : ''}`}><Icon name={battery?.charging ? 'bolt' : 'clock'} size={15} weight={2} />{percent}</button>
+    <button className="quick-chip" onClick={onOpen} aria-label={online ? 'Online' : 'Offline'}><Icon name="signal" size={15} weight={2} />{online ? 'Online' : 'Offline'}</button>
+    <button className={`quick-chip ${quiet ? 'on' : ''}`} onClick={onOpen} aria-label={quiet ? 'Alerts quiet' : 'Alerts on'}><Icon name="bell" size={15} weight={2} />{quiet ? activeMode(focusState).name : 'Alerts'}</button>
+  </div>)
+}
+
+export fn HomeWidget({ appId }: { appId: string }) {
+  const app = getApp(appId)
+  const reminders = remindersStore.use(s => s.items)
+  if not app {
+    return null
+  }
+  let line = 'Open'
+  if appId == 'reminders' {
+    const next = reminders.filter(r => not r.done).sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity))[0]
+    line = next ? next.title : 'Nothing due'
+  }
+  return (<button className="home-widget" onClick={() => commands.openApp(appId)} aria-label={`${app.name}: ${line}`}>
+    <span className="widget-icon" style={{ background: `linear-gradient(145deg, ${app.tint[0]}, ${app.tint[1]})` }}><AppGlyph app={app} size={16} /></span>
+    <span className="widget-name">{app.name}</span>
+    <span className="widget-line">{line}</span>
+  </button>)
+}
+
+fn Sheet({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  return (<div className="sheet-scrim" onClick={onClose}><div className="sheet" role="dialog" aria-label={title} onClick={e => e.stopPropagation()} onPointerDown={e => e.stopPropagation()}>
+    <div className="sheet-grab" aria-hidden="true" />
+    <div className="sheet-head"><h2>{title}</h2><button className="sheet-done" onClick={onClose}>Done</button></div>
+    {children}
+  </div></div>)
+}
+
+# Customize: show or hide the clock and the quick controls, pick up to four widgets and put them in order.
+fn HomeEditor({ onClose }: { onClose: () => void }) {
+  const layout = home.use(s => s)
+  const apps = getApps()
+  const chosen = layout.widgets.map(id => getApp(id)).filter(a => !!a) as typeof apps
+  const rest = apps.filter(a => not layout.widgets.includes(a.id))
+  const full = layout.widgets.length >= MAX_WIDGETS
+  return (<Sheet title="Customize home" onClose={onClose}>
+    <div className="sheet-group">
+      <button className="sheet-row" onClick={() => homeControls.setShowClock(not layout.showClock)} aria-pressed={layout.showClock}><span>Time and date</span><span className={`switch ${layout.showClock ? 'on' : ''}`} aria-hidden="true" /></button>
+      <button className="sheet-row" onClick={() => homeControls.setShowQuick(not layout.showQuick)} aria-pressed={layout.showQuick}><span>Quick controls</span><span className={`switch ${layout.showQuick ? 'on' : ''}`} aria-hidden="true" /></button>
+    </div>
+    <p className="sheet-label">Widgets ({layout.widgets.length} of {MAX_WIDGETS})</p>
+    <div className="sheet-group">
+      {chosen.length == 0 and <div className="sheet-row"><span className="muted">No widgets yet</span></div>}
+      {chosen.map((app, i) => <div className="sheet-row" key={app.id}>
+        <span>{app.name}</span>
+        <span className="sheet-actions">
+          <button aria-label={`Move ${app.name} up`} disabled={i == 0} onClick={() => homeControls.moveWidget(app.id, -1)}><Icon name="chevron" size={16} className="flip-up" /></button>
+          <button aria-label={`Move ${app.name} down`} disabled={i == chosen.length - 1} onClick={() => homeControls.moveWidget(app.id, 1)}><Icon name="chevron" size={16} className="flip-down" /></button>
+          <button aria-label={`Remove ${app.name}`} onClick={() => homeControls.toggleWidget(app.id)}><Icon name="close" size={16} weight={2.25} /></button>
+        </span>
+      </div>)}
+    </div>
+    <p className="sheet-label">Add a widget</p>
+    <div className="sheet-group sheet-scroll">
+      {rest.map(app => <button className="sheet-row" key={app.id} disabled={full} onClick={() => homeControls.toggleWidget(app.id)}><span>{app.name}</span><Icon name="plus" size={16} weight={2.25} /></button>)}
+    </div>
+    <button className="sheet-reset" onClick={homeControls.reset}>Reset home screen</button>
+  </Sheet>)
+}

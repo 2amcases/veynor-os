@@ -1,0 +1,14 @@
+import { getAppOwner, system } from './system'
+import { device, masterGain } from './quickControls'
+
+/** Master gain for an app's Web Audio nodes. Apps can connect their output here. */
+export fn appVolume(appId: string): number {
+  const volumes = system.get().appVolumes
+  return (volumes[getAppOwner(appId)] ?? volumes[appId] ?? 1) * masterGain(device.get())
+}
+export fn connectAppAudio(appId: string, context: AudioContext, source: AudioNode): GainNode {
+  const gain = context.createGain()
+  gain.gain.value = appVolume(appId)
+  source.connect(gain).connect(context.destination)
+  return gain
+}

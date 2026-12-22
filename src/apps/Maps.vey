@@ -1,0 +1,234 @@
+import { useEffect, useRef, useState } from 'react'
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
+import { createStore } from '../kernel/store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { Icon } from '../shell/icons'
+
+# Maps on OpenStreetMap: free, no account, no API key. Search uses Nominatim
+# (only when you press Search, per its usage policy) and directions use the
+# FOSSGIS routing servers for driving, cycling and walking.
+interface Place { id: string; name: string; detail: string; lat: number; lon: number }
+type Mode = 'car' | 'bike' | 'foot'
+interface Step { text: string; distance: number }
+interface Route { distance: number; duration: number; steps: Step[]; line: [number, number][] }
+const store = secureStorageFor('maps')
+const saved = createStore<{ places: Place[] }>({ places: [] })
+onVaultOpen(() => {
+  const p = store.get<unknown>('places', [])
+  saved.set({ places: Array.isArray(p) ? p as Place[] : [] })
+})
+onVaultClose(() => saved.set({ places: [] }))
+onAppDataCleared('maps', () => saved.set({ places: [] }))
+const savePlaces = (places: Place[]) => {
+  saved.set({ places })
+  store.set('places', places)
+}
+const km = (m: number) => m >= 1000 ? `${(m / 1000).toFixed(m >= 10_000 ? 0 : 1)} km` : `${Math.round(m / 10) * 10} m`
+const mins = (s: number) => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : `${Math.max(1, Math.round(s / 60))} min`
+const pin = (cls: string) => L.divIcon({ className: '', html: `<span class="map-pin ${cls}"></span>`, iconSize: [22, 22], iconAnchor: [11, 11] })
+fn describeStep(s: { maneuver: { type: string; modifier?: string }; name: string }): string {
+  const road = s.name ? ` onto ${s.name}` : ''
+  const dir = s.maneuver.modifier ?? ''
+  switch s.maneuver.type {
+    case 'depart':
+      return `Head ${dir or 'out'}${s.name ? ` on ${s.name}` : ''}`
+    case 'arrive':
+      return 'Arrive at your destination'
+    case 'turn':
+    case 'end of road':
+      return `Turn ${dir}${road}`
+    case 'roundabout':
+    case 'rotary':
+      return `Take the roundabout${road}`
+    case 'merge':
+      return `Merge ${dir}${road}`
+    case 'fork':
+      return `Keep ${dir}${road}`
+    case 'on ramp':
+      return `Take the ramp${road}`
+    case 'off ramp':
+      return `Take the exit${road}`
+    case 'continue':
+    case 'new name':
+      return `Continue${road or ' straight'}`
+    default:
+      return `${s.maneuver.type[0].toUpperCase()}${s.maneuver.type.slice(1)} ${dir}${road}`.trim()
+  }
+}
+export default fn Maps({ appId }: AppProps) {
+  const el = useRef<HTMLDivElement>(null)
+  const map = useRef<L.Map | null>(null)
+  const layers = useRef<L.LayerGroup | null>(null)
+  const places = saved.use(s => s.places)
+  const [query, setQuery] = useState('')
+  const [results, setResults] = useState<Place[]>([])
+  const [selected, setSelected] = useState<Place | null>(null)
+  const [me, setMe] = useState<Place | null>(null)
+  const [mode, setMode] = useState<Mode>('car')
+  const [route, setRoute] = useState<Route | null>(null)
+  const [status, setStatus] = useState('')
+  useEffect(() => {
+    if not el.current {
+      return
+    }
+    const m = L.map(el.current, { zoomControl: true, attributionControl: true }).setView([40.7128, -74.006], 12)
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>' }).addTo(m)
+    layers.current = L.layerGroup().addTo(m)
+    m.on('click', (e: L.LeafletMouseEvent) => {
+      const p = { id: `pin-${Date.now()}`, name: 'Dropped pin', detail: `${e.latlng.lat.toFixed(5)}, ${e.latlng.lng.toFixed(5)}`, lat: e.latlng.lat, lon: e.latlng.lng }
+      setSelected(p)
+      setRoute(null)
+    })
+    map.current = m
+    # Windows resize; Leaflet needs telling.
+    const ro = new ResizeObserver(() => m.invalidateSize())
+    ro.observe(el.current)
+    return () => {
+      ro.disconnect()
+      m.remove()
+      map.current = null
+    }
+  }, [])
+
+  # Redraw markers and the route line whenever they change.
+  useEffect(() => {
+    const g = layers.current
+    if not g {
+      return
+    }
+    g.clearLayers()
+    if route {
+      L.polyline(route.line, { color: '#a78bfa', weight: 6, opacity: 0.9 }).addTo(g)
+    }
+    if me {
+      L.marker([me.lat, me.lon], { icon: pin('me'), title: 'You are here' }).addTo(g)
+    }
+    results.filter(r => r.id != selected?.id).forEach(r => L.marker([r.lat, r.lon], { icon: pin('result'), title: r.name }).on('click', () => {
+      setSelected(r)
+      setRoute(null)
+    }).addTo(g))
+    if selected {
+      L.marker([selected.lat, selected.lon], { icon: pin('selected'), title: selected.name }).addTo(g)
+    }
+  }, [results, selected, me, route])
+  const online = async () => hasPermission(appId, 'network') or (await requestPermission(appId, 'network'))
+  const search = async () => {
+    if not query.trim() or not (await online()) {
+      return
+    }
+    setStatus('Searching…')
+    # Prefer (but don't limit to) places in the area on screen.
+    const v = map.current?.getBounds()
+    const bias = v ? `&viewbox=${v.getWest()},${v.getNorth()},${v.getEast()},${v.getSouth()}` : ''
+    try {
+      const data = await (await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&q=${encodeURIComponent(query.trim())}${bias}`)).json() as { place_id: number; name: string; display_name: string; lat: string; lon: string }[]
+      const found = data.map(d => ({ id: String(d.place_id), name: d.name or d.display_name.split(',')[0], detail: d.display_name, lat: Number(d.lat), lon: Number(d.lon) }))
+      setResults(found)
+      setRoute(null)
+      setStatus(found.length ? '' : 'Nothing found. Try adding a city.')
+      if found.length {
+        setSelected(found[0])
+        map.current?.setView([found[0].lat, found[0].lon], 15)
+      }
+    } catch {
+      setStatus('Search failed. Check your connection.')
+    }
+  }
+  const locate = async (): Promise<Place | null> => {
+    const ok = hasPermission(appId, 'location') or (await requestPermission(appId, 'location'))
+    if not ok {
+      setStatus('Location access was not allowed.')
+      return null
+    }
+    if not navigator.geolocation {
+      setStatus('This device can\'t share its location.')
+      return null
+    }
+    setStatus('Finding you…')
+    return new Promise(resolve => navigator.geolocation.getCurrentPosition(pos => {
+      const p = { id: 'me', name: 'My location', detail: `±${Math.round(pos.coords.accuracy)} m`, lat: pos.coords.latitude, lon: pos.coords.longitude }
+      setMe(p)
+      setStatus('')
+      map.current?.setView([p.lat, p.lon], Math.max(map.current.getZoom(), 15))
+      resolve(p)
+    }, err => {
+      setStatus(err.code == 1 ? 'The browser blocked location access.' : 'Couldn\'t get your location.')
+      resolve(null)
+    }, { enableHighAccuracy: true, timeout: 15_000 }))
+  }
+  const directions = async (to: Place, how = mode) => {
+    if not (await online()) {
+      return
+    }
+    const from = me ?? (await locate())
+    if not from {
+      return
+    }
+    setStatus('Finding a route…')
+    try {
+      const url = `https://routing.openstreetmap.de/routed-${how}/route/v1/driving/${from.lon},${from.lat};${to.lon},${to.lat}?overview=full&geometries=geojson&steps=true`
+      const data = await (await fetch(url)).json() as { code: string; routes?: { distance: number; duration: number; geometry: { coordinates: [number, number][] }; legs: { steps: { distance: number; name: string; maneuver: { type: string; modifier?: string } }[] }[] }[] }
+      const r = data.routes?.[0]
+      if data.code != 'Ok' or not r {
+        setStatus('No route found between those places.')
+        return
+      }
+      const next = { distance: r.distance, duration: r.duration, line: r.geometry.coordinates.map(([lon, lat]) => [lat, lon] as [number, number]), steps: r.legs.flatMap(l => l.steps).map(s => ({ text: describeStep(s), distance: s.distance })) }
+      setRoute(next)
+      setStatus('')
+      map.current?.fitBounds(L.latLngBounds(next.line).pad(0.15))
+    } catch {
+      setStatus('Routing failed. Check your connection.')
+    }
+  }
+  const isSaved = selected and places.some(p => p.lat == selected.lat and p.lon == selected.lon)
+  return (<div className="maps">
+    <div ref={el} className="maps-canvas" />
+    <form className="maps-search" onSubmit={e => {
+      e.preventDefault()
+      void search()
+    }}>
+      <input className="field" type="search" placeholder="Search places or addresses" value={query} onChange={e => setQuery(e.target.value)} />
+      <button className="btn map-btn" aria-label="Search"><Icon name="search" size={20} weight={2} /></button>
+      <button type="button" className="btn ghost map-btn" aria-label="Show my location" onClick={() => void locate()}><Icon name="locate" size={20} /></button>
+    </form>
+    <div className="maps-sheet">
+      {status and <p className="small muted" role="status">{status}</p>}
+      {selected ? (<>
+        <div className="row between">
+          <div><div className="list-title">{selected.name}</div><div className="small muted maps-detail">{selected.detail}</div></div>
+          <button className="btn ghost" aria-label="Close" onClick={() => {
+            setSelected(null)
+            setRoute(null)
+          }}><Icon name="close" size={14} weight={2.25} /></button>
+        </div>
+        <div className="segmented maps-modes">{(['car', 'bike', 'foot'] as Mode[]).map(m => <button key={m} className={mode == m ? 'on' : ''} onClick={() => {
+          setMode(m)
+          if route {
+            void directions(selected, m)
+          }
+        }}>{{ car: '🚗 Drive', bike: '🚲 Bike', foot: '🚶 Walk' }[m]}</button>)}</div>
+        <div className="row gap-sm">
+          <button className="btn" onClick={() => directions(selected)}>Directions</button>
+          <button className="btn ghost" onClick={() => isSaved ? savePlaces(places.filter(p => not (p.lat == selected.lat and p.lon == selected.lon))) : savePlaces([...places, { ...selected, id: crypto.randomUUID() }])}><Icon name="star" size={16} />{isSaved ? ' Saved' : ' Save'}</button>
+        </div>
+        {route and (<div className="maps-route">
+          <div className="list-title">{mins(route.duration)}· {km(route.distance)}</div>
+          <ol className="small">{route.steps.filter(s => s.text).map((s, i) => <li key={i}>{s.text}{s.distance ? <span className="muted">· {km(s.distance)}</span> : null}</li>)}</ol>
+        </div>)}
+      </>) : results.length > 1 ? (<div className="list">{results.map(r => <button key={r.id} className="list-row" onClick={() => {
+        setSelected(r)
+        map.current?.setView([r.lat, r.lon], 16)
+      }}><div className="list-title">{r.name}</div><div className="small muted maps-detail">{r.detail}</div></button>)}</div>) : places.length ? (<>
+        <div className="section-label">Saved places</div>
+        <div className="list">{places.map(p => <button key={p.id} className="list-row" onClick={() => {
+          setSelected(p)
+          setRoute(null)
+          map.current?.setView([p.lat, p.lon], 16)
+        }}><div className="list-title">★ {p.name}</div></button>)}</div>
+      </>) : <p className="small muted">Search for a place, tap the map to drop a pin, or tap the location button to find yourself.</p>}
+    </div>
+  </div>)
+}

@@ -1,0 +1,107 @@
+# Gesture SDK: how a Veynor app asks for its own hand gesture.
+#
+# Rules (GESTURE_DESKTOP_PLAN.md, "Extensibility"):
+#  - The OS owns the system gestures. An app may only use a pose from FREE_POSES; the pinch, the
+#    two-finger pinch, the fist hold, the pinch-drags, the index swipe and the raised palm stay
+#    system-only.
+#  - Every app gesture names an intent the app itself declares, and the keyboard or menu route
+#    that does the same thing. An intent the app did not declare is dropped.
+#  - Two gestures on one pose in the same app are rejected. An app gets at most MAX_PER_APP.
+#  - An app gesture counts only while that app's window is in front. Pause and camera-off win.
+#  - The user may point an app gesture at another of that app's intents, or at "nothing".
+#    Never at a shell command: intents are names, and the app decides what they mean.
+# The pose recognizer feeding dispatchPose is the shared hand pipeline; this file is the
+# contract and the safety checks, so it is pure and tested.
+
+export const RESERVED_POSES = ['pinch', 'two-finger-pinch', 'fist', 'pinch-drag', 'index-swipe', 'raised-palm', 'open-palm'] as const
+# Must match vhand's poses.rs and the launcher's FREE_POSES.
+export const FREE_POSES = ['thumbs-up', 'peace', 'pinky-pinch', 'l-shape', 'rock'] as const
+export type FreePose = typeof FREE_POSES[number]
+export const MAX_PER_APP = 4
+const INTENT = /^[a-z][a-z0-9-]{0,39}$/
+
+# alternative = the non-gesture route, shown next to the gesture: "Ctrl+B", "Menu > Bold".
+export interface AppGesture {
+  pose: string;
+  intent: string;
+  label: string;
+  alternative: string;
+}
+export interface AppGestureSet { appId: string; intents: string[]; gestures: AppGesture[] }
+export interface Accepted { appId: string; pose: FreePose; intent: string; label: string; alternative: string }
+export interface Review { accepted: Accepted[]; rejected: { gesture: AppGesture; reason: string }[] }
+
+# Check an app's request. Only what passes every rule is registered.
+export fn reviewGestures(set: AppGestureSet): Review {
+  const intents = new Set(set.intents.filter(i => INTENT.test(i)))
+  const usedPoses = new Set<string>()
+  const accepted: Accepted[] = []
+  const rejected: Review['rejected'] = []
+  for (const g of set.gestures) {
+    const reason =
+      (RESERVED_POSES as readonly string[]).includes(g.pose) ? 'That pose belongs to the system.' :
+      not (FREE_POSES as readonly string[]).includes(g.pose) ? 'Unknown pose.' :
+      not intents.has(g.intent) ? 'The app did not declare that intent.' :
+      usedPoses.has(g.pose) ? 'Two gestures on one pose.' :
+      not g.alternative.trim() ? 'Every gesture needs a keyboard or menu route.' :
+      accepted.length >= MAX_PER_APP ? `At most ${MAX_PER_APP} gestures per app.` :
+      ''
+    if reason {
+      rejected.push({ gesture: g, reason })
+      continue
+    }
+    usedPoses.add(g.pose)
+    accepted.push({ appId: set.appId, pose: g.pose as FreePose, intent: g.intent, label: g.label.slice(0, 60), alternative: g.alternative.slice(0, 60) })
+  }
+  return { accepted, rejected }
+}
+
+# The user's remapping: appId -> pose -> intent, or 'nothing'.
+export type Remap = Record<string, Record<string, string>>
+
+export interface PoseEvent { pose: string; focusedAppId: string | null; paused: boolean }
+
+# Which intent a recognized pose means right now, or null. Only the focused app's own gestures
+# count, and pause always wins.
+export fn dispatchPose(registry: Accepted[], intents: Record<string, string[]>, remap: Remap, event: PoseEvent): { appId: string; intent: string } | null {
+  if event.paused or not event.focusedAppId { return null }
+  const g = registry.find(r => r.appId == event.focusedAppId and r.pose == event.pose)
+  if not g { return null }
+  const mapped = remap[g.appId]?.[g.pose]
+  if mapped == 'nothing' { return null }
+  const intent = mapped ?? g.intent
+  # A remap may only point at an intent the same app declared.
+  if not (intents[g.appId] ?? []).includes(intent) { return null }
+  return { appId: g.appId, intent }
+}
+
+# Set or clear one remap entry, refusing anything outside the app's own intents.
+export fn remapGesture(remap: Remap, intents: Record<string, string[]>, appId: string, pose: string, to: string): Remap | null {
+  if to != 'nothing' and to != 'default' and not (intents[appId] ?? []).includes(to) { return null }
+  const app = { ...(remap[appId] ?? {}) }
+  if to == 'default' { delete app[pose] } else { app[pose] = to }
+  return { ...remap, [appId]: app }
+}
+
+# ── Registry the running OS keeps (one per page; apps register while mounted) ──
+const registered = new Map<string, { accepted: Accepted[]; intents: string[]; handler: (intent: string) => void }>()
+
+export fn registerAppGestures(set: AppGestureSet, handler: (intent: string) => void): Review {
+  const review = reviewGestures(set)
+  registered.set(set.appId, { accepted: review.accepted, intents: set.intents, handler })
+  return review
+}
+export fn unregisterAppGestures(appId: string) {
+  registered.delete(appId)
+}
+export fn registeredGestures(): Accepted[] {
+  return [...registered.values()].flatMap(r => r.accepted)
+}
+# Deliver a pose event from the hand pipeline. Returns the intent that ran, if any.
+export fn deliverPose(event: PoseEvent, remap: Remap = {}): string | null {
+  const intents = Object.fromEntries([...registered.entries()].map(([id, r]) => [id, r.intents]))
+  const hit = dispatchPose(registeredGestures(), intents, remap, event)
+  if not hit { return null }
+  registered.get(hit.appId)?.handler(hit.intent)
+  return hit.intent
+}

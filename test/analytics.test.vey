@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Local and test builds must never send production analytics, and analytics can never carry content. No "analytics off" workaround
+# is pre-seeded here on purpose: this is what an ordinary local build does with an empty profile.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+const previousFetch = globalThis.fetch
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true, doNotTrack: null } })
+;(globalThis as { window?: unknown }).window = {}
+const requests: { url: string; body: string }[] = []
+globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+  requests.push({ url: String(url), body: String(init?.body ?? '') })
+  return new Response('{}', { status: 200 })
+}) as typeof fetch
+const A = await import('../src/kernel/analytics.vey')
+const B = await import('../src/kernel/secondBrain.vey')
+const C = await import('../src/kernel/assistantChat.vey')
+const L = await import('../src/kernel/localLlm.vey')
+const { APPS } = await import('../src/apps/registry.vey')
+const { commands, registerApps } = await import('../src/kernel/system.vey')
+const { createVault, openVault, closeVault } = await import('../src/kernel/vault.vey')
+registerApps(APPS)
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  globalThis.fetch = previousFetch
+  delete (globalThis as { window?: unknown }).window
+  if previousNavigator { Object.defineProperty(globalThis, 'navigator', previousNavigator) } else { delete (globalThis as { navigator?: unknown }).navigator }
+  if previousStorage { Object.defineProperty(globalThis, 'localStorage', previousStorage) } else { delete (globalThis as { localStorage?: unknown }).localStorage }
+})
+
+const MARKER = 'ANALYTICS-NOTE-6620'
+test('the build boundary: only a production build, or an explicit local opt-in, may send analytics', () => {
+  assert.equal(A.buildAllowsAnalytics(undefined), false, 'no build config (tests)')
+  assert.equal(A.buildAllowsAnalytics({}), false)
+  assert.equal(A.buildAllowsAnalytics({ PROD: false }), false, 'dev server')
+  assert.equal(A.buildAllowsAnalytics({ PROD: true }), true, 'production build is unchanged')
+  assert.equal(A.buildAllowsAnalytics({ VITE_ANALYTICS: 'on' }), true, 'deliberate local opt-in')
+  assert.equal(A.buildAllowsAnalytics({ VITE_ANALYTICS: 'off' }), false)
+})
+
+test('a local/test profile has analytics off by default and cannot send even if the saved switch says on', () => {
+  assert.equal(A.analyticsAllowedByBuild(), false)
+  assert.equal(A.analyticsEnabled(), false, 'off by default here')
+  A.setAnalyticsEnabled(true)
+  assert.equal(A.analyticsEnabled(), false, 'a saved "on" does not override the build')
+  A.track('launch')
+  A.track('app_open', 'notes')
+  assert.deepEqual(requests, [], 'track() sent nothing')
+  A.setAnalyticsEnabled(false)
+})
+
+test('app startup, opening apps and Second Brain flows send zero requests of any kind', async () => {
+  A.track('launch')
+  commands.unlock()
+  for (const id of ['second-brain', 'assistant', 'notes']) { commands.openApp(id) }
+  await createVault('9753')
+  await openVault('9753')
+  B.clearBrain()
+  B.addSources([{ name: 'a.md', text: `# Title ${MARKER}\n\nTo declare a div write a tag. ${MARKER}` }])
+  L.useWorkerFactory(() => { throw new Error('no model should start here') })
+  const q = 'How do I declare a div?'
+  const matches = C.beginQuestion(q)
+  await C.answerFromBrain(q, matches, { localOn: false, networkAllowed: async () => true, model: L.DEFAULT_LOCAL_MODEL, signal: new AbortController().signal })
+  await C.askBrainStandalone(q, { signal: new AbortController().signal, onToken: () => {}, networkAllowed: async () => true })
+  assert.deepEqual(requests, [], 'no analytics, no backend, no model request')
+})
+
+test('analytics can only ever carry a fixed source, an event name and an app id: no note text, title, question, answer or citation', () => {
+  assert.deepEqual(Object.keys(A.analyticsPayload('app_open', 'second-brain')).sort(), ['event', 'name', 'source'])
+  assert.deepEqual(A.analyticsPayload('launch'), { source: 'veynor-os', event: 'launch', name: undefined })
+  const calls: string[] = []
+  const walk = (dir: URL) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const next = new URL(entry.name + (entry.isDirectory() ? '/' : ''), dir)
+      if entry.isDirectory() { walk(next); continue }
+      if not entry.name.endsWith('.vey') or entry.name == 'analytics.vey' { continue }
+      for (const m of readFileSync(next, 'utf8').matchAll(/\btrack\(([^)]*)\)/g)) { calls.push(`${entry.name}: ${m[1]}`) }
+    }
+  }
+  walk(new URL('../src/', import.meta.url))
+  assert.deepEqual(calls.sort(), ["App.vey: 'launch'", "system.vey: 'app_open', appId"], 'every call site passes only a fixed event and an app id')
+  for (const file of ['secondBrain', 'assistantSecondBrain', 'assistantChat']) {
+    assert.doesNotMatch(readFileSync(new URL(`../src/kernel/${file}.vey`, import.meta.url), 'utf8'), /analytics|track\(/, `${file} never touches analytics`)
+  }
+})

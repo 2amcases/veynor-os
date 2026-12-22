@@ -1,0 +1,50 @@
+import { createStore } from './store'
+import { system } from './system'
+import { onAppDataCleared } from './vault'
+export interface LocalFile { id: string; file: File; url: string }
+# Selected files live for the unlocked session so search and Files share the
+# same collection, including when the phone shell switches apps.
+export const filesStore = createStore<{ files: LocalFile[] }>({ files: [] })
+export fn clearFiles() {
+  filesStore.get().files.forEach(item => URL.revokeObjectURL(item.url))
+  filesStore.set({ files: [] })
+}
+export fn importFiles(selected: FileList | File[], options: { append?: boolean } = {}) {
+  if system.get().locked {
+    return
+  }
+  if not selected.length {
+    return
+  }
+  const next = [...selected].map(file => ({ id: crypto.randomUUID(), file, url: URL.createObjectURL(file) }))
+  if options.append {
+    filesStore.set(state => ({ files: [...state.files, ...next] }))
+  } else {
+    clearFiles()
+    filesStore.set({ files: next })
+  }
+  return next
+}
+export fn removeFile(id: string) {
+  const files = filesStore.get().files
+  const item = files.find(file => file.id == id)
+  if item {
+    URL.revokeObjectURL(item.url)
+  }
+  filesStore.set({ files: files.filter(file => file.id != id) })
+}
+// Locking wipes the selected files from memory, with one exception the Music app asks for: the song that is playing and the songs
+// queued after it stay, so music keeps playing on the lock screen. Nothing else is kept and nothing about them can be opened while locked.
+let keepWhileLocked: (files: LocalFile[]) => LocalFile[] = () => []
+export fn keepFilesWhileLocked(pick: (files: LocalFile[]) => LocalFile[]) { keepWhileLocked = pick }
+system.subscribe(() => {
+  const files = filesStore.get().files
+  if system.get().locked and files.length {
+    const kept = keepWhileLocked(files)
+    if kept.length == files.length { return }
+    const keepIds = new Set(kept.map(f => f.id))
+    files.forEach(item => { if not keepIds.has(item.id) { URL.revokeObjectURL(item.url) } })
+    filesStore.set({ files: kept })
+  }
+})
+onAppDataCleared('files', clearFiles)

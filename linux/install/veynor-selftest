@@ -1,0 +1,118 @@
+#!/bin/bash
+# Veynor self-test: run in a terminal before making Veynor your main desktop.
+#   veynor-selftest            all checks, a PASS/FAIL line each
+#   veynor-selftest --quiet    only the summary
+# Exit 0 only when every MUST check passes; then it records the pass that veynor-make-default needs.
+# Changes nothing except that record (~/.local/share/veynor-linux/selftest-result).
+set -uo pipefail
+LIN="$HOME/.local/share/veynor-linux"
+U="$HOME/.local/share/universal-veynor"
+XSESS="${VEYNOR_XSESSIONS:-/usr/share/xsessions}"
+WSESS="${VEYNOR_WSESSIONS:-/usr/share/wayland-sessions}"
+QUIET=no; [ "${1:-}" = --quiet ] && QUIET=yes
+FAILS=0; WARNS=0
+line() { [ "$QUIET" = yes ] || printf '%-6s %s\n' "$1" "$2"; }
+must() { local name=$1; shift; if "$@" >/dev/null 2>&1; then line PASS "$name"; else line FAIL "$name"; FAILS=$((FAILS + 1)); fi; }
+nice() { local name=$1; shift; if "$@" >/dev/null 2>&1; then line PASS "$name"; else line WARN "$name"; WARNS=$((WARNS + 1)); fi; }
+# Run with a time limit. Never fall back to running without one (a hung tool would freeze the test).
+tm() { if command -v timeout >/dev/null; then timeout "$@"; else "${@:2}"; fi; }
+
+files_ok() {
+  [ -f "$U/current/serve.py" ] && [ -f "$U/current/web/index.html" ] &&
+  [ -x "$HOME/.local/bin/veynor-workspace" ] && [ -x "$HOME/.local/bin/vhand" ] &&
+  [ -x "$LIN/veynor-make-default" ] && [ -f "$HOME/veynor-rescue.sh" ]
+}
+window_libs_ok() {
+  python3 -c "import gi; gi.require_version('Gtk','3.0'); gi.require_version('WebKit2','4.1'); from gi.repository import Gtk, WebKit2"
+}
+web_server_ok() {
+  python3 - "$U/current/serve.py" <<'PY'
+import importlib.util, threading, http.client, sys
+spec = importlib.util.spec_from_file_location('s', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+srv = m.ThreadingHTTPServer(('127.0.0.1', 0), m.Handler); port = srv.server_address[1]
+srv.origin_host = f'127.0.0.1:{port}'
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+def get(host):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=5); c.putrequest('GET', '/', skip_host=True)
+    c.putheader('Host', host); c.endheaders(); r = c.getresponse(); return r.status, r.read()
+status, body = get(f'127.0.0.1:{port}')
+assert status == 200 and b'<script' in body, 'page did not load'
+assert get('evil.example')[0] == 403, 'foreign host was not refused'
+PY
+}
+sandbox_ok() { tm 20 "$HOME/.local/bin/veynor-workspace" --sandbox-check; }
+session_ok() { [ -f "$XSESS/xfce.desktop" ]; }
+login_screen_ok() { systemctl is-enabled display-manager.service || [ -L /etc/systemd/system/display-manager.service ]; }
+way_back_ok() {
+  # Another desktop to pick on the login screen, or at least a text console login.
+  ls "$XSESS"/*.desktop "$WSESS"/*.desktop 2>/dev/null | grep -qv '/xfce[^/]*\.desktop$' ||
+  ! systemctl is-enabled getty@tty3.service 2>/dev/null | grep -q masked
+}
+rescue_ok() { bash -n "$HOME/veynor-rescue.sh" && grep -qE 'veynor-make-default"? --undo' "$HOME/veynor-rescue.sh"; }
+dns_ok() { getent hosts deb.debian.org || getent hosts archive.ubuntu.com; }
+https_ok() {
+  tm 15 curl -fsS -o /dev/null --max-time 12 https://deb.debian.org/ ||
+  tm 15 curl -fsS -o /dev/null --max-time 12 https://archive.ubuntu.com/
+}
+nm_ok() { tm 8 nmcli -t general status; }
+nm_running() { [ "$(tm 8 nmcli -t -f RUNNING general 2>/dev/null)" = running ]; }
+wifi_managed() {
+  # No Wi-Fi adapter (a desktop on a cable) is fine; an adapter NetworkManager ignores is not.
+  ! tm 8 nmcli -t -f TYPE,STATE device | grep -q '^wifi:unmanaged'
+}
+bt_ok() { tm 8 bluetoothctl show | grep -q Controller; }
+bt_unblocked() { ! rfkill list bluetooth 2>/dev/null | grep -q 'blocked: yes'; }
+sound_ok() { tm 5 wpctl status || tm 5 pactl info; }
+sudo_ok() { id -nG | grep -qwE 'sudo|admin|wheel'; }
+space_ok() { [ "$(df -Pk "$HOME" | awk 'NR==2 {print $4}')" -gt 1048576 ]; }
+link_ok() {
+  grep -qE '^[0-9a-f]{64}$' "$HOME/.config/veynor-hand/link.key" &&
+  python3 -c "import json,sys; s=json.load(open(sys.argv[1])); sys.exit(s.get('link_sender')!='127.0.0.1')" "$HOME/.config/veynor-hand/settings.json"
+}
+loopback_ok() {
+  python3 -c "
+import socket; a=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); a.bind(('127.0.0.1',0)); a.settimeout(2)
+b=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); b.sendto(b'veynor',a.getsockname()); assert a.recv(16)==b'veynor'"
+}
+webcam_ok() {
+  [ ! -d "$HOME/.local/share/veynor-hand/venv" ] && return 0   # not set up: nothing to test
+  ls /dev/video* && "$HOME/.local/share/veynor-hand/venv/bin/python" -c "import mediapipe, cv2"
+}
+
+[ "$QUIET" = yes ] || echo "Veynor self-test (MUST checks decide; WARN means a feature will not work)"
+[ "$QUIET" = yes ] || echo "── Veynor itself"
+must "Veynor files are installed"                        files_ok
+must "Window libraries (GTK, WebKit) load"               window_libs_ok
+must "Veynor web server answers and refuses other sites" web_server_ok
+must "Veynor windows can start their security sandbox" sandbox_ok
+must "Xfce session is on the login screen"               session_ok
+must "A login screen starts at boot"                     login_screen_ok
+[ "$QUIET" = yes ] || echo "── Way back"
+must "Another desktop or a text console to fall back to" way_back_ok
+must "Rescue script works (~/veynor-rescue.sh)"          rescue_ok
+nice "You can use sudo to fix things"                    sudo_ok
+[ "$QUIET" = yes ] || echo "── Connections"
+must "Internet names resolve (DNS)"                      dns_ok
+must "Secure websites load (HTTPS)"                      https_ok
+must "NetworkManager is running (Wi-Fi in Settings)"     nm_running
+nice "NetworkManager answers"                            nm_ok
+must "Wi-Fi adapter is managed by NetworkManager"        wifi_managed
+nice "Bluetooth adapter found"                           bt_ok
+nice "Bluetooth is not switched off by a hardware key"   bt_unblocked
+nice "Sound system answers"                              sound_ok
+must "Local connections work (gestures use them)"        loopback_ok
+nice "Gesture link key and settings are in place"        link_ok
+nice "Webcam tracking ready (if you set it up)"          webcam_ok
+nice "At least 1 GB free in your home folder"            space_ok
+
+mkdir -p "$LIN"
+VER=$(basename "$(readlink "$U/current" 2>/dev/null || echo none)")
+if [ "$FAILS" -eq 0 ]; then
+  echo "PASS $(date +%s) $VER" > "$LIN/selftest-result"
+  echo "Self-test passed ($WARNS warning(s)). You can make Veynor your main desktop: veynor-make-default"
+  exit 0
+fi
+echo "FAIL $(date +%s) $VER" > "$LIN/selftest-result"
+echo "Self-test FAILED: $FAILS MUST check(s). Veynor will not be made your main desktop until they pass."
+echo "Your current desktop is unchanged. Fix the FAIL lines, then run veynor-selftest again."
+exit 1

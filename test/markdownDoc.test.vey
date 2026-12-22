@@ -1,0 +1,170 @@
+// The spec for markdownToHtml() (Veynor OS Markdown to PDF), written as tests. Work top to bottom: finish a level, run it, move on.
+// Part of the normal `npm test` suite.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { blocksToHtml, markdownToHtml, parseMarkdown, stripImages } from '../src/apps/markdownDoc'
+
+// Spacing between tags doesn't matter to these tests, so format your output however you like.
+const html = (md: string) => markdownToHtml(md).replace(/>\s+</g, '><').trim()
+
+// ── Level 1: blocks ──────────────────────────────────────────────────────────
+test('Level 1: a line of text is a paragraph', () => {
+  assert.equal(html('Hello'), '<p>Hello</p>')
+})
+
+test('Level 1: a blank line starts a new paragraph; a single newline stays inside one', () => {
+  assert.equal(html('one\n\ntwo'), '<p>one</p><p>two</p>')
+  assert.equal(html('one\ntwo'), '<p>one two</p>')
+})
+
+test('Level 1: # to ###### make headings (and need a space after the #s)', () => {
+  assert.equal(html('# Title'), '<h1>Title</h1>')
+  assert.equal(html('### Small'), '<h3>Small</h3>')
+  assert.equal(html('###### Tiny'), '<h6>Tiny</h6>')
+  assert.equal(html('#NoSpace'), '<p>#NoSpace</p>')
+  assert.equal(html('####### seven'), '<p>####### seven</p>')
+})
+
+test('Level 1: empty or blank input gives an empty string', () => {
+  assert.equal(html(''), '')
+  assert.equal(html('  \n\n  '), '')
+})
+
+test('Level 1: Windows line endings (\\r\\n) work the same', () => {
+  assert.equal(html('# A\r\n\r\ntext'), '<h1>A</h1><p>text</p>')
+})
+
+test('Level 1: HTML in the text is escaped, never passed through', () => {
+  assert.equal(html('<script>alert(1)</script>'), '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>')
+  assert.equal(html('Tom & "Jerry"'), '<p>Tom &amp; &quot;Jerry&quot;</p>')
+})
+
+// ── Level 2: inline styles ───────────────────────────────────────────────────
+test('Level 2: **bold**, *italic* and _italic_', () => {
+  assert.equal(html('a **bold** b'), '<p>a <strong>bold</strong> b</p>')
+  assert.equal(html('a *it* b'), '<p>a <em>it</em> b</p>')
+  assert.equal(html('a _it_ b'), '<p>a <em>it</em> b</p>')
+})
+
+test('Level 2: `code` is literal: nothing inside it is styled, but it is still escaped', () => {
+  assert.equal(html('use `a < b` and **x**'), '<p>use <code>a &lt; b</code> and <strong>x</strong></p>')
+  assert.equal(html('`**not bold**`'), '<p><code>**not bold**</code></p>')
+})
+
+test('Level 2: styles work inside headings', () => {
+  assert.equal(html('## The **big** one'), '<h2>The <strong>big</strong> one</h2>')
+})
+
+test('Level 2: [text](url) links, with safe URLs only', () => {
+  assert.equal(html('[2AM](https://2amcases.online)'), '<p><a href="https://2amcases.online">2AM</a></p>')
+  assert.equal(html('[mail](mailto:support@2amcases.online)'), '<p><a href="mailto:support@2amcases.online">mail</a></p>')
+  assert.equal(html('[doc](docs/readme.md)'), '<p><a href="docs/readme.md">doc</a></p>')
+})
+
+test('Level 2: javascript: and data: links are NOT made into links', () => {
+  const a = html('[click](javascript:alert(1))')
+  const b = html('[x](data:text/html;base64,AAAA)')
+  assert.ok(!a.includes('<a') && !a.includes('href'), a)
+  assert.ok(!b.includes('<a') && !b.includes('href'), b)
+  assert.ok(a.includes('click'))
+})
+
+test('Level 2: a quote in a URL cannot break out of the href attribute', () => {
+  const out = html('[x](https://a.com/"onmouseover="alert(1))')
+  assert.ok(!/href="[^"]*"[^>]*onmouseover/.test(out), out)
+})
+
+// ── Level 3: lists, code blocks, quotes, rules ───────────────────────────────
+test('Level 3: bullet lists (- or *)', () => {
+  assert.equal(html('- a\n- b'), '<ul><li>a</li><li>b</li></ul>')
+  assert.equal(html('* a\n* b'), '<ul><li>a</li><li>b</li></ul>')
+})
+
+test('Level 3: numbered lists', () => {
+  assert.equal(html('1. a\n2. b'), '<ol><li>a</li><li>b</li></ol>')
+})
+
+test('Level 3: list items can have inline styles', () => {
+  assert.equal(html('- **a** and `b`'), '<ul><li><strong>a</strong> and <code>b</code></li></ul>')
+})
+
+test('Level 3: fenced code blocks keep every character and are escaped', () => {
+  const out = html('```js\nconst a = 1 < 2;\n\n// **not bold**\n```')
+  assert.ok(out.startsWith('<pre><code class="language-js">'), out)
+  assert.ok(out.includes('const a = 1 &lt; 2;'), out)
+  assert.ok(out.includes('// **not bold**'), out)
+  assert.ok(!out.includes('<strong>'), out)
+})
+
+test('Level 3: a code fence with no language still works', () => {
+  const out = html('```\nhi\n```')
+  assert.ok(out.startsWith('<pre><code>') && out.includes('hi') && out.endsWith('</code></pre>'), out)
+})
+
+test('Level 3: blockquotes', () => {
+  assert.equal(html('> be calm'), '<blockquote><p>be calm</p></blockquote>')
+})
+
+test('Level 3: --- is a horizontal rule', () => {
+  assert.equal(html('a\n\n---\n\nb'), '<p>a</p><hr><p>b</p>')
+})
+
+// ── Level 4: images and tables ───────────────────────────────────────────────
+test('Level 4: images', () => {
+  assert.equal(html('![logo](https://2amcases.online/logo.png)'), '<p><img src="https://2amcases.online/logo.png" alt="logo"></p>')
+})
+
+test('Level 4: unsafe image sources are dropped', () => {
+  assert.ok(!html('![x](javascript:alert(1))').includes('<img'))
+})
+
+test('Level 4: tables', () => {
+  const out = html('| Item | Price |\n| --- | ---: |\n| Tee | $50 |\n| Hoodie | $70 |')
+  assert.ok(out.includes('<table>') && out.includes('<thead>') && out.includes('<tbody>'), out)
+  assert.ok(out.includes('<th>Item</th>'), out)
+  assert.ok(out.includes('<td>Hoodie</td>'), out)
+  assert.equal((out.match(/<tr>/g) || []).length, 3)
+})
+
+// ── Level 5: toughness ───────────────────────────────────────────────────────
+test('Level 5: 20,000 lines convert in under a second (no slow patterns)', () => {
+  const big = Array.from({ length: 20000 }, (_: unknown, i: number) => `Line ${i} with **bold** and \`code\` and [a](https://x.com)\n`).join('\n')
+  const t = performance.now()
+  markdownToHtml(big)
+  assert.ok(performance.now() - t < 1000, `took ${Math.round(performance.now() - t)} ms`)
+})
+
+test('Level 5: nasty input never throws and never leaks a raw tag', () => {
+  const nasty: string[] = ['**', '[', '[]()', '![', '`', '```', '| |', '> ', '- ', '*'.repeat(500), '<img src=x onerror=alert(1)>', '[a](' + '('.repeat(200)]
+  nasty.forEach((evil: string) => {
+    const out = markdownToHtml(evil)
+    assert.equal(typeof out, 'string')
+    assert.ok(!/<img src=x onerror/.test(out), out)
+  })
+})
+
+// ── The document shape the PDF writer reads (parseMarkdown) and the image-free preview ───────────────────────
+test('Blocks: headings, paragraphs and lists come out as plain data', () => {
+  const blocks = parseMarkdown('# Title\n\nHi **there**\n\n- a\n- b')
+  assert.equal(blocks.length, 3)
+  assert.equal(blocks[0].type, 'heading')
+  assert.equal((blocks[0] as { level: number }).level, 1)
+  assert.deepEqual((blocks[1] as { inlines: unknown[] }).inlines, [{ type: 'text', text: 'Hi ' }, { type: 'strong', children: [{ type: 'text', text: 'there' }] }])
+  assert.equal((blocks[2] as { items: unknown[] }).items.length, 2)
+})
+
+test('Blocks: a table keeps its column alignment', () => {
+  const [table] = parseMarkdown('| a | b | c |\n| :-- | :-: | --: |\n| 1 | 2 | 3 |')
+  assert.deepEqual((table as { align: string[] }).align, ['left', 'center', 'right'])
+})
+
+test('Blocks: parsing never throws and unsafe links lose their href', () => {
+  const blocks = parseMarkdown('[x](javascript:alert(1))')
+  assert.ok(!JSON.stringify(blocks).includes('"href"'))
+})
+
+test('Preview: images become text so opening a file never fetches from the network', () => {
+  const html = blocksToHtml(stripImages(parseMarkdown('![logo](https://example.com/p.png) and > not\n\n> ![q](https://example.com/q.png)\n\n- ![l](https://example.com/l.png)')))
+  assert.ok(!html.includes('<img'), html)
+  assert.ok(html.includes('[image: logo]') and html.includes('[image: q]') and html.includes('[image: l]'), html)
+})

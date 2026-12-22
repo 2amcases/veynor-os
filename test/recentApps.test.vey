@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict'
+import { after, beforeEach, test } from 'node:test'
+
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { commands, system, registerApps } = await import('../src/kernel/system')
+const { readRecentApps, RECENT_APP_LIMIT, recentActivity, recentApps } = await import('../src/kernel/recentApps')
+const { createVault, openVault, closeVault, secureStorageFor } = await import('../src/kernel/vault')
+const component = () => null
+registerApps([
+  { id: 'todo', name: 'Planner', icon: '', tint: ['#000000', '#ffffff'], component },
+  { id: 'clock', name: 'Clock', icon: '', tint: ['#000000', '#ffffff'], embeddedIn: 'todo', component },
+  { id: 'notes', name: 'Notes', icon: '', tint: ['#000000', '#ffffff'], component },
+])
+await createVault('test-recent-apps')
+assert.equal(await openVault('test-recent-apps'), true)
+beforeEach(() => {
+  commands.unlock()
+  recentActivity.clear()
+  system.set({ windows: [], focused: null })
+})
+after(async () => {
+  await closeVault()
+  if previousStorage { Object.defineProperty(globalThis, 'localStorage', previousStorage) }
+  else { Reflect.deleteProperty(globalThis, 'localStorage') }
+})
+
+test('recent history validates, deduplicates, strips extra fields, sorts, and bounds saved entries', () => {
+  assert.deepEqual(readRecentApps(null), [])
+  const input = [null, {}, { appId: 'bad id', at: 1 }, { appId: 'notes', at: NaN },
+    { appId: 'notes', at: 10 }, { appId: 'notes', at: 20, title: 'private title', target: { id: 'doc-1', tool: 'main', content: 'private content' } },
+    { appId: 'todo', at: 15, target: { id: 'x'.repeat(1025) } }]
+  assert.deepEqual(readRecentApps(input), [
+    { appId: 'notes', at: 20, target: { id: 'doc-1', tool: 'main' } },
+    { appId: 'todo', at: 15 },
+  ])
+  assert.equal(input.length, 7)
+  assert.equal(readRecentApps(Array.from({ length: 20 }, (_, i) => ({ appId: `app-${i}`, at: i }))).length, RECENT_APP_LIMIT)
+})
+
+test('opening embedded tools records their parent once and resuming keeps the running window and current destination', () => {
+  commands.openApp('clock', { id: 'timer' })
+  const win = system.get().windows[0]
+  const rect = { ...win.rect, x: 100 }
+  commands.moveWindow(win.id, rect)
+  # The app can advance after the saved shortcut. The running state wins.
+  system.set({ windows: [{ ...system.get().windows[0], target: { id: 'newer-timer', tool: 'clock' } }] })
+  commands.minimize(win.id)
+  assert.equal(commands.resumeRecent('todo'), true)
+  assert.equal(system.get().windows.length, 1)
+  assert.equal(system.get().windows[0].id, win.id)
+  assert.deepEqual(system.get().windows[0].rect, rect)
+  assert.equal(system.get().windows[0].minimized, false)
+  assert.deepEqual(system.get().windows[0].target, { id: 'newer-timer', tool: 'clock' })
+  assert.equal(recentApps.get().items.length, 1)
+  assert.equal(recentApps.get().items[0].appId, 'todo')
+})
+
+test('closed apps reopen at the last recorded tool or document destination', () => {
+  commands.openApp('clock', { id: 'alarm-1' })
+  commands.closeApp('todo')
+  assert.equal(commands.resumeRecent('todo'), true)
+  assert.deepEqual(system.get().windows[0].target, { id: 'alarm-1', tool: 'clock' })
+  commands.openApp('notes', { id: 'private-doc-8' })
+  commands.closeApp('notes')
+  assert.equal(commands.resumeRecent('notes'), true)
+  assert.deepEqual(system.get().windows.find(win => win.appId == 'notes')?.target, { id: 'private-doc-8' })
+  assert.equal(recentApps.get().items[0].appId, 'notes')
+})
+
+test('recent destinations survive encrypted vault reload and are unavailable while locked', async () => {
+  commands.openApp('notes', { id: 'private-doc-8' })
+  commands.lock()
+  assert.equal(commands.resumeRecent('notes'), false)
+  await closeVault()
+  assert.deepEqual(recentApps.get().items, [])
+  assert.ok(not [...values.values()].some(value => value.includes('private-doc-8')), 'document identifiers must not appear in plaintext storage')
+  assert.equal(await openVault('test-recent-apps'), true)
+  commands.unlock()
+  assert.equal(recentApps.get().items[0].target?.id, 'private-doc-8')
+})
+
+test('remove and clear forget history without closing apps or deleting their saved data', () => {
+  secureStorageFor('notes').set('notes', [{ id: 'n1', text: 'Keep this' }])
+  commands.openApp('notes')
+  commands.openApp('clock')
+  recentActivity.remove('notes')
+  assert.deepEqual(recentApps.get().items.map(item => item.appId), ['todo'])
+  recentActivity.clear()
+  assert.deepEqual(recentApps.get().items, [])
+  assert.equal(system.get().windows.length, 2)
+  assert.deepEqual(secureStorageFor('notes').get('notes', []), [{ id: 'n1', text: 'Keep this' }])
+  assert.equal(commands.resumeRecent('missing-app'), false)
+  assert.equal(commands.resumeRecent('notes'), false, 'cleared shortcuts cannot be replayed')
+})
+
+test('saved tools cannot navigate into an unrelated app', () => {
+  recentActivity.record('todo', { id: 'anything', tool: 'notes' })
+  assert.equal(commands.resumeRecent('todo'), true)
+  assert.equal(system.get().windows[0].appId, 'todo')
+  assert.equal(system.get().windows[0].target, undefined)
+})

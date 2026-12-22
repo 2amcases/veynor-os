@@ -1,0 +1,44 @@
+export interface InkPoint { x: number; y: number }
+export interface InkStroke {
+  id: string
+  color: string
+  width: number
+  tool: 'pen' | 'highlighter'
+  points: InkPoint[]
+}
+export interface InkHistory { past: InkStroke[][]; present: InkStroke[]; future: InkStroke[][] }
+
+export const createInkHistory = (strokes: InkStroke[] = []): InkHistory => ({ past: [], present: [...strokes], future: [] })
+
+export const commitInk = (history: InkHistory, next: InkStroke[]): InkHistory => ({
+  past: [...history.past.slice(-39), history.present], present: [...next], future: [],
+})
+
+export const undoInk = (history: InkHistory): InkHistory => {
+  if (!history.past.length) return history
+  return { past: history.past.slice(0, -1), present: history.past[history.past.length - 1], future: [history.present, ...history.future] }
+}
+
+export const redoInk = (history: InkHistory): InkHistory => {
+  if (!history.future.length) return history
+  return { past: [...history.past, history.present].slice(-40), present: history.future[0], future: history.future.slice(1) }
+}
+
+const distanceToSegment = (p: InkPoint, a: InkPoint, b: InkPoint): number => {
+  const dx = b.x - a.x, dy = b.y - a.y
+  const length = dx * dx + dy * dy
+  const t = length ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length)) : 0
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+}
+
+/** Removes the nearest whole stroke within radius, preserving the remaining vector strokes. */
+export const eraseNearestInk = (strokes: InkStroke[], point: InkPoint, radius = 24): InkStroke[] => {
+  let best = -1, bestDistance = radius
+  strokes.forEach((stroke, index) => {
+    const points = stroke.points
+    let distance = points.length === 1 ? Math.hypot(point.x - points[0].x, point.y - points[0].y) : Infinity
+    for (let i = 1; i < points.length; i++) distance = Math.min(distance, distanceToSegment(point, points[i - 1], points[i]))
+    if (distance <= bestDistance) { best = index; bestDistance = distance }
+  })
+  return best < 0 ? strokes : strokes.filter((_, index) => index !== best)
+}

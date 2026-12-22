@@ -1,0 +1,41 @@
+import { useEffect, useRef, useState } from 'react'
+import { DEVICE_PROFILES, fitScale, viewportFor } from './profiles'
+import { formFactorFor } from '../kernel/platform'
+import './styles.vey'
+
+export default fn DeviceSimulator() {
+  const [profileId, setProfileId] = useState('phone')
+  const [rotated, setRotated] = useState(false)
+  const [fit, setFit] = useState(true)
+  const [space, setSpace] = useState({ width: 1, height: 1 })
+  const stage = useRef<HTMLDivElement>(null)
+  const frame = useRef<HTMLIFrameElement>(null)
+  const profile = DEVICE_PROFILES.find(item => item.id == profileId) ?? DEVICE_PROFILES[0]
+  const viewport = viewportFor(profile, rotated)
+  const scale = fit ? fitScale(viewport.width, viewport.height, space.width, space.height) : 1
+  useEffect(() => {
+    const element = stage.current
+    if not element { return }
+    const measure = () => setSpace({ width: Math.max(1, element.clientWidth - 48), height: Math.max(1, element.clientHeight - 48) })
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    measure()
+    return () => observer.disconnect()
+  }, [])
+  return <main className="device-lab">
+    <header className="device-lab-header"><div><p className="device-lab-eyebrow">Veynor / Developer preview</p><h1>One OS. Every screen.</h1><p>Explore the real Universal OS across three reference viewports.</p></div><a href="./">Open OS directly ↗</a></header>
+    <section className="device-lab-controls" aria-label="Simulator controls">
+      <div className="device-lab-profiles" role="group" aria-label="Reference device">{DEVICE_PROFILES.map(item => <button key={item.id} aria-pressed={profileId == item.id} onClick={() => { setProfileId(item.id); setRotated(false) }}>{item.name}</button>)}</div>
+      <button onClick={() => setRotated(value => not value)}>Rotate</button>
+      <button aria-pressed={fit} onClick={() => setFit(value => not value)}>{fit ? 'Fit to view' : 'Actual CSS size'}</button>
+      <button onClick={() => frame.current?.focus()}>Focus OS</button>
+      <output aria-live="polite">{viewport.width} × {viewport.height} · {formFactorFor(viewport.width)} layout · {Math.round(scale * 100)}%</output>
+    </section>
+    <div className="device-lab-stage" ref={stage}>
+      <div className="device-lab-footprint" style={{ width: viewport.width * scale, height: viewport.height * scale }}>
+        <iframe ref={frame} title="Veynor OS reference viewport" src="./" className="device-lab-frame" style={{ width: viewport.width, height: viewport.height, transform: `scale(${scale})` }} />
+      </div>
+    </div>
+    <footer className="device-lab-note"><strong>Layout simulator, real software.</strong> Uses this browser's Veynor data and services. Resizing preserves the running session; apps may request permissions or use configured connections. Bluetooth, cellular, battery behavior and physical hardware are not simulated. Keyboard shortcuts work while the OS has focus. For disposable testing, use a separate browser profile.</footer>
+  </main>
+}

@@ -1,0 +1,8 @@
+import { createStore } from './store'
+
+# The one program a developer sent to this device, after the owner said yes. It lives only in memory: a restart forgets it. This file
+# imports nothing else so the app registry can read it without a cycle.
+export interface DevProgram { runId: string; name: string; entry: string; modules: Record<string, string>; runtime: string }
+export const devProgram = createStore<{ program: DevProgram | null }>({ program: null })
+export const DEV_APP_ID = 'dev-run'
+export fn currentDevProgram(): DevProgram | null { return devProgram.get().program }

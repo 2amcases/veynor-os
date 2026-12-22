@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Focus modes: one tap to pick, and who and what can still reach you is set per mode.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const F = await import('../src/kernel/focus.vey')
+const H = await import('../src/kernel/homeScreen.vey')
+
+beforeEach(() => {
+  values.clear()
+  F.turnFocusOff()
+  F.resetHandled()
+  for mode in F.focus.get().modes {
+    F.updateMode(mode.id, { autoReply: false })
+    for person in [...mode.people] {
+      F.togglePerson(mode.id, person)
+    }
+    for app in [...mode.apps] {
+      F.toggleApp(mode.id, app)
+    }
+  }
+})
+after(() => {
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+const NOW = Date.UTC(2026, 9, 24, 18, 0)
+const dan = { address: '+15551234567', name: 'Coach Dan', body: 'where are you' }
+
+test('there are always modes to pick, and bad saved modes fall back to the defaults', () => {
+  assert.deepEqual(F.cleanModes(null), F.DEFAULT_MODES)
+  assert.deepEqual(F.cleanModes([{ nope: 1 }, 'x', null]), F.DEFAULT_MODES)
+  const cleaned = F.cleanModes([{ id: 'a', name: 'A', status: 'x'.repeat(200), apps: ['m', 'm', 5], people: [{ name: '', address: '+15551230000' }, { name: 'dup', address: '1 555 123 0000' }] }, { id: 'a', name: 'dup id' }])
+  assert.equal(cleaned.length, 1)
+  assert.ok(cleaned[0].status.length <= F.MAX_STATUS)
+  assert.deepEqual(cleaned[0].apps, ['m'])
+  assert.equal(cleaned[0].people.length, 1)
+})
+
+test('one tap on a mode turns Focus on with that mode words and auto-reply choice', () => {
+  F.updateMode('gym', { status: 'Lifting, back at 5', autoReply: true })
+  F.turnFocusOn({ mode: 'gym', minutes: 60 }, NOW)
+  const state = F.focus.get()
+  assert.equal(state.on, true)
+  assert.equal(state.mode, 'gym')
+  assert.equal(state.status, 'Lifting, back at 5')
+  assert.equal(state.autoReply, true)
+  assert.equal(state.until, NOW + 60 * 60_000)
+})
+
+test('editing the mode that is on changes Focus right away', () => {
+  F.turnFocusOn({ mode: 'school' }, NOW)
+  F.updateMode('school', { status: 'In class until 3' })
+  assert.equal(F.focus.get().status, 'In class until 3')
+})
+
+test('an allowed person gets through with no auto-reply; everyone else still gets one', () => {
+  F.updateMode('school', { autoReply: true })
+  F.togglePerson('school', { name: 'Mom', address: '+1 (555) 000-1111' })
+  F.turnFocusOn({ mode: 'school' }, NOW)
+  const state = F.focus.get()
+  assert.equal(F.decideIncoming(state, { address: '+15550001111', name: 'Mom', body: 'call me' }, NOW).action, 'none')
+  assert.equal(F.decideIncoming(state, dan, NOW).action, 'reply')
+})
+
+test('allowed people and apps are per mode, and toggling twice removes them', () => {
+  F.togglePerson('school', { name: 'Mom', address: '+15550001111' })
+  F.toggleApp('school', 'messages')
+  F.turnFocusOn({ mode: 'gym' }, NOW)
+  assert.equal(F.isPersonAllowed(F.focus.get(), '+15550001111'), false)
+  assert.equal(F.isAppAllowed(F.focus.get(), 'messages'), false)
+  F.turnFocusOn({ mode: 'school' }, NOW)
+  assert.equal(F.isPersonAllowed(F.focus.get(), '+15550001111'), true)
+  F.togglePerson('school', { name: 'Mom', address: '+15550001111' })
+  F.toggleApp('school', 'messages')
+  assert.equal(F.isPersonAllowed(F.focus.get(), '+15550001111'), false)
+  assert.equal(F.isAppAllowed(F.focus.get(), 'messages'), false)
+})
+
+test('an allowed app still alerts during Focus; others stay quiet; alarms and SOS always get through', () => {
+  F.toggleApp('driving', 'maps')
+  F.turnFocusOn({ mode: 'driving' }, NOW)
+  const state = F.focus.get()
+  assert.equal(F.isSilenced('reminder', NOW, state, 'maps'), false)
+  assert.equal(F.isSilenced('reminder', NOW, state, 'reminders'), true)
+  assert.equal(F.isSilenced('alarm', NOW, state), false)
+  assert.equal(F.isSilenced('sos', NOW, state), false)
+  F.turnFocusOff()
+  assert.equal(F.isSilenced('reminder', NOW, F.focus.get(), 'reminders'), false)
+})
+
+test('the swipe-down panel opens only for a long, mostly vertical pull that starts at the top edge', () => {
+  assert.equal(H.opensControls(10, 5, 120), true)
+  assert.equal(H.opensControls(200, 0, 150), false)
+  assert.equal(H.opensControls(10, 0, 30), false)
+  assert.equal(H.opensControls(10, 150, 80), false)
+})

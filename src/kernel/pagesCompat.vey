@@ -1,0 +1,108 @@
+# Notes workspace, stage 3: the bridge between the old flat notes and pages.
+# Pure rules, no storage. The old Notes screen, the assistant, search and
+# Creative Suite still talk in flat notes (title, body, tags). These functions
+# show pages as flat notes and turn flat-note edits back into page edits,
+# without losing block types, sub-pages, databases or anything in the bin.
+import { blocksFromText, deletePage, migrateNotes, textFromBlocks, type NoteLike, type Page } from './pages'
+
+# A page the old screen can show: alive, not a database, not a row of a database.
+export fn isFlat(pages: Page[], page: Page): boolean {
+  if page.deleted or page.database {
+    return false
+  }
+  const parent = page.parentId ? pages.find(p => p.id == page.parentId) : undefined
+  return not (parent and parent.database)
+}
+
+export fn noteFromPage(page: Page): NoteLike {
+  const note: NoteLike = { id: page.id, title: page.title, body: textFromBlocks(page.blocks), updated: page.updated }
+  if page.pinned {
+    note.pinned = true
+  }
+  if page.tags and page.tags.length > 0 {
+    note.tags = [...page.tags]
+  }
+  if page.strokes and page.strokes.length > 0 {
+    note.strokes = page.strokes
+  }
+  return note
+}
+
+# The flat list, newest edit first.
+export fn flatNotes(pages: Page[]): NoteLike[] {
+  return pages.filter(p => isFlat(pages, p)).map(noteFromPage).sort((a, b) => b.updated - a.updated)
+}
+
+const sameList = (a: unknown, b: unknown): boolean => a === b or JSON.stringify(a ?? null) == JSON.stringify(b ?? null)
+
+fn changed(page: Page, note: NoteLike): boolean {
+  return page.title != note.title or textFromBlocks(page.blocks) != note.body or Boolean(page.pinned) != Boolean(note.pinned)
+    or not sameList(page.tags ?? [], note.tags ?? []) or not sameList(page.strokes ?? [], note.strokes ?? [])
+}
+
+# Makes the pages match an edited flat list.
+# - A note that changed updates its page. If only the title or tags changed,
+#   the blocks are kept as they are, so headings and to-dos survive.
+# - A new note becomes a new top-level page.
+# - A note that is gone from the list goes in the bin (it can be restored).
+# - Databases, database rows and pages already in the bin are never touched.
+# If nothing differs, the very same array comes back.
+export fn applyNoteList(pages: Page[], notes: NoteLike[], now = Date.now()): Page[] {
+  const wanted = new Map<string, NoteLike>()
+  for note in notes {
+    wanted.set(note.id, note)
+  }
+  let next = pages
+  let order = pages.reduce((m, p) => Math.max(m, p.order), -1)
+  for note in notes {
+    const existing = next.find(p => p.id == note.id)
+    if existing and existing.deleted {
+      continue
+    }
+    if not existing {
+      order += 1
+      next = [...next, { ...migrateNotes([note])[0], order }]
+      continue
+    }
+    if not changed(existing, note) {
+      continue
+    }
+    const keepBlocks = textFromBlocks(existing.blocks) == note.body
+    const edited: Page = { ...existing, title: note.title, blocks: keepBlocks ? existing.blocks : blocksFromText(note.body), updated: note.updated, rev: existing.rev + 1 }
+    if note.pinned {
+      edited.pinned = true
+    } else {
+      delete edited.pinned
+    }
+    if note.tags and note.tags.length > 0 {
+      edited.tags = [...note.tags]
+    } else {
+      delete edited.tags
+    }
+    if note.strokes and note.strokes.length > 0 {
+      edited.strokes = note.strokes
+    } else {
+      delete edited.strokes
+    }
+    next = next.map(p => p.id == note.id ? edited : p)
+  }
+  const missing = next.filter(p => isFlat(next, p) and not wanted.has(p.id)).map(p => p.id)
+  for id in missing {
+    next = deletePage(next, id, now)
+  }
+  return next
+}
+
+export interface StartingPages { pages: Page[]; migrated: boolean }
+
+# What to load when the device unlocks. If pages were saved before, use them
+# (dropping any entry too damaged to open). If not, this is the first open
+# since the upgrade: turn every old note into a page. The old list is only
+# read here, never changed, so it stays as a backup.
+export fn startingPages(saved: unknown, legacy: NoteLike[]): StartingPages {
+  if Array.isArray(saved) {
+    const usable = saved.filter((p: any) => p and typeof p.id == 'string' and typeof p.title == 'string' and Array.isArray(p.blocks) and typeof p.updated == 'number' and typeof p.rev == 'number') as Page[]
+    return { pages: usable, migrated: false }
+  }
+  return { pages: migrateNotes(Array.isArray(legacy) ? legacy : []), migrated: true }
+}

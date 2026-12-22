@@ -1,0 +1,41 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+
+export interface AntiTheftSettings {
+  enabled: boolean;
+  idleLockMinutes: 1 | 5 | 15;
+  lostMode: boolean;
+  recoveryMessage: string;
+  recoveryContact: string;
+}
+
+const saved = storageFor('system.antiTheft')
+const validMinutes = (value: unknown): 1 | 5 | 15 => value == 1 or value == 15 ? value : 5
+const read = (): AntiTheftSettings => {
+  const raw = saved.get<Partial<AntiTheftSettings>>('settings', {})
+  return {
+    enabled: raw.enabled == true,
+    idleLockMinutes: validMinutes(raw.idleLockMinutes),
+    lostMode: raw.lostMode == true,
+    recoveryMessage: typeof raw.recoveryMessage == 'string' ? raw.recoveryMessage.slice(0, 100) : '',
+    recoveryContact: typeof raw.recoveryContact == 'string' ? raw.recoveryContact.slice(0, 80) : '',
+  }
+}
+
+export const antiTheft = createStore<AntiTheftSettings>(read())
+
+const update = (patch: Partial<AntiTheftSettings>) => {
+  const next = { ...antiTheft.get(), ...patch }
+  saved.set('settings', next)
+  antiTheft.set(next)
+}
+
+export const setAntiTheftEnabled = (enabled: boolean) => update({ enabled: enabled == true })
+export const setAntiTheftIdleLock = (minutes: 1 | 5 | 15) => update({ idleLockMinutes: validMinutes(minutes) })
+export const setRecoveryDetails = (recoveryMessage: string, recoveryContact: string) => update({
+  recoveryMessage: recoveryMessage.trim().slice(0, 100),
+  recoveryContact: recoveryContact.trim().slice(0, 80),
+})
+
+/** Lost mode is deliberately local: it locks this VeynorOS session and shows the owner's recovery note. */
+export const setLostMode = (lostMode: boolean) => update({ lostMode: lostMode == true })

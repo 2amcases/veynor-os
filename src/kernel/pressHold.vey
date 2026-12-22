@@ -1,0 +1,50 @@
+# One timer per active gesture; no animation loop or background polling.
+export const HOLD_DELAY = 500
+export const HOLD_SLOP = 10
+export interface HoldPoint { pointerId: number; x: number; y: number }
+export interface HoldScheduler { schedule: (run: () => void, delay: number) => unknown; cancel: (handle: unknown) => void }
+export fn createPressHold(expand: () => void, scheduler: HoldScheduler) {
+  let origin: HoldPoint | null = null
+  let timer: unknown = null
+  let suppressClick = false
+  const cancel = () => {
+    if timer != null { scheduler.cancel(timer) }
+    timer = null
+    origin = null
+  }
+  const show = () => {
+    cancel()
+    suppressClick = true
+    expand()
+  }
+  return {
+    start(point: HoldPoint) {
+      cancel()
+      suppressClick = false
+      origin = point
+      timer = scheduler.schedule(show, HOLD_DELAY)
+    },
+    move(point: HoldPoint) {
+      if origin and (point.pointerId != origin.pointerId or Math.hypot(point.x - origin.x, point.y - origin.y) > HOLD_SLOP) {
+        suppressClick = true
+        cancel()
+      }
+    },
+    cancel,
+    interrupt() {
+      if origin { suppressClick = true }
+      cancel()
+    },
+    show,
+    consumeClick() {
+      cancel()
+      const suppressed = suppressClick
+      suppressClick = false
+      return suppressed
+    },
+    reset() {
+      cancel()
+      suppressClick = false
+    },
+  }
+}

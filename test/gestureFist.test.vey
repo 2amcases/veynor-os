@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { BACK_HOLD_MS, CLICK_HOLD_MS, START, poseOf, stepGesture, type GestureState, type Point } from '../src/kernel/gestures'
+
+# Curled fist with the thumb resting against the index finger. Invented hands only; the camera is never opened.
+# Same hand layout as gestures.test.vey: wrist at y 0.8, hand 0.2 tall, thumb distance given in hand sizes.
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+const makeHand = (open: boolean[], thumbToIndex: number, shiftX: number = 0, shiftY: number = 0): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[9] = at(0.5, 0.6)
+  const slots = [[8, 6, 0.44], [12, 10, 0.5], [16, 14, 0.46], [20, 18, 0.4]]
+  slots.forEach(([tip, joint, x], i) => {
+    hand[joint] = at(x, 0.8 - 0.14)
+    hand[tip] = open[i] ? at(x, 0.8 - 0.3) : at(x, 0.8 - 0.1)
+  })
+  hand[5] = at(0.44, 0.65)
+  hand[4] = at(hand[8].x + thumbToIndex * 0.2, hand[8].y)
+  return hand.map(p => at(p.x + shiftX, p.y + shiftY))
+}
+const palm = (dx: number = 0) => makeHand([true, true, true, true], 1.2, dx)
+const pinch = (dx: number = 0) => makeHand([true, false, false, false], 0.1, dx)
+const openFist = () => makeHand([false, false, false, false], 1.2)
+const tuckedFist = () => makeHand([false, false, false, false], 0.1)
+const nearFist = () => makeHand([false, false, false, false], 0.38)
+# A pinch made the "OK sign" way: the other three fingers curled, the index bent but still reaching toward the thumb.
+const bentPinch = (): Point[] => { const h = makeHand([true, false, false, false], 0.1); h[8] = at(0.44, 0.8 - 0.16); h[4] = at(0.44 + 0.02, 0.8 - 0.16); return h }
+
+const run = (frames: (Point[] | null)[], gap: number = 33): { acts: string[]; drags: string[]; state: GestureState } => {
+  let state = START
+  const acts: string[] = []
+  const drags: string[] = []
+  frames.forEach((hand, i) => { const r = stepGesture(state, hand, i * gap); state = r.state; if r.act { acts.push(r.act) }; if r.drag { drags.push(r.drag) } })
+  return { acts, drags, state }
+}
+const rep = <T,>(item: T, count: number): T[] => Array.from({ length: count }, () => item)
+
+test('a curled fist with the thumb against the index fingertip is a fist, not a pinch', () => {
+  assert.equal(poseOf(tuckedFist()), 'fist')
+  assert.equal(poseOf(tuckedFist(), false), 'fist')
+})
+
+test('a held tucked fist never clicks, and goes back once after the back hold', () => {
+  const held = run([...rep(palm(), 3), ...rep(tuckedFist(), 40)])
+  assert.ok(!held.acts.includes('click'), 'no click from a fist')
+  assert.deepEqual(held.acts, ['back'])
+  assert.deepEqual(held.drags, [])
+})
+
+test('the thumb drifting in and out of the index fingertip during a fist never clicks', () => {
+  const frames = [...rep(palm(), 3), ...rep(openFist(), 4), ...rep(tuckedFist(), 6), ...rep(nearFist(), 4), ...rep(tuckedFist(), 6), ...rep(openFist(), 4)]
+  assert.ok(!run(frames, 40).acts.includes('click'))
+})
+
+test('closing a hand into a tucked fist never clicks, even held a long time', () => {
+  assert.ok(!run([...rep(palm(), 3), ...rep(openFist(), 3), ...rep(tuckedFist(), 60)]).acts.includes('click'))
+})
+
+test('a real pinch still clicks once, an OK-sign pinch with a bent index still counts, and neither is a fist', () => {
+  assert.equal(poseOf(pinch()), 'pinch')
+  assert.equal(poseOf(bentPinch()), 'pinch')
+  assert.deepEqual(run([...rep(palm(), 3), ...rep(pinch(), 30)]).acts, ['click'])
+  assert.deepEqual(run([...rep(palm(), 3), ...rep(bentPinch(), 30)]).acts, ['click'])
+})
+
+test('pinch hysteresis is kept: an edge pinch stays a pinch once held, and is not one from open', () => {
+  const edge = makeHand([true, false, false, false], 0.37)
+  assert.notEqual(poseOf(edge, false), 'pinch')
+  assert.equal(poseOf(edge, true), 'pinch')
+})
+
+test('a held pinch is not cancelled when the other fingers curl or the index bends (hysteresis beats the fist rule)', () => {
+  const frames = [...rep(palm(), 3), ...rep(pinch(), 8), ...rep(tuckedFist(), 20)]
+  const result = run(frames)
+  assert.deepEqual(result.acts, ['click'], 'one click from the real pinch, nothing from the curl that follows')
+  assert.equal(result.state.pose, 'pinch')
+})
+
+test('letting a held pinch go into a tucked fist, then holding it, never produces a second click', () => {
+  const frames = [...rep(palm(), 3), ...rep(pinch(), 8), ...rep(openFist(), 3), ...rep(tuckedFist(), 30)]
+  const result = run(frames)
+  assert.deepEqual(result.acts.filter(a => a == 'click'), ['click'])
+})
+
+test('tracking loss clears everything: a tucked fist after a lost hand does not click', () => {
+  const frames = [...rep(pinch(), 3), ...rep(null, 5), ...rep(tuckedFist(), 30)]
+  assert.ok(!run(frames).acts.includes('click'))
+  const lostMidHold = run([...rep(palm(), 2), ...rep(pinch(), 8), ...rep(null, 3), ...rep(tuckedFist(), 20)])
+  assert.deepEqual(lostMidHold.acts.filter(a => a == 'click'), ['click'], 'the held pinch before the loss clicked once')
+  assert.equal(lostMidHold.state.dragging, false)
+})
+
+test('a lost hand after a click lets the next real pinch click again', () => {
+  const result = run([...rep(palm(), 2), ...rep(pinch(), 8), ...rep(null, 4), ...rep(palm(), 2), ...rep(pinch(), 8)])
+  assert.deepEqual(result.acts, ['click', 'click'])
+})
+
+test('dragging with a real pinch is unchanged, and a tucked fist carried across the screen never drags', () => {
+  const drag = run([...rep(palm(), 2), ...rep(pinch(0), 6), ...rep(pinch(0.12), 4), ...rep(palm(0.12), 2)])
+  assert.ok(drag.drags.includes('start') && drag.drags.includes('end'))
+  const fistCarry = run([...rep(palm(), 2), ...rep(tuckedFist(), 6), ...Array.from({ length: 10 }, (_, i) => makeHand([false, false, false, false], 0.1, 0.02 * i))])
+  assert.deepEqual(fistCarry.drags, [])
+  assert.ok(!fistCarry.acts.includes('click'))
+})
+
+test('hold times are unchanged (a tucked fist is still slower than a click)', () => {
+  assert.ok(BACK_HOLD_MS > CLICK_HOLD_MS)
+})

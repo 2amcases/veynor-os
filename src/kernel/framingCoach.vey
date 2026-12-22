@@ -1,0 +1,23 @@
+export type FaceBox = { originX: number; originY: number; width: number; height: number }
+export type FramingAdvice = { text: string; x: number; y: number; width: number; height: number; found: boolean }
+
+# Deliberately modest coaching: face position only. It does not judge image quality.
+export fn adviseFace(box: FaceBox | null, frameWidth: number, frameHeight: number): FramingAdvice {
+  if not box or frameWidth <= 0 or frameHeight <= 0 {
+    return { text: 'Move into view to get framing help.', x: 0, y: 0, width: 0, height: 0, found: false }
+  }
+  const x = Math.max(0, Math.min(1, box.originX / frameWidth))
+  const y = Math.max(0, Math.min(1, box.originY / frameHeight))
+  const width = Math.max(0, Math.min(1, box.width / frameWidth))
+  const height = Math.max(0, Math.min(1, box.height / frameHeight))
+  const centerX = x + width / 2
+  const centerY = y + height / 2
+  let text = 'Nice framing. Hold steady.'
+  if centerX < 0.38 { text = 'Shift a little right to bring your face toward center.' }
+  else if centerX > 0.62 { text = 'Shift a little left to bring your face toward center.' }
+  else if centerY < 0.32 { text = 'Leave a little more space above your head.' }
+  else if centerY > 0.68 { text = 'Raise the camera slightly to bring your face up in frame.' }
+  else if height > 0.72 { text = 'Move the camera a little farther away.' }
+  else if height < 0.18 { text = 'Move a little closer so your face is easier to frame.' }
+  return { text, x, y, width, height, found: true }
+}

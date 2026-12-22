@@ -1,0 +1,45 @@
+# Browser navigation stays in memory. Only explicitly saved bookmarks persist.
+export interface BrowserTab { id: string; history: string[]; index: number; revision: number }
+export const BROWSER_TAB_LIMIT = 12
+export fn browserAddress(input: string): string {
+  const value = input.trim()
+  if not value { return '' }
+  if value.length > 4096 { throw new Error('That address is too long.') }
+  const scheme = /^[a-z][a-z0-9+.-]*:/i.test(value)
+  # Host:port is an address, not an arbitrary URL scheme.
+  const hostPort = /^(localhost|[\w.-]+\.[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3}):\d+(?:\/|$)/i.test(value)
+  const address = scheme and not hostPort ? value : /\s/.test(value) or not /^(localhost(?::\d+)?|[\w.-]+\.[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)/i.test(value) ? `https://duckduckgo.com/?q=${encodeURIComponent(value)}` : `https://${value}`
+  let url: URL
+  try { url = new URL(address) } catch { throw new Error('Enter a valid web address.') }
+  if not ['https:', 'http:'].includes(url.protocol) { throw new Error('Use an http or https web address.') }
+  if url.username or url.password { throw new Error('Use an address without embedded login details.') }
+  return url.href
+}
+export fn newBrowserTab(id: string): BrowserTab { return { id, history: [''], index: 0, revision: 0 } }
+export fn navigateBrowserTab(tab: BrowserTab, url: string): BrowserTab {
+  if tab.history[tab.index] == url { return { ...tab, revision: tab.revision + 1 } }
+  const history = [...tab.history.slice(0, tab.index + 1), url].slice(-100)
+  return { ...tab, history, index: history.length - 1, revision: tab.revision + 1 }
+}
+export fn moveBrowserTab(tab: BrowserTab, delta: number): BrowserTab {
+  const index = Math.max(0, Math.min(tab.history.length - 1, tab.index + delta))
+  return index == tab.index ? tab : { ...tab, index, revision: tab.revision + 1 }
+}
+export fn browserLabel(url: string): string {
+  if not url { return 'New tab' }
+  try { return new URL(url).hostname } catch { return 'Website' }
+}
+export interface Bookmark { url: string; title: string }
+export fn validBookmarks(value: unknown): Bookmark[] {
+  if not Array.isArray(value) { return [] }
+  const seen = new Set<string>()
+  return value.flatMap(item => {
+    if not item or typeof item.url != 'string' or typeof item.title != 'string' { return [] }
+    try {
+      const url = browserAddress(item.url)
+      if not /^https?:\/\//i.test(item.url) or seen.has(url) { return [] }
+      seen.add(url)
+      return [{ url, title: item.title.slice(0, 120) or browserLabel(url) }]
+    } catch { return [] }
+  }).slice(0, 200)
+}

@@ -1,0 +1,73 @@
+import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { commitInk, createInkHistory, eraseNearestInk, redoInk, undoInk, type InkHistory, type InkPoint, type InkStroke } from '../kernel/noteInk'
+
+const COLORS = ['#171717', '#2864dc', '#d62839', '#16834a']
+interface Props { strokes: InkStroke[]; onChange: (strokes: InkStroke[]) => void }
+
+export default fn NoteInk({ strokes, onChange }: Props) {
+  const [history, setHistory] = useState(() => createInkHistory(strokes))
+  const [tool, setTool] = useState<'pen' | 'highlighter' | 'eraser'>('pen')
+  const [color, setColor] = useState(COLORS[0])
+  const [draft, setDraft] = useState<InkPoint[]>([])
+  const [width, setWidth] = useState(4)
+  const svg = useRef<SVGSVGElement | null>(null)
+  const draftRef = useRef<InkPoint[]>([])
+  const point = (event: ReactPointerEvent<SVGSVGElement>): InkPoint | null => {
+    const rect = svg.current?.getBoundingClientRect()
+    if not rect or rect.width <= 0 or rect.height <= 0 { return null }
+    return { x: Math.max(0, Math.min(1000, (event.clientX - rect.left) / rect.width * 1000)), y: Math.max(0, Math.min(600, (event.clientY - rect.top) / rect.height * 600)) }
+  }
+  const change = (next: InkStroke[]) => {
+    const updated = commitInk(history, next)
+    setHistory(updated)
+    onChange(updated.present)
+  }
+  const down = (event: ReactPointerEvent<SVGSVGElement>) => {
+    event.preventDefault()
+    const p = point(event)
+    if not p { return }
+    if tool == 'eraser' {
+      const next = eraseNearestInk(history.present, p)
+      if next != history.present { change(next) }
+      return
+    }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    draftRef.current = [p]
+    setDraft([p])
+  }
+  const move = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if not draftRef.current.length { return }
+    const p = point(event)
+    if not p { return }
+    const next = [...draftRef.current, p]
+    draftRef.current = next
+    setDraft(next)
+  }
+  const finish = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if not draftRef.current.length { return }
+    const points = draftRef.current
+    draftRef.current = []
+    setDraft([])
+    if points.length < 2 { return }
+    const stroke: InkStroke = { id: crypto.randomUUID(), color, width: tool == 'highlighter' ? Math.max(14, width * 4) : width, tool: tool == 'highlighter' ? 'highlighter' : 'pen', points }
+    change([...history.present, stroke])
+    try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* pointer may already have ended */ }
+  }
+  const historyAction = (next: InkHistory) => { setHistory(next); onChange(next.present) }
+  const polyline = (points: InkPoint[]) => points.map(p => `${p.x},${p.y}`).join(' ')
+  return (<div className="note-ink">
+    <div className="note-ink-toolbar" role="toolbar" aria-label="Handwriting tools">
+      <button className={tool == 'pen' ? 'btn on' : 'btn ghost'} aria-pressed={tool == 'pen'} onClick={() => setTool('pen')}>Pen</button>
+      <button className={tool == 'highlighter' ? 'btn on' : 'btn ghost'} aria-pressed={tool == 'highlighter'} onClick={() => setTool('highlighter')}>Highlight</button>
+      <button className={tool == 'eraser' ? 'btn on' : 'btn ghost'} aria-pressed={tool == 'eraser'} onClick={() => setTool('eraser')}>Erase stroke</button>
+      <button className="btn ghost" aria-label="Undo handwriting" disabled={!history.past.length} onClick={() => historyAction(undoInk(history))}>Undo</button>
+      <button className="btn ghost" aria-label="Redo handwriting" disabled={!history.future.length} onClick={() => historyAction(redoInk(history))}>Redo</button>
+    </div>
+    {tool != 'eraser' and <div className="note-ink-options"><div className="note-ink-colors" role="group" aria-label="Ink color">{COLORS.map(c => <button key={c} className="note-ink-color" style={{ backgroundColor: c, outline: color == c ? '3px solid var(--accent)' : 'none' }} aria-label={`Ink color ${c}`} aria-pressed={color == c} onClick={() => setColor(c)} />)}</div><label className="note-ink-width">Pen width <input type="range" min="2" max="8" value={width} onChange={e => setWidth(Number(e.target.value))} /></label></div>}
+    <svg ref={svg} className="note-ink-paper" viewBox="0 0 1000 600" role="img" aria-label="Handwriting area. Draw with a finger, mouse, or stylus." onPointerDown={down} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish}>
+      {history.present.map(stroke => <polyline key={stroke.id} points={polyline(stroke.points)} fill="none" stroke={stroke.color} strokeWidth={stroke.width} strokeOpacity={stroke.tool == 'highlighter' ? 0.34 : 1} strokeLinecap="round" strokeLinejoin="round" />)}
+      {draft.length > 0 and <polyline points={polyline(draft)} fill="none" stroke={color} strokeWidth={tool == 'highlighter' ? Math.max(14, width * 4) : width} strokeOpacity={tool == 'highlighter' ? 0.34 : 1} strokeLinecap="round" strokeLinejoin="round" />}
+    </svg>
+    <p className="muted small" role="status">Strokes save on this device with the note. The eraser removes a whole stroke.</p>
+  </div>)
+}

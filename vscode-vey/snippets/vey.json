@@ -1,0 +1,13 @@
+{
+  "Function": { "prefix": "fn", "body": ["fn ${1:name}(${2:args}) {", "\t$0", "}"], "description": "Function" },
+  "If / elif / else": { "prefix": "ifel", "body": ["if ${1:cond} {", "\t$2", "} elif ${3:cond} {", "\t$4", "} else {", "\t$0", "}"] },
+  "For in": { "prefix": "for", "body": ["for ${1:item} in ${2:items} {", "\t$0", "}"] },
+  "For range": { "prefix": "forr", "body": ["for ${1:i} in ${2:0}..${3:10} {", "\t$0", "}"] },
+  "Match": { "prefix": "match", "body": ["match ${1:value} {", "\tcase ${2:pattern}: $3", "\telse: $0", "}"] },
+  "Struct": { "prefix": "struct", "body": ["struct ${1:Name} {", "\t${2:field}: ${3:number}", "}"] },
+  "Class": { "prefix": "class", "body": ["class ${1:Name} {", "\tinit(${2:args}) {", "\t\t$3", "\t}", "\t$0", "}"] },
+  "View component": { "prefix": "view", "body": ["export fn ${1:Component}({ ${2:props} }) {", "\treturn <div class=\"${3:name}\">", "\t\t$0", "\t</div>", "}"] },
+  "Style block": { "prefix": "style", "body": ["style \"${1:name}\" {", "\t.${1:name} { $0 }", "}"] },
+  "Test": { "prefix": "test", "body": ["test(\"${1:does the thing}\", () => {", "\tassert.equal(${2:actual}, ${3:expected})", "})"] },
+  "List comprehension": { "prefix": "comp", "body": ["[${1:x} for ${1:x} in ${2:items} if ${3:cond}]"] }
+}

@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { SettingsLayout, SettingsGroup, isCompactWidth } from '../src/apps/SettingsLayout'
+import { AppPage, StatusNotice, titleCollapsed } from '../src/apps/ui'
+import { SETTINGS_CATEGORIES, settingsCategoryFor } from '../src/apps/settingsNavigation'
+import { buildSearchCatalog, SEARCH_SETTINGS } from '../src/kernel/searchCatalog'
+import { contrastRatio } from '../src/kernel/theme'
+
+test('search destinations select their settings category before rendering hidden groups', () => {
+  const catalog = buildSearchCatalog({ unlocked: true, apps: [{ id: 'settings', name: 'Settings', icon: '' }] })
+  const security = catalog.find(item => item.id == 'setting:Passcode')!
+  assert.equal(settingsCategoryFor(security.targetId!), 'security')
+  const appearance = catalog.find(item => item.id == 'setting:App appearance')!
+  assert.equal(appearance.targetId, 'App icon style')
+  const computerSync = catalog.find(item => item.id == 'setting:Computer sync')!
+  assert.equal(settingsCategoryFor(computerSync.targetId!), 'connected')
+  for [label] in SEARCH_SETTINGS {
+    if label != 'Accessibility' {
+      assert.ok(SETTINGS_CATEGORIES.some(category => category.id == settingsCategoryFor(label)))
+    }
+  }
+  const markup = renderToStaticMarkup(<SettingsLayout target={{ id: 'Storage' }}><SettingsGroup category="appearance"><span>Appearance form</span></SettingsGroup><SettingsGroup category="storage"><span>Storage form</span></SettingsGroup></SettingsLayout>)
+  assert.match(markup, /<h2>Storage<\/h2>/)
+  assert.match(markup, /<div hidden="" class="settings-group"><span>Appearance form/)
+  assert.match(markup, /<div class="settings-group"><span>Storage form/)
+  assert.match(markup, /aria-label="Settings categories"/)
+})
+
+test('Veynor Classic light and dark palettes preserve body and secondary text contrast', () => {
+  for background in ['#252822', '#30332d', '#383b34'] {
+    assert.ok(contrastRatio('#bec2b8', background) >= 4.5)
+    assert.ok(contrastRatio('#f5f5f7', background) >= 4.5)
+  }
+  for background in ['#f4f4ee', '#eeeee8', '#dedfd7'] {
+    assert.ok(contrastRatio('#5b6259', background) >= 4.5)
+    assert.ok(contrastRatio('#252923', background) >= 4.5)
+  }
+})
+
+test('Settings uses a list then detail flow in compact windows and keeps every group mounted', () => {
+  assert.equal(isCompactWidth(390), true)
+  assert.equal(isCompactWidth(621), false)
+  assert.equal(isCompactWidth(0), false, 'an unmeasured window never counts as compact')
+  const tree = <SettingsLayout initialCompact><SettingsGroup category="appearance"><span>Appearance form</span></SettingsGroup><SettingsGroup category="storage"><span>Storage form</span></SettingsGroup></SettingsLayout>
+  const list = renderToStaticMarkup(tree)
+  assert.match(list, /settings-layout compact/)
+  assert.match(list, /aria-label="Settings categories"/)
+  assert.match(list, /<small>Theme, colors &amp; home screen<\/small>/)
+  assert.match(list, /class="settings-content" hidden=""/)
+  assert.match(list, /Storage form/, 'groups stay mounted while the list is showing')
+  const detail = renderToStaticMarkup(<SettingsLayout initialCompact target={{ id: 'Storage' }}><SettingsGroup category="storage"><span>Storage form</span></SettingsGroup></SettingsLayout>)
+  assert.match(detail, /class="settings-back"/)
+  assert.doesNotMatch(detail, /aria-label="Settings categories"/)
+  assert.match(detail, /<h2>Storage<\/h2>/)
+})
+
+test('status notices announce errors and offline immediately and everything else politely', () => {
+  const alert = renderToStaticMarkup(<StatusNotice kind="offline">You are offline.</StatusNotice>)
+  assert.match(alert, /role="alert"/)
+  assert.match(renderToStaticMarkup(<StatusNotice kind="error">Failed</StatusNotice>), /aria-live="assertive"/)
+  const loading = renderToStaticMarkup(<StatusNotice kind="loading">Loading…</StatusNotice>)
+  assert.match(loading, /role="status"/)
+  assert.match(loading, /aria-live="polite"/)
+})
+
+test('the large app title collapses only after real scrolling', () => {
+  assert.equal(titleCollapsed(0), false)
+  assert.equal(titleCollapsed(8), false)
+  assert.equal(titleCollapsed(9), true)
+  assert.match(renderToStaticMarkup(<AppPage title="Notes"><p>Body</p></AppPage>), /<header class="app-header"><div><h1>Notes<\/h1>/)
+})

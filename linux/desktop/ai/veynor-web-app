@@ -1,0 +1,14 @@
+#!/bin/sh
+# The menu passes a fixed app ID. Each site gets a separate profile in this guest.
+set -eu
+case "${1:-}" in
+  chatgpt) url=https://chatgpt.com/ ;;
+  claude)  url=https://claude.ai/ ;;
+  grok)    url=https://grok.com/ ;;
+  gemini)  url=https://gemini.google.com/ ;;
+  *) echo 'Choose chatgpt, claude, grok or gemini.' >&2; exit 2 ;;
+esac
+profile="${XDG_DATA_HOME:-$HOME/.local/share}/veynor-linux/web-profiles/$1"
+umask 077
+mkdir -p -- "$profile"
+exec google-chrome-stable --user-data-dir="$profile" --no-first-run --no-default-browser-check --app="$url"

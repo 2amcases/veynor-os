@@ -1,0 +1,124 @@
+import { useEffect, useRef, useState } from 'react'
+import { createStore } from '../kernel/store'
+import { NEWS_CATEGORIES, googleNewsFeed, parseNewsRss, type NewsCategory, type NewsStory } from '../kernel/news'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from '../kernel/vault'
+import { Icon } from '../shell/icons'
+import { AppPage, EmptyState } from './ui'
+
+const relay = 'https://api.allorigins.win/raw?url='
+const disk = secureStorageFor('news')
+const readingList = createStore<{ stories: NewsStory[] }>({ stories: [] })
+fn savedStories(): NewsStory[] {
+  const value = disk.get<unknown>('saved', [])
+  return Array.isArray(value) ? value.filter(story => !!story and typeof story == 'object' and typeof (story as NewsStory).url == 'string') as NewsStory[] : []
+}
+onVaultOpen(() => readingList.set({ stories: savedStories() }))
+onVaultClose(() => readingList.set({ stories: [] }))
+onAppDataCleared('news', () => readingList.set({ stories: [] }))
+fn saveStories(stories: NewsStory[]) {
+  if not vaultOpen() { return }
+  const safe = stories.slice(0, 200)
+  readingList.set({ stories: safe })
+  disk.set('saved', safe)
+}
+async fn fetchFeed(url: string): Promise<string> {
+  # RSS sites do not consistently permit browser cross-origin requests. The relay
+  # only receives the public Google News feed URL; no Veynor vault data is sent.
+  const response = await fetch(`${relay}${encodeURIComponent(url)}`)
+  if not response.ok { throw new Error(`The headlines service returned ${response.status}.`) }
+  return await response.text()
+}
+fn relativeDate(timestamp: number): string {
+  if not timestamp { return '' }
+  const age = Math.max(0, Date.now() - timestamp)
+  const minutes = Math.floor(age / 60_000)
+  if minutes < 60 { return `${Math.max(1, minutes)}m ago` }
+  const hours = Math.floor(minutes / 60)
+  if hours < 24 { return `${hours}h ago` }
+  return new Date(timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+
+export default fn News({ appId }: AppProps) {
+  const bookmarks = readingList.use(state => state.stories)
+  const [category, setCategory] = useState<NewsCategory>('Top stories')
+  const [stories, setStories] = useState<NewsStory[]>([])
+  const [query, setQuery] = useState('')
+  const [status, setStatus] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [showSaved, setShowSaved] = useState(false)
+  const sequence = useRef(0)
+  const online = async () => hasPermission(appId, 'network') or await requestPermission(appId, 'network')
+
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      if not (await online()) { if alive { setStatus('Allow network access to load headlines.') }; return }
+      const id = ++sequence.current
+      setLoading(true); setStatus('')
+      try {
+        const data = parseNewsRss(await fetchFeed(googleNewsFeed('Top stories')))
+        if alive and id == sequence.current { setStories(data); setStatus(data.length ? '' : 'No headlines are available right now.') }
+      } catch (error) {
+        if alive { setStatus((error as Error).message or 'Could not load headlines. Check your connection and try again.') }
+      } finally { if alive { setLoading(false) } }
+    })()
+    return () => { alive = false; sequence.current += 1 }
+  }, [])
+
+  const load = async (nextCategory = category, search = '') => {
+    if not (await online()) { setStatus('Allow network access to load headlines.'); return }
+    const id = ++sequence.current
+    setCategory(nextCategory); setShowSaved(false); setLoading(true); setStatus('')
+    try {
+      const data = parseNewsRss(await fetchFeed(googleNewsFeed(nextCategory, search)))
+      if id == sequence.current { setStories(data); setStatus(data.length ? '' : 'No headlines found. Try another topic.') }
+    } catch (error) {
+      if id == sequence.current { setStatus((error as Error).message or 'Could not load headlines. Check your connection and try again.') }
+    } finally { if id == sequence.current { setLoading(false) } }
+  }
+  const toggleSaved = (story: NewsStory) => {
+    const next = bookmarks.some(item => item.id == story.id)
+      ? bookmarks.filter(item => item.id != story.id)
+      : [story, ...bookmarks]
+    saveStories(next)
+  }
+  const visible = showSaved ? bookmarks : stories
+  const selected = (item: NewsStory) => bookmarks.some(saved => saved.id == item.id)
+  const search = (event: React.FormEvent) => {
+    event.preventDefault()
+    if query.trim() { void load(category, query.trim()) }
+  }
+
+  return <AppPage title="News" actions={<>
+    <button className={`btn ghost compact${showSaved ? ' on' : ''}`} aria-pressed={showSaved} onClick={() => setShowSaved(!showSaved)}><Icon name="bookmark" size={15} />Saved <span>{bookmarks.length}</span></button>
+    <button className="icon-btn" aria-label="Refresh headlines" disabled={loading or showSaved} onClick={() => void load(category, query.trim())}><Icon name="reload" size={17} /></button>
+  </>}>
+    <div className="news-masthead">
+      <div><span className="news-kicker">THE DAILY BRIEF</span><h2>{showSaved ? 'Your reading list' : category}</h2><p>Headlines from around the world, in one quiet place.</p></div>
+      <span className="news-mark" aria-hidden="true">N</span>
+    </div>
+    <form className="news-search" onSubmit={search}>
+      <Icon name="search" size={18} />
+      <input className="field" aria-label="Search news" placeholder="Search headlines" value={query} onChange={event => setQuery(event.target.value)} />
+      <button className="btn" type="submit" disabled={loading or !query.trim()}>Search</button>
+    </form>
+    {!showSaved and <nav className="news-categories" aria-label="News categories">
+      {NEWS_CATEGORIES.map(item => <button key={item} className={`news-category${category == item and !query ? ' active' : ''}`} aria-pressed={category == item and !query} onClick={() => { setQuery(''); void load(item) }}>{item}</button>)}
+    </nav>}
+    <div className="news-meta"><span>{showSaved ? `${bookmarks.length} saved stories` : query ? `Results for “${query}”` : 'Updated from Google News'}</span>{!showSaved and <span>Stories open at their publishers</span>}</div>
+    {status and <div className="news-status" role="status">{status}<button className="btn ghost compact" disabled={loading or showSaved} onClick={() => void load(category, query.trim())}>Try again</button></div>}
+    {loading and <div className="news-loading" role="status">Refreshing the front page…</div>}
+    {!loading and !visible.length and <EmptyState icon="info" title={showSaved ? 'Nothing saved yet' : 'No headlines yet'}>{showSaved ? 'Save a story with the bookmark button and it will be kept in your encrypted vault.' : 'Check your connection or choose another section.'}</EmptyState>}
+    <div className="news-list">
+      {visible.map((story, index) => <article className={`news-story${index == 0 and !showSaved ? ' lead' : ''}`} key={story.id}>
+        <div className="news-story-meta"><span>{story.source}</span><span>{relativeDate(story.publishedAt)}</span></div>
+        <h3><a href={story.url} target="_blank" rel="noopener noreferrer">{story.title}</a></h3>
+        {story.summary and <p>{story.summary}</p>}
+        <div className="news-story-actions"><a href={story.url} target="_blank" rel="noopener noreferrer">Read at source <Icon name="external" size={14} /></a>
+          <button className="news-save" aria-label={selected(story) ? 'Remove saved story' : 'Save story'} aria-pressed={selected(story)} onClick={() => toggleSaved(story)}><Icon name="bookmark" size={16} />{selected(story) ? 'Saved' : 'Save'}</button></div>
+      </article>)}
+    </div>
+    <p className="news-footnote">Google News headlines · Search/feed requests go through a public RSS relay to work in a browser. Saved stories stay in your encrypted Veynor vault.</p>
+  </AppPage>
+}

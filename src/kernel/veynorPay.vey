@@ -1,0 +1,99 @@
+import { nightFetch } from './nightCloud'
+
+# Client for Mambru's existing /api/veynor/pay/* routes. IMPORTANT: that backend
+# is a request/accept *record* between two Veynor accounts. Accepting a request
+# only changes its status. No bank, card or payment processor is connected, so
+# no money moves anywhere. The UI says this plainly, and nothing in this file
+# talks to a payment provider.
+export type PayStatus = 'pending' | 'accepted' | 'declined' | 'canceled'
+export interface PayRequest {
+  id: number;
+  direction: 'inbox' | 'sent';
+  amountCents: number;
+  memo: string | null;
+  status: PayStatus;
+  createdAt: string;
+  resolvedAt: string | null;
+  counterpartEmail: string;
+  counterpartName: string | null;
+}
+export const MAX_REQUEST_CENTS = 100_000_00
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const STATUSES: PayStatus[] = ['pending', 'accepted', 'declined', 'canceled']
+
+# "12", "12.5", "$12.50" → cents. Anything with more than two decimals, a sign,
+# zero, or above the backend ceiling is rejected instead of rounded.
+export fn dollarsToCents(input: string): number | null {
+  const match = input.trim().replace(/^\$/, '').match(/^(\d{1,7})(?:\.(\d{1,2}))?$/)
+  if not match {
+    return null
+  }
+  const cents = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'))
+  return cents > 0 and cents <= MAX_REQUEST_CENTS ? cents : null
+}
+export const formatCents = (cents: number) => (cents / 100).toLocaleString(undefined, { style: 'currency', currency: 'USD' })
+export const validRecipient = (email: string) => EMAIL.test(email.trim())
+async fn failure(response: Response, fallback: string): Promise<Error> {
+  try {
+    const body = await response.json() as { error?: unknown }
+    return new Error(typeof body.error == 'string' ? body.error.slice(0, 300) : fallback)
+  } catch {
+    return new Error(fallback)
+  }
+}
+const parseRequest = (row: Record<string, unknown>): PayRequest | null => {
+  const status = row.status as PayStatus
+  if typeof row.id != 'number' or typeof row.amount_cents != 'number' or not STATUSES.includes(status) {
+    return null
+  }
+  return {
+    id: row.id,
+    direction: row.direction == 'sent' ? 'sent' : 'inbox',
+    amountCents: row.amount_cents,
+    memo: typeof row.memo == 'string' ? row.memo : null,
+    status,
+    createdAt: String(row.created_at ?? ''),
+    resolvedAt: typeof row.resolved_at == 'string' ? row.resolved_at : null,
+    counterpartEmail: String(row.counterpart_email ?? ''),
+    counterpartName: typeof row.counterpart_display_name == 'string' ? row.counterpart_display_name : null,
+  }
+}
+async fn list(path: string): Promise<PayRequest[]> {
+  const response = await nightFetch(path)
+  if not response.ok {
+    throw await failure(response, `Could not load requests (${response.status}).`)
+  }
+  const body = await response.json() as { requests?: Record<string, unknown>[] }
+  return (Array.isArray(body.requests) ? body.requests : []).map(parseRequest).filter((r): r is PayRequest => r != null)
+}
+export const veynorPay = {
+  inbox: () => list('/api/veynor/pay/inbox'),
+  sent: () => list('/api/veynor/pay/sent'),
+  async send(toEmail: string, amountCents: number, memo = ''): Promise<PayRequest> {
+    if not validRecipient(toEmail) {
+      throw new Error('Enter the recipient’s Veynor account email.')
+    }
+    if not Number.isInteger(amountCents) or amountCents <= 0 or amountCents > MAX_REQUEST_CENTS {
+      throw new Error('Enter an amount between $0.01 and $100,000.')
+    }
+    const response = await nightFetch('/api/veynor/pay/send', { method: 'POST', body: JSON.stringify({ to_email: toEmail.trim().toLowerCase(), amount_cents: amountCents, memo: memo.trim().slice(0, 280) || undefined }) })
+    if not response.ok {
+      throw await failure(response, `Could not send the request (${response.status}).`)
+    }
+    const body = await response.json() as { request?: Record<string, unknown> }
+    const request = body.request ? parseRequest(body.request) : null
+    if not request {
+      throw new Error('The backend returned an invalid request.')
+    }
+    return request
+  },
+  async resolve(id: number, decision: 'accept' | 'decline'): Promise<void> {
+    if not Number.isInteger(id) {
+      throw new Error('Invalid request.')
+    }
+    const response = await nightFetch(`/api/veynor/pay/${id}/${decision}`, { method: 'POST' })
+    if not response.ok {
+      throw await failure(response, `Could not ${decision} the request (${response.status}).`)
+    }
+  },
+}

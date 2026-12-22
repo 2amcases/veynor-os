@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { batteryLine, bluetoothLine, hostActionMessage, parseHostStatus, soundLine, wifiLine } from '../src/kernel/hostStatus.vey'
+
+const sample = {
+  wifi: { on: true, connected: true, name: null },
+  bluetooth: { on: true, connected: ['BT MOUSE-1'], paired: 13 },
+  battery: { percent: 93, charging: false, source: 'battery' },
+  sound: { volume: 100, muted: false, output: 'External Headphones' },
+}
+
+test('the Mac status reads like a real OS settings page', () => {
+  const s = parseHostStatus(sample)
+  assert.ok(s)
+  assert.equal(wifiLine(s.wifi), 'Connected (macOS keeps the network name private)')
+  assert.equal(bluetoothLine(s.bluetooth), 'Connected: BT MOUSE-1 · 12 more paired')
+  assert.equal(batteryLine(s.battery), '93% · on battery')
+  assert.equal(soundLine(s.sound), 'Volume 100% · External Headphones')
+})
+
+test('offline or odd data never breaks Settings', () => {
+  assert.equal(parseHostStatus({ offline: true }), null)
+  assert.equal(parseHostStatus('nope'), null)
+  const s = parseHostStatus({ wifi: { on: false }, battery: { percent: 250, charging: true }, sound: { muted: true }, bluetooth: { on: true, connected: [1, ' ', 'Keyboard'], paired: -3 } })
+  assert.ok(s)
+  assert.equal(wifiLine(s.wifi), 'Off')
+  assert.equal(batteryLine(s.battery), '100% · charging')
+  assert.equal(soundLine(s.sound), 'Muted')
+  assert.equal(bluetoothLine(s.bluetooth), 'Connected: Keyboard')
+  assert.equal(wifiLine(null), 'Unknown')
+})
+
+test('a real PC gets networks, devices and only allowed actions', () => {
+  const s = parseHostStatus({ mode: 'local', reply: { ok: false, message: 'Wrong password' },
+    wifi: { on: true, connected: true, name: 'Home', networks: [{ ssid: 'Home', signal: 82, secure: true }, { ssid: '', signal: 9 }], saved: ['Home'] },
+    bluetooth: { on: true, connected: [], paired: 0, devices: [{ mac: '11:22:33:44:55:66', name: 'JBL' }, { mac: 'bad; rm', name: 'x' }] } })
+  assert.ok(s)
+  assert.equal(s.local, true)
+  assert.deepEqual(s.wifi?.networks, [{ ssid: 'Home', signal: 82, secure: true }])
+  assert.equal(s.bluetooth?.devices.length, 1)
+  assert.equal(s.reply?.message, 'Wrong password')
+  assert.equal(hostActionMessage({ do: 'wifi-connect', ssid: 'Home', password: 'secret123' }), 'host-action:{"do":"wifi-connect","ssid":"Home","password":"secret123"}')
+  assert.equal(parseHostStatus(sample)?.local, false)
+})

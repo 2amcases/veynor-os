@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { deliverPose, dispatchPose, registerAppGestures, remapGesture, reviewGestures, unregisterAppGestures } from '../src/kernel/gestureSdk.vey'
+
+const notes = { appId: 'notes', intents: ['bold', 'new-page'], gestures: [
+  { pose: 'thumbs-up', intent: 'bold', label: 'Bold', alternative: 'Ctrl+B' },
+  { pose: 'pinch', intent: 'new-page', label: 'New page', alternative: 'Ctrl+N' },
+  { pose: 'peace', intent: 'delete-all', label: 'Delete', alternative: 'Menu' },
+  { pose: 'thumbs-up', intent: 'new-page', label: 'Dup', alternative: 'Ctrl+N' },
+  { pose: 'rock', intent: 'new-page', label: 'No route', alternative: ' ' },
+  { pose: 'wave', intent: 'new-page', label: 'Unknown', alternative: 'Ctrl+N' },
+] }
+
+test('only free poses, declared intents, one gesture per pose, with a non-gesture route', () => {
+  const r = reviewGestures(notes)
+  assert.deepEqual(r.accepted.map(a => a.pose), ['thumbs-up'])
+  assert.deepEqual(r.rejected.map(x => x.reason), [
+    'That pose belongs to the system.', 'The app did not declare that intent.', 'Two gestures on one pose.',
+    'Every gesture needs a keyboard or menu route.', 'Unknown pose.'])
+})
+
+test('a gesture counts only for the focused app, and pause wins', () => {
+  const acc = reviewGestures(notes).accepted
+  const intents = { notes: notes.intents }
+  assert.deepEqual(dispatchPose(acc, intents, {}, { pose: 'thumbs-up', focusedAppId: 'notes', paused: false }), { appId: 'notes', intent: 'bold' })
+  assert.equal(dispatchPose(acc, intents, {}, { pose: 'thumbs-up', focusedAppId: 'music', paused: false }), null)
+  assert.equal(dispatchPose(acc, intents, {}, { pose: 'thumbs-up', focusedAppId: 'notes', paused: true }), null)
+})
+
+test('remapping stays inside the app intents, and nothing means nothing', () => {
+  const intents = { notes: notes.intents }
+  const acc = reviewGestures(notes).accepted
+  assert.equal(remapGesture({}, intents, 'notes', 'thumbs-up', 'rm -rf /'), null)
+  const r1 = remapGesture({}, intents, 'notes', 'thumbs-up', 'new-page')!
+  assert.equal(dispatchPose(acc, intents, r1, { pose: 'thumbs-up', focusedAppId: 'notes', paused: false })?.intent, 'new-page')
+  const r2 = remapGesture(r1, intents, 'notes', 'thumbs-up', 'nothing')!
+  assert.equal(dispatchPose(acc, intents, r2, { pose: 'thumbs-up', focusedAppId: 'notes', paused: false }), null)
+  const r3 = remapGesture(r2, intents, 'notes', 'thumbs-up', 'default')!
+  assert.equal(dispatchPose(acc, intents, r3, { pose: 'thumbs-up', focusedAppId: 'notes', paused: false })?.intent, 'bold')
+})
+
+test('registry delivers to the app handler and forgets unmounted apps', () => {
+  const got: string[] = []
+  registerAppGestures(notes, i => got.push(i))
+  assert.equal(deliverPose({ pose: 'thumbs-up', focusedAppId: 'notes', paused: false }), 'bold')
+  assert.deepEqual(got, ['bold'])
+  unregisterAppGestures('notes')
+  assert.equal(deliverPose({ pose: 'thumbs-up', focusedAppId: 'notes', paused: false }), null)
+})

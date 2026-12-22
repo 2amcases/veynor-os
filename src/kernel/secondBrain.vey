@@ -1,0 +1,245 @@
+import { createStore } from './store'
+import { normalizeSearch } from './search.vey'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+import { askLocal, DEFAULT_LOCAL_MODEL, type AskLocalOptions } from './localLlm'
+
+# Second Brain: a private knowledge base the user builds from Markdown and text, then asks questions of.
+#
+# Privacy rules this file keeps (test/secondBrain.test.vey checks each one):
+#  - Stored only in the encrypted vault, under the "system." namespace. exportVaultData() skips that namespace, so Home Cloud
+#    Sync never carries it, and it is not part of the global search catalog.
+#  - Answers come from the on-device model only (localLlm.askLocal). This file must never import the Assistant, the Night
+#    backend or any network code, and must never call fetch. If the local model cannot answer, the matching passages are shown
+#    and the answer is reported as unavailable. There is no online fallback.
+#  - Passages that were found are always returned next to any answer, so every claim can be checked against its source.
+export interface BrainSource { id: string; title: string; fileName: string; text: string; added: number }
+export interface BrainPassage { sourceId: string; title: string; location: string; text: string; score: number }
+export interface BrainChunk { sourceId: string; title: string; heading: string; startLine: number; endLine: number; text: string }
+
+export const MAX_SOURCE_CHARS = 1_000_000
+export const MAX_SOURCES = 500
+const MAX_CHUNK_CHARS = 700
+const MAX_CONTEXT_CHARS = 2400
+const ACCEPTED = /\.(md|markdown|txt)$/i
+
+# "system." keeps this out of exportVaultData (and so out of Home Cloud Sync) while the vault still encrypts it.
+const disk = secureStorageFor('system.secondbrain')
+export const brainStore = createStore<{ sources: BrainSource[] }>({ sources: [] })
+let loading = false
+onVaultOpen(() => {
+  loading = true
+  brainStore.set({ sources: disk.get<BrainSource[]>('sources', []) })
+  loading = false
+})
+onVaultClose(() => {
+  loading = true
+  brainStore.set({ sources: [] })
+  loading = false
+})
+onAppDataCleared('system.secondbrain', () => {
+  loading = true
+  brainStore.set({ sources: [] })
+  loading = false
+})
+brainStore.subscribe(() => {
+  if not loading {
+    disk.set('sources', brainStore.get().sources)
+  }
+})
+
+fn titleFrom(text: string, fileName: string): string {
+  const first = text.split(/\r?\n/).find(line => line.trim())
+  const heading = first ? /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(first) : null
+  if heading { return heading[1].trim() }
+  return fileName.replace(/\.[^.]+$/, '').trim() or 'Untitled'
+}
+
+export interface ImportResult { added: number; skipped: { name: string; reason: string }[] }
+/** Adds user-selected Markdown/text. Same file name again replaces the old copy. Nothing is added while locked. */
+export fn addSources(files: { name: string; text: string }[]): ImportResult {
+  const result: ImportResult = { added: 0, skipped: [] }
+  if not vaultOpen() {
+    return { added: 0, skipped: files.map(f => ({ name: f.name, reason: 'The device is locked.' })) }
+  }
+  let sources = [...brainStore.get().sources]
+  for file in files {
+    if not ACCEPTED.test(file.name) { result.skipped.push({ name: file.name, reason: 'Only .md, .markdown and .txt files are accepted.' }); continue }
+    if not file.text.trim() { result.skipped.push({ name: file.name, reason: 'The file is empty.' }); continue }
+    if file.text.length > MAX_SOURCE_CHARS { result.skipped.push({ name: file.name, reason: 'The file is too large (limit 1,000,000 characters).' }); continue }
+    const same = sources.findIndex(s => s.fileName.toLowerCase() == file.name.toLowerCase())
+    if same < 0 and sources.length >= MAX_SOURCES { result.skipped.push({ name: file.name, reason: 'The library is full.' }); continue }
+    const next: BrainSource = { id: same >= 0 ? sources[same].id : crypto.randomUUID(), title: titleFrom(file.text, file.name), fileName: file.name, text: file.text, added: Date.now() }
+    if same >= 0 { sources[same] = next } else { sources = [next, ...sources] }
+    result.added += 1
+  }
+  if result.added > 0 { brainStore.set({ sources }) }
+  return result
+}
+export fn removeSource(id: string) {
+  brainStore.set(s => ({ sources: s.sources.filter(source => source.id != id) }))
+}
+export fn clearBrain() {
+  brainStore.set({ sources: [] })
+}
+
+const BUNDLE_MARK = /^<!-- veynor-second-brain-source: (.*?) \| (.*?) -->\s*$/
+/** One file holding every source, so the whole collection can be backed up or moved by hand. */
+export fn exportBundle(sources: BrainSource[] = brainStore.get().sources): string {
+  return sources.map(s => `<!-- veynor-second-brain-source: ${s.title.replace(/[\r\n]+/g, ' ')} | ${s.fileName.replace(/[\r\n]+/g, ' ')} -->\n${s.text.replace(/\s+$/, '')}\n`).join('\n')
+}
+export fn exportSourceFile(id: string): { fileName: string; text: string } | null {
+  const s = brainStore.get().sources.find(item => item.id == id)
+  return s ? { fileName: s.fileName, text: s.text } : null
+}
+/** Splits an exported bundle back into files. Text with no bundle markers is a single file named by the caller. */
+export fn splitBundle(name: string, text: string): { name: string; text: string }[] {
+  const lines = text.split(/\r?\n/)
+  const out: { name: string; text: string }[] = []
+  let current: { name: string; lines: string[] } | null = null
+  for line in lines {
+    const mark = BUNDLE_MARK.exec(line)
+    if mark {
+      if current { out.push({ name: current.name, text: current.lines.join('\n').trim() }) }
+      current = { name: mark[2], lines: [] }
+    } elif current {
+      current.lines.push(line)
+    }
+  }
+  if current { out.push({ name: current.name, text: current.lines.join('\n').trim() }) }
+  return out.length ? out : [{ name, text }]
+}
+
+/** Cuts one source into passages: by heading, then by paragraph, keeping code fences whole. Each keeps its line range. */
+export fn chunkSource(source: BrainSource): BrainChunk[] {
+  const lines = source.text.split(/\r?\n/)
+  const chunks: BrainChunk[] = []
+  let heading = ''
+  let buf: string[] = []
+  let start = 1
+  let fence = false
+  const flush = (end: number) => {
+    const text = buf.join('\n').trim()
+    if text { chunks.push({ sourceId: source.id, title: source.title, heading, startLine: start, endLine: end, text }) }
+    buf = []
+  }
+  for i in lines.keys() {
+    const line = lines[i]
+    const lineNo = i + 1
+    if /^\s*(```|~~~)/.test(line) { fence = not fence }
+    const h = not fence ? /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line) : null
+    if h {
+      flush(lineNo - 1)
+      heading = h[1].trim()
+      start = lineNo
+      buf = [line]
+      continue
+    }
+    const blank = not line.trim() and not fence
+    if blank and buf.length == 0 { continue }
+    const size = buf.join('\n').length + line.length + 1
+    if buf.length == 0 { start = lineNo }
+    if blank and buf.join('\n').length >= MAX_CHUNK_CHARS / 2 {
+      flush(lineNo - 1)
+      continue
+    }
+    if size > MAX_CHUNK_CHARS and buf.length > 0 and not fence {
+      flush(lineNo - 1)
+      start = lineNo
+    }
+    buf.push(line)
+  }
+  flush(lines.length)
+  return chunks
+}
+export fn locationOf(chunk: BrainChunk): string {
+  const where = chunk.startLine == chunk.endLine ? `line ${chunk.startLine}` : `lines ${chunk.startLine}-${chunk.endLine}`
+  return chunk.heading ? `${chunk.heading} (${where})` : where
+}
+
+const STOP = new Set(['a', 'an', 'the', 'i', 'me', 'my', 'we', 'you', 'your', 'do', 'does', 'did', 'how', 'what', 'whats', 'when', 'where', 'which', 'who', 'why', 'is', 'are', 'was', 'were', 'be', 'to', 'of', 'in', 'on', 'for', 'and', 'or', 'it', 'its', 'this', 'that', 'with', 'can', 'could', 'should', 'would', 'about', 'tell', 'show', 'please', 'make', 'get', 'use'])
+fn stem(word: string): string {
+  if word.length > 5 and word.endsWith('ing') { return word.slice(0, -3) }
+  if word.length > 4 and word.endsWith('ed') { return word.slice(0, -2) }
+  if word.length > 4 and word.endsWith('es') { return word.slice(0, -2) }
+  if word.length > 3 and word.endsWith('s') { return word.slice(0, -1) }
+  return word
+}
+fn sameWord(a: string, b: string): boolean {
+  if a == b { return true }
+  const x = stem(a)
+  const y = stem(b)
+  if x == y { return true }
+  if x.length < 5 or y.length < 5 { return false }
+  return x.slice(0, 5) == y.slice(0, 5)
+}
+export fn queryTokens(question: string): string[] {
+  return [...new Set(normalizeSearch(question).split(' ').filter(t => t and not STOP.has(t)))]
+}
+
+/** Lexical retrieval over the stored sources. Returns [] when nothing is relevant: the caller must then say so. */
+export fn retrieve(sources: BrainSource[], question: string, limit = 4): BrainPassage[] {
+  const tokens = queryTokens(question)
+  if tokens.length == 0 { return [] }
+  const need = tokens.length <= 2 ? tokens.length : Math.ceil(tokens.length * 0.6)
+  const found: BrainPassage[] = []
+  for source in sources {
+    for chunk in chunkSource(source) {
+      const bodyWords = normalizeSearch(chunk.text).split(' ')
+      const titleWords = normalizeSearch(`${chunk.title} ${chunk.heading}`).split(' ')
+      let matched = 0
+      let score = 0
+      for token in tokens {
+        if bodyWords.some(w => sameWord(w, token)) or titleWords.some(w => sameWord(w, token)) {
+          matched += 1
+          score += 1 + (titleWords.some(w => sameWord(w, token)) ? 1 : 0)
+        }
+      }
+      if matched >= need { found.push({ sourceId: chunk.sourceId, title: chunk.title, location: locationOf(chunk), text: chunk.text, score }) }
+    }
+  }
+  return found.sort((a, b) => b.score - a.score or a.title.localeCompare(b.title) or a.location.localeCompare(b.location)).slice(0, Math.max(0, limit))
+}
+
+export const BRAIN_INSTRUCTION = 'Answer ONLY from the numbered sources below, in one to four short sentences, and cite them like [1]. If they do not answer the question, say you do not know. Do not use outside knowledge. Do not write /run lines.'
+/** The numbered source block handed to the on-device model. Capped so a long passage cannot crowd out the rest. */
+export fn buildContext(passages: BrainPassage[]): string {
+  let room = MAX_CONTEXT_CHARS
+  const parts: string[] = []
+  for i in passages.keys() {
+    const p = passages[i]
+    const head = `[${i + 1}] ${p.title} - ${p.location}\n`
+    const body = p.text.slice(0, Math.max(0, Math.min(p.text.length, room - head.length)))
+    if body.length == 0 { break }
+    parts.push(head + body)
+    room -= head.length + body.length + 2
+  }
+  return `${BRAIN_INSTRUCTION}\n\n${parts.join('\n\n')}`
+}
+const stripRun = (text: string) => text.split(/\r?\n/).filter(line => not /^\s*\/run\b/i.test(line)).join('\n').trim()
+
+export type AskStatus = 'answered' | 'no-match' | 'unavailable'
+export interface BrainAnswer { status: AskStatus; passages: BrainPassage[]; answer: string | null; message: string }
+export interface AskBrainOptions { signal?: AbortSignal; onToken?: (text: string) => void; model?: string; threads?: number; sources?: BrainSource[]; ask?: (history: { role: 'user' | 'assistant'; text: string }[], o: AskLocalOptions) => Promise<string> }
+
+/** Asks the on-device model to answer from exactly these passages. Never uses the network or the backend. */
+export async fn answerFromPassages(question: string, passages: BrainPassage[], options: AskBrainOptions = {}): Promise<BrainAnswer> {
+  const ask = options.ask ?? askLocal
+  try {
+    const raw = await ask([{ role: 'user', text: question.trim().slice(0, 600) }], { signal: options.signal ?? new AbortController().signal, onToken: options.onToken ?? (() => {}), model: options.model ?? DEFAULT_LOCAL_MODEL, context: buildContext(passages), maxNewTokens: 220, threads: options.threads })
+    const answer = stripRun(raw)
+    if not answer { return { status: 'unavailable', passages, answer: null, message: 'The on-device model gave no answer. Here are the matching passages.' } }
+    return { status: 'answered', passages, answer, message: '' }
+  } catch (error) {
+    const why = error instanceof Error ? error.message : 'unknown reason'
+    return { status: 'unavailable', passages, answer: null, message: `An AI answer is unavailable (${why}). Here are the matching passages. Nothing was sent online.` }
+  }
+}
+
+/** Retrieves, then asks the on-device model to answer from only those passages. Never uses the network or the backend. */
+export async fn askSecondBrain(question: string, options: AskBrainOptions = {}): Promise<BrainAnswer> {
+  const passages = retrieve(options.sources ?? brainStore.get().sources, question)
+  if passages.length == 0 {
+    return { status: 'no-match', passages: [], answer: null, message: 'Nothing in your Second Brain matches that, so there is no answer to give. Add notes about it, or ask in different words.' }
+  }
+  return answerFromPassages(question, passages, options)
+}

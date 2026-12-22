@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createBluetoothController, type BluetoothAdapter, type BluetoothDeviceHandle, type BluetoothGatt } from '../src/kernel/bluetooth'
+
+fn fixture() {
+  const device = Object.assign(new EventTarget(), { id: 'sensor', name: 'My sensor' }) as BluetoothDeviceHandle
+  let requests = 0
+  let forgotten = false
+  const server: BluetoothGatt = {
+    connected: false,
+    async connect() { this.connected = true; return this },
+    disconnect() { this.connected = false; device.dispatchEvent(new Event('gattserverdisconnected')) },
+    async getPrimaryService() { return { async getCharacteristic() { return { async readValue() { return new DataView(Uint8Array.of(64).buffer) } } } } },
+  }
+  device.gatt = server
+  device.forget = async () => { forgotten = true }
+  const adapter = Object.assign(new EventTarget(), {
+    async requestDevice(options: { optionalServices: string[] }) { requests++; assert.deepEqual(options.optionalServices, ['battery_service']); return device },
+    async getDevices() { return forgotten ? [] : [device] },
+    async getAvailability() { return true },
+  }) as BluetoothAdapter
+  return { device, adapter, server, requests: () => requests }
+}
+
+test('Bluetooth loads grants without scanning, connects, reads battery, handles remote disconnection and forgets', async () => {
+  const f = fixture()
+  const manager = createBluetoothController(f.adapter)
+  await manager.refresh()
+  assert.equal(f.requests(), 0)
+  assert.equal(manager.getSnapshot().devices[0].connected, false)
+  const chosen = manager.choose()
+  assert.equal(f.requests(), 1, 'chooser must be invoked synchronously within user activation')
+  await chosen
+  assert.equal(manager.getSnapshot().devices[0].battery, 64)
+  assert.equal(manager.getSnapshot().devices[0].connected, true)
+  f.server.disconnect()
+  assert.equal(manager.getSnapshot().devices[0].battery, null)
+  assert.equal(manager.getSnapshot().devices[0].connected, false)
+  await manager.connect('sensor')
+  await manager.forget('sensor')
+  await manager.refresh()
+  assert.equal(manager.getSnapshot().devices.length, 0)
+  manager.dispose()
+})
+
+test('Bluetooth distinguishes unsupported environments and cancelled selection from actual failures', async () => {
+  const unsupported = createBluetoothController()
+  await unsupported.choose()
+  assert.equal(unsupported.getSnapshot().supported, false)
+  const f = fixture()
+  f.adapter.requestDevice = async () => { throw new DOMException('Cancelled', 'NotFoundError') }
+  const manager = createBluetoothController(f.adapter)
+  await manager.choose()
+  assert.equal(manager.getSnapshot().error, '')
+  assert.equal(manager.getSnapshot().choosing, false)
+  f.adapter.requestDevice = async () => { throw new DOMException('Bluetooth access denied', 'SecurityError') }
+  await manager.choose()
+  assert.match(manager.getSnapshot().error, /denied/)
+  manager.dispose()
+})
+
+test('Bluetooth disconnects a connection that completes after Settings closes', async () => {
+  const f = fixture()
+  let finish!: (value: BluetoothGatt) => void
+  f.server.connect = () => new Promise(resolve => { finish = resolve })
+  const manager = createBluetoothController(f.adapter)
+  await manager.refresh()
+  const connecting = manager.connect('sensor')
+  manager.dispose()
+  f.server.connected = true
+  finish(f.server)
+  await connecting
+  assert.equal(f.server.connected, false)
+})
+
+test('Bluetooth keeps a device connected when it has no battery service', async () => {
+  const f = fixture()
+  f.server.getPrimaryService = async () => { throw new DOMException('No service', 'NotFoundError') }
+  const manager = createBluetoothController(f.adapter)
+  await manager.choose()
+  assert.equal(manager.getSnapshot().devices[0].connected, true)
+  assert.equal(manager.getSnapshot().devices[0].battery, null)
+  assert.equal(manager.getSnapshot().error, '')
+  manager.dispose()
+})
+
+
+test('a stale granted-device refresh cannot restore a forgotten device', async () => {
+  const f = fixture()
+  const manager = createBluetoothController(f.adapter)
+  await manager.refresh()
+  f.adapter.getAvailability = undefined
+  let finish!: (devices: BluetoothDeviceHandle[]) => void
+  f.adapter.getDevices = () => new Promise(resolve => { finish = resolve })
+  const refreshing = manager.refresh()
+  await manager.forget('sensor')
+  finish([f.device])
+  await refreshing
+  assert.equal(manager.getSnapshot().devices.length, 0)
+  manager.dispose()
+})

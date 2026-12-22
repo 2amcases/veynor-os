@@ -1,0 +1,15 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'General', component: lazy(() => import('./SettingsPanel')) },
+  { id: 'focus', label: 'Focus', component: lazy(() => import('./FocusSettings')) },
+  { id: 'vpn', label: 'VPN', component: lazy(() => import('./VpnSettings')) },
+  { id: 'passwords', label: 'Passwords', component: lazy(() => import('./Passwords')) },
+  { id: 'subtitles', label: 'Accessibility', component: lazy(() => import('./Subtitles')) },
+  { id: 'screen-recorder', label: 'Screen recording', component: lazy(() => import('./ScreenRecorder')) },
+  { id: 'maintenance', label: 'Maintenance', component: lazy(() => import('./Maintenance')) },
+]
+export default fn Settings(props: AppProps) {
+  return <Workspace {...props} title="Settings" sections={sections} />
+}

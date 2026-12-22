@@ -1,0 +1,31 @@
+import { useState } from 'react'
+import { fitness, fitnessStore, localDay, workoutSummary, WORKOUT_KINDS, type WorkoutKind } from '../kernel/fitness'
+import { commands } from '../kernel/system'
+import { useNow } from '../kernel/platform'
+import { AppPage, Section } from './ui'
+export default fn Workouts() {
+  const workouts = fitnessStore.use(state => state.workouts)
+  const goal = fitnessStore.use(state => state.weeklyGoal)
+  const now = useNow('minute')
+  const totals = workoutSummary(workouts, now)
+  const [kind, setKind] = useState<WorkoutKind>('Walk')
+  const [minutes, setMinutes] = useState('30')
+  const [date, setDate] = useState(() => localDay())
+  const [note, setNote] = useState('')
+  const [message, setMessage] = useState('')
+  const [goalInput, setGoalInput] = useState(String(goal))
+  return <AppPage title="Fitness">
+    <Section label="Activity this week"><div className="maintenance-status"><div><strong>{totals.today} min</strong><span className="muted small">Today</span></div><div><strong>{totals.week} min</strong><span className="muted small">This week</span></div><div><strong>{totals.sessions}</strong><span className="muted small">Workouts</span></div></div><div className="bar"><span style={{ width: `${Math.min(100, totals.week / goal * 100)}%` }} /></div><p className="muted small">{totals.week} of {goal} minutes toward your personal weekly goal.</p><button className="btn ghost" onClick={() => commands.openApp('steps')}>Track steps</button></Section>
+    <Section label="Log a workout"><div className="todo-form"><label>Activity<select className="field" value={kind} onChange={event => setKind(event.target.value as WorkoutKind)}>{WORKOUT_KINDS.map(item => <option key={item}>{item}</option>)}</select></label><label>Minutes<input className="field" type="number" min="1" max="1440" value={minutes} onChange={event => setMinutes(event.target.value)} /></label></div><label>Date<input className="field" type="date" value={date} onChange={event => setDate(event.target.value)} /></label><input className="field" placeholder="Optional workout note" aria-label="Workout note" maxLength={500} value={note} onChange={event => setNote(event.target.value)} /><button className="btn" onClick={() => {
+      if fitness.add({ kind, minutes: Number(minutes), date, note }) {
+        setNote('')
+        setMessage('Workout saved.')
+      } else {
+        setMessage('Choose a valid date and 1–1,440 whole minutes.')
+      }
+    }}>Save workout</button>{message and <p className="muted small" role="status">{message}</p>}</Section>
+    <Section label="Weekly goal"><label>Minutes<input className="field" type="number" min="1" max="10080" value={goalInput} onChange={event => setGoalInput(event.target.value)} /></label><button className="btn ghost" onClick={() => setMessage(fitness.setGoal(Number(goalInput)) ? 'Weekly goal saved.' : 'Choose a whole number from 1 to 10,080.')}>Set goal</button></Section>
+    <Section label="Workout history">{not workouts.length and <p className="muted small">Your workouts will appear here.</p>}<div className="list">{[...workouts].sort((a, b) => b.date.localeCompare(a.date)).map(item => <div className="list-row" key={item.id}><div className="row between"><strong>{item.kind} · {item.minutes} min</strong><button className="btn ghost" aria-label={`Delete ${item.kind} workout on ${item.date}`} onClick={() => fitness.remove(item.id)}>Delete</button></div><span className="muted small">{item.date}</span>{item.note and <p className="small fitness-note">{item.note}</p>}</div>)}</div></Section>
+    <p className="muted small file-note">Workouts are logged manually and saved in your encrypted vault. Steps are available in the Steps tab; automatic sensor tracking requires a native device host.</p>
+  </AppPage>
+}

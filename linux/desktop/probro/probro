@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+profile=${XDG_CONFIG_HOME:-"$HOME/.config"}/veynor-probro
+umask 077
+mkdir -p -- "$profile"
+for browser in /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/firefox-esr; do
+  [ -x "$browser" ] || continue
+  case "$browser" in
+    */firefox-esr) mkdir -p -- "$profile/firefox"; exec "$browser" --no-remote --profile "$profile/firefox" --new-window "$base/start.html" ;;
+    *) exec "$browser" --user-data-dir="$profile/${browser##*/}" --no-first-run --no-default-browser-check --new-window "$base/start.html" ;;
+  esac
+done
+echo 'ProBro needs Google Chrome, Chromium, or Firefox ESR installed in Veynor.' >&2
+exit 1
+

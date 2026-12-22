@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Local, no-cost AI: the prompt it is given, the reply cleanup, and the worker conversation (with a fake worker, so no model downloads).
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+;(globalThis as { window?: unknown }).window = {}
+import { readFileSync } from 'node:fs'
+const L = await import('../src/kernel/localLlm.vey')
+const B = await import('../src/kernel/secondBrain.vey')
+const { createVault, openVault, closeVault, exportVaultData, secureStorageFor } = await import('../src/kernel/vault.vey')
+const { buildSearchCatalog } = await import('../src/kernel/searchCatalog.vey')
+
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  delete (globalThis as { window?: unknown }).window
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+# 20 invented notes. None of this is real personal data; the real notebook is never used in tests.
+const MARKER = 'ZEBRA-MARKER-4471'
+const topics: [string, string][] = [
+  ['HTML basics', `# HTML basics\n\nTo declare a div, write an opening tag, your content, then a closing tag: <div>Hello</div>.\n\nA div is a generic block container.\n\n## Spans\n\nA span is the inline version of a div.`],
+  ['Garden plan', `# Garden plan\n\nPlant tomatoes in May. Water the beds every second morning.\n\n## Compost\n\nTurn the compost heap monthly. ${MARKER}`],
+  ['Bike repair', '# Bike repair\n\nFix a flat tyre: remove the wheel, lever off the tyre, patch the tube, refit.'],
+  ['Sourdough', '# Sourdough\n\nFeed the starter daily. Bake at 230 degrees for forty minutes.'],
+  ['Chess openings', '# Chess openings\n\nThe Italian game begins with e4 e5 Nf3 Nc6 Bc4.'],
+  ['Budget rules', '# Budget rules\n\nSave first, spend second. Track every small purchase for a month.'],
+  ['Guitar chords', '# Guitar chords\n\nG, C and D make a simple song. Press the strings close to the fret.'],
+  ['Moon facts', '# Moon facts\n\nThe moon orbits the earth about every 27 days.'],
+  ['Pasta night', '# Pasta night\n\nSalt the water well. Cook until just firm. Keep a cup of pasta water.'],
+  ['Study habits', '# Study habits\n\nWork in 25 minute blocks. Rest five minutes between blocks.'],
+  ['Rocket model', '# Rocket model\n\nUse a light nose cone and test fins on a tilted table.'],
+  ['Origami crane', '# Origami crane\n\nStart with a square sheet and make a bird base fold.'],
+  ['Plant watering', '# Plant watering\n\nFerns like damp soil. Cacti prefer dry soil.'],
+  ['Chemistry set', '# Chemistry set\n\nAlways wear goggles. Mix baking soda and vinegar outdoors.'],
+  ['Book list', '# Book list\n\nRead one chapter before bed. Note one line you liked.'],
+  ['Photo tips', '# Photo tips\n\nShoot near a window. Keep the horizon level.'],
+  ['Running plan', '# Running plan\n\nRun three days a week. Add ten percent distance each week.'],
+  ['Map reading', '# Map reading\n\nContour lines close together mean a steep slope.'],
+  ['Tea guide', '# Tea guide\n\nGreen tea likes cooler water than black tea.'],
+  ['Telescope notes', '# Telescope notes\n\nStart with the moon and bright planets. Let the tube cool outside first.'],
+]
+const files = topics.map(([title, text]) => ({ name: `${title.toLowerCase().replace(/\s+/g, '-')}.md`, text }))
+
+async fn freshVault() {
+  await closeVault()
+  values.clear()
+  await createVault('2468')
+  assert.equal(await openVault('2468'), true)
+  B.clearBrain()
+}
+const fakeLocalWorker = (reply: string) => {
+  const requests: any[] = []
+  const w: any = {
+    onmessage: null,
+    requests,
+    terminated: false,
+    postMessage(r: any) {
+      requests.push(r)
+      if r.type == 'generate' {
+        queueMicrotask(() => w.onmessage?.({ data: { type: 'done', id: r.id, text: reply } }))
+      }
+    },
+    terminate() { w.terminated = true },
+  }
+  return w
+}
+
+test('import accepts Markdown and text, rejects other files, and re-importing a file replaces it', async () => {
+  await freshVault()
+  const r = B.addSources([...files, { name: 'photo.png', text: 'x' }, { name: 'empty.md', text: '   ' }])
+  assert.equal(r.added, 20)
+  assert.equal(r.skipped.length, 2)
+  assert.equal(B.brainStore.get().sources.length, 20)
+  assert.equal(B.brainStore.get().sources.find(s => s.fileName == 'html-basics.md')?.title, 'HTML basics')
+  B.addSources([{ name: 'HTML-basics.md', text: '# HTML basics\n\nChanged.' }])
+  assert.equal(B.brainStore.get().sources.length, 20)
+  assert.match(B.brainStore.get().sources.find(s => s.fileName.toLowerCase() == 'html-basics.md')!.text, /Changed/)
+  assert.equal(B.addSources([{ name: 'big.txt', text: 'a'.repeat(B.MAX_SOURCE_CHARS + 1) }]).added, 0)
+})
+
+test('export gives the same knowledge back: single file and whole-library bundle round-trip', async () => {
+  await freshVault()
+  B.addSources(files)
+  const one = B.exportSourceFile(B.brainStore.get().sources.find(s => s.title == 'Sourdough')!.id)!
+  assert.equal(one.fileName, 'sourdough.md')
+  assert.match(one.text, /Feed the starter/)
+  const bundle = B.exportBundle()
+  const before = B.brainStore.get().sources.map(s => [s.title, s.fileName, s.text.trim()]).sort()
+  B.clearBrain()
+  assert.equal(B.brainStore.get().sources.length, 0)
+  const back = B.addSources(B.splitBundle('veynor-second-brain.md', bundle))
+  assert.equal(back.added, 20)
+  assert.deepEqual(B.brainStore.get().sources.map(s => [s.title, s.fileName, s.text.trim()]).sort(), before)
+  assert.deepEqual(B.splitBundle('plain.md', '# Just one\n\nbody'), [{ name: 'plain.md', text: '# Just one\n\nbody' }])
+})
+
+test('knowledge is encrypted in the vault, hidden while locked, restored on unlock, and never exported for sync', async () => {
+  await freshVault()
+  B.addSources(files)
+  // The vault encrypts and writes asynchronously; wait for the blob to land.
+  for (let i = 0; i < 100 and not values.has('veynor-vault:data:system.secondbrain'); i++) { await new Promise(r => setTimeout(r, 20)) }
+  const stored = values.get('veynor-vault:data:system.secondbrain')
+  assert.ok(stored, 'written to the vault blob')
+  assert.ok(not stored!.includes(MARKER) and not stored!.includes('Garden plan'), 'ciphertext only')
+  for [key, value] in values { assert.ok(not value.includes(MARKER), `no plaintext in ${key}`) }
+  assert.deepEqual(Object.keys(exportVaultData() ?? {}).filter(k => k.includes('secondbrain')), [], 'Home Cloud Sync export leaves it out')
+  await closeVault()
+  assert.equal(B.brainStore.get().sources.length, 0, 'locked: nothing in memory')
+  assert.equal(B.addSources([files[0]]).added, 0, 'locked: cannot add')
+  assert.deepEqual(B.retrieve(B.brainStore.get().sources, 'declare a div'), [])
+  assert.equal(await openVault('2468'), true)
+  assert.equal(B.brainStore.get().sources.length, 20, 'unlocked: restored')
+  assert.equal(secureStorageFor('system.secondbrain').get<unknown[]>('sources', []).length, 20)
+})
+
+test('retrieval finds the right passage and cites title and location; "How do I declare a div?" hits the HTML note', async () => {
+  await freshVault()
+  B.addSources(files)
+  const hits = B.retrieve(B.brainStore.get().sources, 'How do I declare a div?')
+  assert.ok(hits.length >= 1)
+  assert.equal(hits[0].title, 'HTML basics')
+  assert.match(hits[0].text, /<div>Hello<\/div>/)
+  assert.match(hits[0].location, /^.+ \(lines? \d+(-\d+)?\)$/)
+  assert.ok(hits.every(h => h.sourceId && h.title && h.location))
+  const compost = B.retrieve(B.brainStore.get().sources, 'when should I turn the compost heap')
+  assert.equal(compost[0].title, 'Garden plan')
+  assert.match(compost[0].location, /^Compost \(lines? \d+/)
+  assert.ok(B.retrieve(B.brainStore.get().sources, 'declare div', 2).length <= 2)
+})
+
+test('a question the notes do not cover returns nothing, and the model is not asked', async () => {
+  await freshVault()
+  B.addSources(files)
+  assert.deepEqual(B.retrieve(B.brainStore.get().sources, 'What is the capital of Atlantis?'), [])
+  assert.deepEqual(B.retrieve(B.brainStore.get().sources, 'how do i'), [], 'only filler words')
+  const w = fakeLocalWorker('should never be used')
+  L.useWorkerFactory(() => w)
+  const result = await B.askSecondBrain('What is the capital of Atlantis?')
+  assert.equal(result.status, 'no-match')
+  assert.equal(result.answer, null)
+  assert.deepEqual(result.passages, [])
+  assert.match(result.message, /Nothing in your Second Brain matches/)
+  assert.equal(w.requests.length, 0)
+})
+
+test('an answer comes from the on-device model with the numbered passages as its only sources, shown beside the answer', async () => {
+  await freshVault()
+  B.addSources(files)
+  const w = fakeLocalWorker('Write an opening tag, your content, then a closing tag [1].\n/run open notes')
+  L.useWorkerFactory(() => w)
+  const result = await B.askSecondBrain('How do I declare a div?')
+  assert.equal(result.status, 'answered')
+  assert.equal(result.answer, 'Write an opening tag, your content, then a closing tag [1].', '/run lines are dropped')
+  assert.equal(result.passages[0].title, 'HTML basics')
+  assert.equal(w.requests.length, 1)
+  const system = w.requests[0].messages[0].content as string
+  assert.match(system, /Answer ONLY from the numbered sources/)
+  assert.match(system, /\[1\] HTML basics - /)
+  assert.match(system, /<div>Hello<\/div>/)
+  assert.equal(w.requests[0].messages[1].content, 'How do I declare a div?')
+  assert.ok(B.buildContext(Array.from({ length: 4 }, (_, i) => ({ sourceId: 's', title: 't', location: `l${i}`, text: 'x'.repeat(5000), score: 1 }))).length < 3000, 'context is capped')
+})
+
+test('if the local model cannot answer, the passages are shown and there is no online fallback', async () => {
+  await freshVault()
+  B.addSources(files)
+  const calls: string[] = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (async (...args: unknown[]) => { calls.push(String(args[0])); throw new Error('network must not be used') }) as typeof fetch
+  try {
+    const bad: any = { onmessage: null, postMessage(r: any) { if r.type == 'generate' { queueMicrotask(() => bad.onmessage?.({ data: { type: 'error', id: r.id, message: 'Model files could not be loaded.' } })) } }, terminate() {} }
+    L.useWorkerFactory(() => bad)
+    const result = await B.askSecondBrain('How do I declare a div?')
+    assert.equal(result.status, 'unavailable')
+    assert.equal(result.answer, null)
+    assert.equal(result.passages[0].title, 'HTML basics')
+    assert.match(result.message, /AI answer is unavailable/)
+    assert.match(result.message, /Nothing was sent online/)
+    const throwing = await B.askSecondBrain('How do I declare a div?', { ask: async () => { throw new Error('offline') } })
+    assert.equal(throwing.status, 'unavailable')
+    assert.deepEqual(calls, [], 'fetch was never called')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('the Second Brain answer path never touches the network, the Assistant or the backend', async () => {
+  await freshVault()
+  B.addSources(files)
+  const seen: string[] = []
+  const realFetch = globalThis.fetch
+  const realBeacon = (globalThis.navigator as any)?.sendBeacon
+  globalThis.fetch = (async (...a: unknown[]) => { seen.push(`fetch ${String(a[0])}`); throw new Error('no') }) as typeof fetch
+  if globalThis.navigator { (globalThis.navigator as any).sendBeacon = (...a: unknown[]) => { seen.push(`beacon ${String(a[0])}`); return false } }
+  try {
+    L.useWorkerFactory(() => fakeLocalWorker('Use <div> tags [1].'))
+    const result = await B.askSecondBrain('How do I declare a div?')
+    assert.equal(result.status, 'answered')
+    await B.askSecondBrain('Atlantis capital')
+    assert.deepEqual(seen, [])
+  } finally {
+    globalThis.fetch = realFetch
+    if globalThis.navigator and realBeacon { (globalThis.navigator as any).sendBeacon = realBeacon }
+  }
+  const forbidden = /fetch\(|nightFetch|nightCloud|nightBackend|from '\.\/assistant'|from '\.\.\/kernel\/assistant'|analytics|XMLHttpRequest|sendBeacon|WebSocket|EventSource|https?:\/\//
+  for file in ['src/kernel/secondBrain.vey', 'src/apps/SecondBrain.vey', 'src/apps/SecondBrainLibrary.vey', 'src/apps/SecondBrainAsk.vey'] {
+    assert.doesNotMatch(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'), forbidden, `${file} has no network or backend code`)
+  }
+})
+
+test('Second Brain content is not in the global search catalog, and search code does not read its store', async () => {
+  await freshVault()
+  B.addSources(files)
+  const catalog = buildSearchCatalog({ unlocked: true, apps: [], notes: [], entries: [], tasks: [], reminders: [], files: [] })
+  assert.ok(not JSON.stringify(catalog).includes(MARKER))
+  for file in ['src/kernel/searchCatalog.vey', 'src/kernel/search.vey', 'src/shell/SmartSearch.vey'] {
+    assert.doesNotMatch(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'), /secondbrain|secondBrain|second-brain/i, `${file} does not index Second Brain`)
+  }
+})

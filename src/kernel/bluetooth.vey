@@ -1,0 +1,130 @@
+export interface BluetoothGatt {
+  connected: boolean
+  connect(): Promise<BluetoothGatt>
+  disconnect(): void
+  getPrimaryService(name: string): Promise<{ getCharacteristic(name: string): Promise<{ readValue(): Promise<DataView> }> }>
+}
+export interface BluetoothDeviceHandle extends EventTarget {
+  id: string
+  name?: string
+  gatt?: BluetoothGatt
+  forget?: () => Promise<void>
+}
+export interface BluetoothAdapter extends EventTarget {
+  requestDevice(options: { acceptAllDevices: boolean; optionalServices: string[] }): Promise<BluetoothDeviceHandle>
+  getDevices?: () => Promise<BluetoothDeviceHandle[]>
+  getAvailability?: () => Promise<boolean>
+}
+export interface BluetoothDeviceInfo { id: string; name: string; connected: boolean; busy: boolean; battery: number | null; canForget: boolean }
+export interface BluetoothState { supported: boolean; available: boolean | null; choosing: boolean; error: string; devices: BluetoothDeviceInfo[] }
+export const browserBluetooth = (): BluetoothAdapter | undefined => typeof navigator == 'undefined' ? undefined : (navigator as Navigator & { bluetooth?: BluetoothAdapter }).bluetooth
+const errorText = (error: unknown) => error instanceof Error ? error.message : 'Bluetooth could not complete the request.'
+
+export fn createBluetoothController(adapter?: BluetoothAdapter) {
+  const devices = new Map<string, BluetoothDeviceHandle>()
+  const listeners = new Map<string, EventListener>()
+  const pending = new Set<string>()
+  const batteries = new Map<string, number>()
+  const subscribers = new Set<() => void>()
+  let disposed = false
+  let refreshGeneration = 0
+  let state: BluetoothState = { supported: !!adapter, available: null, choosing: false, error: '', devices: [] }
+  const publish = (patch: Partial<BluetoothState> = {}) => {
+    if disposed { return }
+    state = { ...state, ...patch, devices: [...devices.values()].map(device => ({ id: device.id, name: device.name || 'Unnamed device', connected: !!device.gatt?.connected, busy: pending.has(device.id), battery: device.gatt?.connected ? batteries.get(device.id) ?? null : null, canForget: !!device.forget })) }
+    for listener in subscribers { listener() }
+  }
+  const add = (device: BluetoothDeviceHandle) => {
+    if devices.has(device.id) { return }
+    devices.set(device.id, device)
+    const listener = () => { batteries.delete(device.id); publish() }
+    listeners.set(device.id, listener)
+    device.addEventListener('gattserverdisconnected', listener)
+  }
+  const availabilityChanged = () => { void refresh() }
+  async fn refresh() {
+    if !adapter || disposed { return }
+    const generation = ++refreshGeneration
+    try {
+      const available = adapter.getAvailability ? await adapter.getAvailability() : null
+      const granted = adapter.getDevices ? await adapter.getDevices() : []
+      if disposed || generation != refreshGeneration { return }
+      for device in granted { add(device) }
+      publish({ available })
+    } catch (error) { publish({ error: errorText(error) }) }
+  }
+  async fn connect(id: string) {
+    const device = devices.get(id)
+    if !device || pending.has(id) || disposed { return }
+    pending.add(id)
+    publish({ error: '' })
+    try {
+      if !device.gatt { throw new Error('This device does not expose a compatible Bluetooth Low Energy connection.') }
+      const server = await device.gatt.connect()
+      if disposed { server.disconnect(); return }
+      publish()
+      // Battery service is optional; devices without it still connect normally.
+      try {
+        const service = await server.getPrimaryService('battery_service')
+        const characteristic = await service.getCharacteristic('battery_level')
+        const value = await characteristic.readValue()
+        if !disposed && server.connected && value.byteLength > 0 && value.getUint8(0) <= 100 { batteries.set(id, value.getUint8(0)) }
+      } catch { /* No battery service or permission. */ }
+    } catch (error) { publish({ error: errorText(error) }) }
+    finally { pending.delete(id); publish() }
+  }
+  async fn choose() {
+    if !adapter || state.choosing || disposed { return }
+    refreshGeneration++
+    publish({ choosing: true, error: '' })
+    try {
+      // No await before requestDevice: retain the button's user activation.
+      const device = await adapter.requestDevice({ acceptAllDevices: true, optionalServices: ['battery_service'] })
+      if disposed { return }
+      add(device)
+      publish()
+      await connect(device.id)
+    } catch (error) {
+      if !(error instanceof Error && error.name == 'NotFoundError') { publish({ error: errorText(error) }) }
+    } finally { publish({ choosing: false }) }
+  }
+  fn disconnect(id: string) {
+    if pending.has(id) { return }
+    devices.get(id)?.gatt?.disconnect()
+    batteries.delete(id)
+    publish()
+  }
+  async fn forget(id: string) {
+    const device = devices.get(id)
+    if !device?.forget || pending.has(id) || disposed { return }
+    refreshGeneration++
+    pending.add(id)
+    publish({ error: '' })
+    try {
+      await device.forget()
+      device.gatt?.disconnect()
+      const listener = listeners.get(id)
+      if listener { device.removeEventListener('gattserverdisconnected', listener) }
+      listeners.delete(id)
+      devices.delete(id)
+      batteries.delete(id)
+    } catch (error) { publish({ error: errorText(error) }) }
+    finally { pending.delete(id); publish() }
+  }
+  adapter?.addEventListener('availabilitychanged', availabilityChanged)
+  return {
+    getSnapshot: () => state,
+    subscribe: (listener: () => void) => { subscribers.add(listener); return () => { subscribers.delete(listener) } },
+    refresh, choose, connect, disconnect, forget,
+    dispose: () => {
+      disposed = true
+      adapter?.removeEventListener('availabilitychanged', availabilityChanged)
+      for device in devices.values() {
+        const listener = listeners.get(device.id)
+        if listener { device.removeEventListener('gattserverdisconnected', listener) }
+        device.gatt?.disconnect()
+      }
+      subscribers.clear()
+    },
+  }
+}

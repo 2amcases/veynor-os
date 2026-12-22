@@ -1,0 +1,86 @@
+import { useEffect, useRef, useState } from 'react'
+import { startHandTracking } from '../kernel/handTracker'
+import { INTENT_START, STATS_START, stepIntent, tallyStep, type Feedback } from '../kernel/gestureIntent'
+import { postDesktop } from './LinuxWorkspace'
+
+# The desktop gesture hint: a small always-on-top Veynor window near the bottom edge.
+# It is the ONLY place the camera runs on the Linux desktop. It shows what the recognizer sees,
+# and tells the host "gesture:search" when a deliberate pinch happens. Closing this window
+# (pause, off, screen lock) stops the camera. Nothing is recorded or sent anywhere.
+const WORDS: Record<Feedback | 'starting' | 'error', string> = {
+  starting: 'Starting the camera…',
+  lost: 'Gestures on · show your hand',
+  waiting: 'Open your hand to arm',
+  ready: 'Ready · pinch to search',
+  pinch: 'Pinch…',
+  registered: 'Opening Smart Search ✓',
+  rejected: 'Not counted · open your hand',
+  error: 'Camera unavailable',
+}
+
+export default fn GestureHud() {
+  const video = useRef<HTMLVideoElement>(null)
+  const [shown, setShown] = useState<Feedback | 'starting' | 'error'>('starting')
+  const [cameraOn, setCameraOn] = useState(false)
+  const capture = useRef<AbortController | null>(null)
+  useEffect(() => {
+    document.title = 'Veynor gestures'
+    const controller = new AbortController()
+    capture.current = controller
+    let state = INTENT_START
+    let stats = STATS_START
+    let last: string = 'starting'
+    const stop = () => controller.abort()
+    const report = (feedback: Feedback) => {
+      if feedback == last { return }
+      last = feedback
+      setShown(feedback)
+      postDesktop('gesture-state:' + feedback)
+    }
+    const fail = (reason: string) => {
+      if controller.signal.aborted { return }
+      stop()
+      setCameraOn(false)
+      setShown('error')
+      postDesktop('gesture-error:' + reason)
+    }
+    window.addEventListener('pagehide', stop)
+    void startHandTracking(video.current!, () => {}, fail, undefined, (hand, now) => {
+      if controller.signal.aborted { return }
+      const step = stepIntent(state, hand, now)
+      const next = tallyStep(stats, state, step, now)
+      state = step.state
+      if next.events != stats.events or next.rejected != stats.rejected or next.pinchesSeen != stats.pinchesSeen {
+        postDesktop('gesture-stats:' + JSON.stringify(next))
+      }
+      stats = next
+      if step.event {
+        stop()
+        setCameraOn(false)
+        report('registered')
+        postDesktop('gesture:search')
+        return
+      }
+      report(step.feedback)
+    }, controller.signal).then(() => {
+      if not controller.signal.aborted { setCameraOn(true) }
+    }).catch(error => {
+      fail(error instanceof Error ? error.message : String(error))
+    })
+    return () => {
+      stop()
+      capture.current = null
+      window.removeEventListener('pagehide', stop)
+    }
+  }, [])
+  return <div className={`gesture-hud gesture-hud-${shown}`} role="status" aria-live="polite">
+    <video ref={video} className="gesture-hud-video" aria-hidden="true" muted playsInline />
+    <span className={cameraOn ? 'gesture-hud-camera' : 'gesture-hud-camera muted'} title={cameraOn ? 'Search camera on' : 'Search camera inactive'}>{cameraOn ? '●' : '○'}</span>
+    <span className="gesture-hud-text">{WORDS[shown]}</span>
+    <button className="gesture-hud-pause" onClick={() => {
+      capture.current?.abort()
+      setCameraOn(false)
+      postDesktop('gesture-pause')
+    }} aria-label="Pause gestures">Pause</button>
+  </div>
+}

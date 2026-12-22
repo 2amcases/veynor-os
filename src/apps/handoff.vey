@@ -1,0 +1,5 @@
+import { createStore } from '../kernel/store'
+
+# Lets the Assistant pre-fill a call or a text. The Phone and Messages apps
+# pick these up when they open; the user still has to tap Call or Send.
+export const handoff = createStore<{ dial: string | null; compose: { to: string; body: string } | null; }>({ dial: null, compose: null })

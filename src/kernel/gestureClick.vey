@@ -1,0 +1,47 @@
+# Turns a gesture click into a real click on whatever is under the blue cursor. Pure and small so it can be tested with a fake page.
+import type { Point } from './gestures'
+
+# A fingertip is rarely seen right at the edge of the camera picture (the hand is cut off or lost there), which left
+# strips along the screen edges the cursor could never reach. So the usable middle of the picture is stretched over the
+# whole screen: the outer REACH_MARGIN of the picture on every side is spare. 0.1 means 10 percent each side.
+export const REACH_MARGIN = 0.1
+const stretch = (v: number): number => Math.min(Math.max((v - REACH_MARGIN) / (1 - 2 * REACH_MARGIN), 0), 1)
+
+# Cursor values run 0 to 1 across the camera picture (already mirrored); this gives the pixel position on the screen.
+export fn toViewport(cursor: Point, width: number, height: number): { x: number; y: number } {
+  return { x: stretch(cursor.x) * (width - 1), y: stretch(cursor.y) * (height - 1) }
+}
+
+# The slice of the page this needs. A real `document` fits it, and tests pass a fake.
+export interface ClickTarget { dispatchEvent: (event: Event) => boolean; focus?: () => void }
+export interface ClickPage { elementFromPoint: (x: number, y: number) => ClickTarget | null }
+
+export const MOUSE_STEPS = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'] as const
+
+# Sends the same events a mouse would: down, up, click. Returns false if nothing is under the point.
+# Needs `makeEvent` only because tests have no real Event classes.
+export fn injectClick(page: ClickPage, x: number, y: number, makeEvent: (type: string, x: number, y: number) => Event): boolean {
+  const target = page.elementFromPoint(x, y)
+  if not target { return false }
+  for (const type of MOUSE_STEPS) { target.dispatchEvent(makeEvent(type, x, y)) }
+  target.focus?.()
+  return true
+}
+
+export const DOWN_STEPS = ['pointerdown', 'mousedown'] as const
+export const MOVE_STEPS = ['pointermove', 'mousemove'] as const
+export const UP_STEPS = ['pointerup', 'mouseup'] as const
+
+# Finds what is under the point, for a drag that will press, move and release on that one element.
+export fn elementAt(page: ClickPage, x: number, y: number): ClickTarget | null { return page.elementFromPoint(x, y) }
+
+# Sends a group of steps to one element. A drag keeps talking to the element it pressed, wherever the cursor goes,
+# which is what a real mouse does once the pointer is captured.
+export fn sendSteps(target: ClickTarget, steps: readonly string[], x: number, y: number, makeEvent: (type: string, x: number, y: number) => Event) {
+  for (const type of steps) { target.dispatchEvent(makeEvent(type, x, y)) }
+}
+
+export fn browserEvent(type: string, x: number, y: number): Event {
+  const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0, buttons: type.endsWith('down') or type.endsWith('move') ? 1 : 0, view: window }
+  return type.startsWith('pointer') ? new PointerEvent(type, { ...init, pointerType: 'mouse', isPrimary: true }) : new MouseEvent(type, init)
+}

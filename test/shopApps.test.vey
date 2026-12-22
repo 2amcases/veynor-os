@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { MAX_CODE_BYTES, MAX_INSTALLED, REPORT_REASONS, applyStatus, checkShopStatus, goneSkus, importMap, installShopApp, installedShopApps, isSku, myThumbs, permissionFor, readBridgeMessage, safeFetchUrl, searchListings, sendReport, shopAppId, shouldCheckStatus, validShots, skuOfAppId, storageArgs, tintFor, uninstallShopApp, updatesFor, validateCode, validateListing } from '../src/kernel/shopApps'
+
+const memory = new Map<string, string>()
+let quota = Infinity
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  getItem(key: string) { return memory.get(key) ?? null },
+  setItem(key: string, value: string) { if value.length > quota { throw new Error('quota') } memory.set(key, value) },
+  removeItem(key: string) { memory.delete(key) },
+} })
+const listing = (n: number, extra = {}) => ({ sku: `VEY-ABCDEFGH2${n}`, name: `App ${n}`, description: 'Does a thing.', icon: '🚀', version: 1, uses: ['camera'], developer: 'Ada', ...extra })
+const code = (sku: string, version = 1) => ({ sku, version, entry: 'veyfile:main', modules: { 'veyfile:main': 'export const a = 1' }, runtime: 'export const print = console.log' })
+
+test('SKUs and app ids round-trip and nothing else is accepted', () => {
+  assert.equal(isSku('VEY-ABCDEFGH23'), true)
+  for bad in ['VEY-abcdefgh23', 'VEY-ABCDEFGH2', 'VEY-ABCDEFGH234', 'VEY-ABCDEFGHI0', 'x', '', 5, null] { assert.equal(isSku(bad), false, String(bad)) }
+  assert.equal(shopAppId('VEY-ABCDEFGH23'), 'shop-VEY-ABCDEFGH23')
+  assert.equal(skuOfAppId('shop-VEY-ABCDEFGH23'), 'VEY-ABCDEFGH23')
+  for bad in ['shop-nope', 'web-x', 'shop-', 'VEY-ABCDEFGH23'] { assert.equal(skuOfAppId(bad), null, bad) }
+})
+test('a listing from the server is trimmed, and anything odd is dropped rather than shown', () => {
+  const ok = validateListing({ ...listing(3), name: '  Spaced  ', uses: ['camera', 'evil', 'storage'], extra: 'x' })!
+  assert.equal(ok.name, 'Spaced'); assert.deepEqual(ok.uses, ['camera', 'storage'])
+  assert.equal(validateListing({ ...listing(3), developer: '' })!.developer, 'A Veynor developer')
+  assert.equal(validateListing({ ...listing(3), icon: '' })!.icon, '◉')
+  for bad in [null, 'x', {}, { ...listing(1), sku: 'nope' }, { ...listing(1), name: ' ' }, { ...listing(1), description: '' }, { ...listing(1), version: 0 }, { ...listing(1), version: 1.5 }] { assert.equal(validateListing(bad), null) }
+})
+test('downloaded code must be well-formed, for the right app, and small', () => {
+  assert.deepEqual(validateCode(code('VEY-ABCDEFGH23'), 'VEY-ABCDEFGH23')!.entry, 'veyfile:main')
+  assert.equal(validateCode(code('VEY-ABCDEFGH23'), 'VEY-ABCDEFGH24'), null, 'code for another app')
+  for bad in [null, 'x', { ...code('VEY-ABCDEFGH23'), entry: 'veyfile:missing' }, { ...code('VEY-ABCDEFGH23'), modules: { 'veyfile:main': 5 } }, { ...code('VEY-ABCDEFGH23'), modules: { '../evil': 'x', 'veyfile:main': 'x' } }, { ...code('VEY-ABCDEFGH23'), runtime: 5 }, { ...code('VEY-ABCDEFGH23'), version: 'x' }, { ...code('VEY-ABCDEFGH23'), modules: { 'veyfile:main': 'x'.repeat(MAX_CODE_BYTES) } }] { assert.equal(validateCode(bad, 'VEY-ABCDEFGH23'), null) }
+})
+test('installing keeps the app, replaces it on update, caps the count, and refuses honestly when the device is full', () => {
+  memory.clear(); quota = Infinity
+  const a = validateListing(listing(1))!
+  assert.deepEqual(installShopApp(a, code(a.sku)), { ok: true })
+  assert.equal(installedShopApps().length, 1)
+  assert.deepEqual(installShopApp({ ...a, version: 2 }, code(a.sku, 2)), { ok: true })
+  assert.equal(installedShopApps().length, 1, 'an update replaces the app'); assert.equal(installedShopApps()[0].version, 2)
+  for n in 2..MAX_INSTALLED + 1 { assert.equal(installShopApp(validateListing(listing(n))!, code(`VEY-ABCDEFGH2${n}`)).ok, true) }
+  const over = installShopApp(validateListing(listing(9))!, code('VEY-ABCDEFGH29'))
+  assert.equal(over.ok, false); assert.match(over.reason!, /up to 8/)
+  assert.equal(installShopApp({ ...a, version: 3 }, code(a.sku, 3)).ok, true, 'updating is allowed when full')
+  assert.equal(uninstallShopApp(a.sku), true); assert.equal(uninstallShopApp(a.sku), false)
+  memory.clear(); quota = 50
+  const full = installShopApp(a, code(a.sku))
+  assert.equal(full.ok, false); assert.match(full.reason!, /room/); assert.equal(installedShopApps().length, 0)
+  quota = Infinity
+})
+test('damaged stored apps are skipped, not trusted', () => {
+  memory.clear()
+  memory.set('veynor:system.shop-apps:apps', JSON.stringify([{ sku: 'bad' }, { ...listing(1), entry: 'veyfile:main', modules: { 'veyfile:main': 'x' }, runtime: 'y' }, 'junk', null]))
+  assert.deepEqual(installedShopApps().map(a => a.sku), ['VEY-ABCDEFGH21'])
+  memory.set('veynor:system.shop-apps:apps', '{"not":"a list"}'); assert.deepEqual(installedShopApps(), [])
+})
+test('updates are offered only when the shop has a newer version', () => {
+  assert.deepEqual(updatesFor([{ sku: 'a', version: 1 }, { sku: 'b', version: 2 }, { sku: 'c', version: 1 }], [{ sku: 'a', version: 2 }, { sku: 'b', version: 2 }]), ['a'])
+  assert.deepEqual(updatesFor([], [{ sku: 'a', version: 2 }]), [])
+})
+test('the bridge reads only known messages, and every call maps to one permission', () => {
+  assert.equal(permissionFor('camera.snapshot'), 'camera'); assert.equal(permissionFor('storage.set'), 'storage'); assert.equal(permissionFor('network.fetch'), 'network')
+  for bad in ['__proto__', 'constructor', 'toString', '', 5, null] { assert.equal(permissionFor(bad), null, String(bad)) }
+  assert.deepEqual(readBridgeMessage({ type: 'call', id: 2, kind: 'camera.snapshot' }), { type: 'call', id: 2, kind: 'camera.snapshot', arg: undefined })
+  assert.equal((readBridgeMessage({ type: 'log', level: 'x', text: 'y'.repeat(5000) }) as any).text.length, 2000)
+  for bad in [null, 'x', [], {}, { type: 'evil' }, { type: 'call', id: 'x', kind: 'a' }, { type: 'call', id: 1, kind: 'k'.repeat(41) }, { type: 'log' }] { assert.equal(readBridgeMessage(bad), null) }
+})
+test('the frame can fetch only public https, and store only short text', () => {
+  assert.equal(safeFetchUrl('https://api.example.com/x'), 'https://api.example.com/x')
+  for bad in ['http://example.com', 'https://localhost', 'https://192.168.1.1', 'https://127.0.0.1', 'https://u:p@example.com', 'file:///x', 5] { assert.equal(safeFetchUrl(bad), null, String(bad)) }
+  assert.deepEqual(storageArgs('storage.get', 'k'), { key: 'k' })
+  assert.deepEqual(storageArgs('storage.set', ['k', 5]), { key: 'k', value: '5' })
+  for bad in [['', 'x'], [5, 'x'], ['k', 'v'.repeat(10_001)], null, 'x'] { assert.equal(storageArgs('storage.set', bad), null) }
+})
+test('the import map gives the frame everything as data, so it needs no network to start', () => {
+  const map = importMap(code('VEY-ABCDEFGH23'))
+  assert.deepEqual(Object.keys(map).sort(), ['veyfile:main', 'vey/runtime'].sort())
+  for value in Object.values(map) { assert.match(value, /^data:text\/javascript;base64,/) }
+  assert.equal(Buffer.from(map['veyfile:main'].split(',')[1], 'base64').toString(), 'export const a = 1')
+})
+test('every app keeps the same two-colour tile', () => {
+  assert.deepEqual(tintFor('VEY-ABCDEFGH23'), tintFor('VEY-ABCDEFGH23'))
+  for color in tintFor('VEY-ZZZZZZZZZZ') { assert.match(color, /^#[0-9a-f]{6}$/) }
+  assert.notDeepEqual(tintFor('VEY-ABCDEFGH23'), tintFor('VEY-ABCDEFGH24'))
+})
+
+test('search finds an app when every word typed appears in its name or description', () => {
+  const list = [{ name: 'Pep Talk', description: 'A daily boost.' }, { name: 'Maze', description: 'Find your way out of the pep maze' }, { name: 'Notes', description: 'Write small notes' }]
+  assert.equal(searchListings(list, '').length, 3); assert.equal(searchListings(list, '   ').length, 3)
+  assert.deepEqual(searchListings(list, 'pep').map(a => a.name), ['Pep Talk', 'Maze'], 'name or description, any case')
+  assert.deepEqual(searchListings(list, 'PEP maze').map(a => a.name), ['Maze'], 'every word must match')
+  assert.deepEqual(searchListings(list, 'zzz'), [])
+})
+test('a listing carries its counts and developer handle, and anything odd is dropped', () => {
+  const ok = validateListing({ ...listing(1), developer_handle: 'abcdefgh', installs: 12, up: 9, down: 2, shots: 2 })!
+  assert.equal(ok.developerHandle, 'abcdefgh'); assert.equal(ok.installs, 12); assert.equal(ok.up, 9); assert.equal(ok.down, 2); assert.equal(ok.shots, 2)
+  const odd = validateListing({ ...listing(1), developer_handle: '../x', installs: -5, up: 'many', down: 1.5, shots: 99 })!
+  assert.equal(odd.developerHandle, null); assert.equal(odd.installs, 0); assert.equal(odd.up, 0); assert.equal(odd.down, 0); assert.equal(odd.shots, 3)
+  assert.equal(validateListing(listing(1))!.developerHandle, null, 'older listings without a handle still work')
+})
+test('only small JPEG pictures are ever shown as screenshots', () => {
+  const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ'
+  assert.deepEqual(validShots([jpeg, jpeg]), [jpeg, jpeg])
+  assert.equal(validShots([jpeg, jpeg, jpeg, jpeg, jpeg]).length, 3)
+  assert.deepEqual(validShots(['https://evil.example/a.jpg', 'data:image/png;base64,AAAA', 'data:image/jpeg;base64,<svg onload=1>', `data:image/jpeg;base64,${'A'.repeat(60_001)}`, 5, null, jpeg]), [jpeg])
+  assert.deepEqual(validShots('x'), []); assert.deepEqual(validShots(undefined), [])
+})
+test('your own thumbs are remembered per app and only ever up or down', () => {
+  memory.clear()
+  assert.deepEqual(myThumbs(), {})
+  memory.set('veynor:system.shop-apps:thumbs', JSON.stringify({ 'VEY-ABCDEFGH23': 1, 'VEY-ABCDEFGH24': -1, 'VEY-ABCDEFGH25': 5, nope: 1 }))
+  assert.deepEqual(myThumbs(), { 'VEY-ABCDEFGH23': 1, 'VEY-ABCDEFGH24': -1 })
+  memory.set('veynor:system.shop-apps:thumbs', '"junk"'); assert.deepEqual(myThumbs(), {})
+})
+
+test('an apps website link is only ever a Probro-hosted address', () => {
+  assert.equal(validateListing({ ...listing(1), website: 'https://pep-talk.probro.cc/' })!.website, 'https://pep-talk.probro.cc/')
+  assert.equal(validateListing({ ...listing(1), website: 'https://pep-talk.probro.cc' })!.website, 'https://pep-talk.probro.cc')
+  for bad in ['http://pep-talk.probro.cc/', 'https://evil.example/', 'https://pep.talk.probro.cc/', 'https://probro.cc/', 'https://x.probro.cc.evil.com/', 'javascript:alert(1)', 'https://u:p@pep-talk.probro.cc/', 'https://pep-talk.probro.cc/path', 5, null] { assert.equal(validateListing({ ...listing(1), website: bad })!.website, null, String(bad)) }
+  assert.equal(validateListing(listing(1))!.website, null)
+})
+
+test('a report is one of five reasons, and nothing else is ever sent', async () => {
+  assert.deepEqual(REPORT_REASONS.map(r => r.id), ['harmful', 'scam', 'broken', 'copy', 'other'])
+  const sent: string[] = []
+  ;(globalThis as any).fetch = async (url: string, init: any) => { sent.push(`${url}|${init?.body}`); return { ok: true, json: async () => ({ ok: true }) } }
+  assert.equal(await sendReport('VEY-ABCDEFGH23', 'scam'), true)
+  assert.match(sent[0], /\/shop\/VEY-ABCDEFGH23\/report\|/); assert.match(sent[0], /"reason":"scam"/); assert.doesNotMatch(sent[0], /name|email|photo/i)
+  const before = sent.length
+  assert.equal(await sendReport('VEY-ABCDEFGH23', 'hate' as any), false); assert.equal(sent.length, before, 'an unknown reason is never sent')
+  ;(globalThis as any).fetch = async () => ({ ok: false, status: 403, json: async () => ({ error: 'Only a device that installed the app can report it.' }) })
+  assert.equal(await sendReport('VEY-ABCDEFGH23', 'broken'), false, 'a refusal is reported honestly')
+})
+test('only the shop saying gone adds an app to the list, only live clears it, and anything odd changes nothing', () => {
+  const A = 'VEY-ABCDEFGH23'; const B = 'VEY-ABCDEFGH24'
+  assert.deepEqual(applyStatus([], { [A]: 'gone', [B]: 'live' }), [A])
+  assert.deepEqual(applyStatus([A, B], { [A]: 'live' }), [B])
+  assert.deepEqual(applyStatus([A], { [A]: 'maybe', nope: 'gone', [B]: 5 }), [A], 'unknown states and codes are ignored')
+  for bad in [null, undefined, 'x', 5, []] { assert.deepEqual(applyStatus([A], bad), [A], String(bad)) }
+})
+test('the shop is asked again after six hours, and never more often', () => {
+  const now = 10 * 3_600_000
+  assert.equal(shouldCheckStatus(now, null), true); assert.equal(shouldCheckStatus(now, 'x'), true); assert.equal(shouldCheckStatus(now, NaN), true)
+  assert.equal(shouldCheckStatus(now, now - 3_600_000), false); assert.equal(shouldCheckStatus(now, now - 6 * 3_600_000), true)
+  assert.equal(shouldCheckStatus(now, now + 5000), true, 'a clock that went backwards is not trusted')
+})
+test('a taken-down app is marked gone, a network problem changes nothing, and it comes back if the shop lists it again', async () => {
+  memory.clear(); quota = Infinity
+  const a = validateListing(listing(1))!; const b = validateListing(listing(2))!
+  installShopApp(a, code(a.sku)); installShopApp(b, code(b.sku))
+  const calls: string[] = []
+  ;(globalThis as any).fetch = async (url: string) => { calls.push(url); return { ok: true, json: async () => ({ status: { [a.sku]: 'gone', [b.sku]: 'live' } }) } }
+  assert.deepEqual(await checkShopStatus(true), [a.sku], 'a is newly gone'); assert.deepEqual(goneSkus(), [a.sku])
+  assert.match(calls[0], /\/shop\/status\?skus=VEY-ABCDEFGH21,VEY-ABCDEFGH22/)
+  assert.deepEqual(await checkShopStatus(false), [], 'not asked again so soon'); assert.equal(calls.length, 1)
+  ;(globalThis as any).fetch = async () => { throw new Error('offline') }
+  assert.deepEqual(await checkShopStatus(true), []); assert.deepEqual(goneSkus(), [a.sku], 'offline never stops or restores an app')
+  ;(globalThis as any).fetch = async () => ({ ok: false, status: 503, json: async () => ({}) })
+  assert.deepEqual(await checkShopStatus(true), []); assert.deepEqual(goneSkus(), [a.sku], 'a server error changes nothing')
+  ;(globalThis as any).fetch = async () => ({ ok: true, json: async () => ({ status: { [a.sku]: 'live', [b.sku]: 'live' } }) })
+  await checkShopStatus(true); assert.deepEqual(goneSkus(), [], 'listed again, so it runs again')
+  uninstallShopApp(a.sku); ;(globalThis as any).fetch = async () => ({ ok: true, json: async () => ({ status: { [a.sku]: 'gone', [b.sku]: 'gone' } }) })
+  await checkShopStatus(true); assert.deepEqual(goneSkus(), [b.sku], 'an app that is not installed is never listed')
+  memory.set('veynor:system.shop-apps:gone', '{"junk":1}'); assert.deepEqual(goneSkus(), [])
+})
+
+test('a screenshot message from the frame is a small JPEG or nothing', () => {
+  assert.deepEqual(readBridgeMessage({ type: 'screenshot', image: 'data:image/jpeg;base64,/9j/4AAQ' }), { type: 'screenshot', image: 'data:image/jpeg;base64,/9j/4AAQ' })
+  for bad in [{ type: 'screenshot' }, { type: 'screenshot', image: 5 }, { type: 'screenshot', image: 'data:image/png;base64,AAAA' }, { type: 'screenshot', image: 'data:image/jpeg;base64,<x>' }, { type: 'screenshot', image: `data:image/jpeg;base64,${'A'.repeat(80_000)}` }, { type: 'screenshot', image: 'https://evil.example/a.jpg' }] { assert.deepEqual(readBridgeMessage(bad), { type: 'screenshot', error: 'No picture.' }, JSON.stringify(bad).slice(0, 60)) }
+})

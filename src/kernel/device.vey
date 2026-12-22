@@ -1,0 +1,36 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { formFactorFor } from './platform'
+
+# This device's identity in the Veynor ecosystem: a random id that never
+# leaves this device until account sign-in or opted-in cloud features, and
+# a name the user can change. Kept
+# per device and never synced, so each device stays distinguishable.
+const store = storageFor('system.device')
+const defaultName = () => {
+  const ff = typeof window == 'undefined' ? 'desktop' : formFactorFor(window.innerWidth)
+  return ff == 'phone' ? 'Veynor phone' : ff == 'tablet' ? 'Veynor tablet' : 'Veynor computer'
+}
+export const device = createStore<{ id: string; name: string }>({
+  id: (() => {
+    const saved = store.get<unknown>('id', null)
+    if typeof saved == 'string' and saved {
+      return saved
+    }
+    const id = crypto.randomUUID()
+    store.set('id', id)
+    return id
+  })(),
+  name: (() => {
+    const n = store.get<unknown>('name', null)
+    return typeof n == 'string' and n.trim() ? n.trim().slice(0, 40) : defaultName()
+  })(),
+})
+export fn setDeviceName(name: string) {
+  const clean = name.trim().slice(0, 40)
+  if not clean {
+    return
+  }
+  store.set('name', clean)
+  device.set({ name: clean })
+}

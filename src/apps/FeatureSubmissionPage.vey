@@ -1,0 +1,113 @@
+import { useEffect, useState, type FormEvent } from 'react'
+import { NIGHT_BACKEND_URL } from '../kernel/nightBackend'
+
+const CATEGORIES = [
+  { value: 'system', label: 'Veynor OS' },
+  { value: 'apps', label: 'Built-in apps' },
+  { value: 'sync', label: 'Accounts & sync' },
+  { value: 'privacy', label: 'Privacy & security' },
+  { value: 'accessibility', label: 'Accessibility' },
+  { value: 'other', label: 'Something else' },
+] as const
+
+export default fn FeatureSubmissionPage({ standalone = false }: { standalone?: boolean }) {
+  const [category, setCategory] = useState('system')
+  const [title, setTitle] = useState('')
+  const [details, setDetails] = useState('')
+  const [website, setWebsite] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [submitted, setSubmitted] = useState(false)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    const original = document.title
+    document.title = 'Suggest a feature · Veynor'
+    return () => { document.title = original }
+  }, [])
+
+  const share = async () => {
+    const basePath = new URL(import.meta.env.BASE_URL, window.location.origin).pathname
+    const appBase = basePath.endsWith('/') ? basePath : `${basePath}/`
+    const url = standalone ? new URL(window.location.pathname, window.location.origin).href : new URL(`${appBase}features`, window.location.origin).href
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      window.prompt('Copy the public Veynor feature page link:', url)
+    }
+  }
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      const response = await fetch(`${NIGHT_BACKEND_URL}/api/veynor/feature-submissions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ category, title, details, website }),
+        signal: AbortSignal.timeout(15_000),
+      })
+      const value = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(value?.error || 'Your suggestion could not be sent. Try again shortly.')
+      setSubmitted(true)
+      setTitle('')
+      setDetails('')
+      setWebsite('')
+    } catch (reason) {
+      setError(reason instanceof Error && reason.name == 'TimeoutError' ? 'The request took too long. Check your connection and try again.' : reason instanceof Error ? reason.message : 'Your suggestion could not be sent.')
+    } finally { setBusy(false) }
+  }
+
+  return (<main className="feature-public">
+    <header className="feature-public-nav">
+      <a className="feature-brand" href={standalone ? 'https://mambru.online/' : import.meta.env.BASE_URL} aria-label={standalone ? 'Mambru Inc home' : 'Veynor home'}><span className="feature-brand-mark" aria-hidden="true">V</span><span>Veynor<span className="feature-brand-os">OS</span></span></a>
+      <div className="feature-nav-actions"><span className="feature-public-badge"><i /> Public idea desk</span>{standalone ? <a className="feature-home-link" href="https://mambru.online/">Mambru Inc <span aria-hidden="true">↗</span></a> : <a className="feature-home-link" href={import.meta.env.BASE_URL}>Open Veynor <span aria-hidden="true">↗</span></a>}</div>
+    </header>
+
+    <div className="feature-public-layout">
+      <section className="feature-intro" aria-labelledby="feature-page-title">
+        <p className="feature-eyebrow"><span>01</span> COMMUNITY INPUT</p>
+        <h1 id="feature-page-title">What should<br />Veynor do <em>next?</em></h1>
+        <p className="feature-lede">Tell us what would make your day easier. A clear problem is the best starting point for a thoughtful feature.</p>
+        <div className="feature-promise-list">
+          <div><span className="feature-promise-icon" aria-hidden="true">↗</span><span><strong>No account needed</strong><small>Send an idea without signing in.</small></span></div>
+          <div><span className="feature-promise-icon" aria-hidden="true">◇</span><span><strong>Read by the Veynor team</strong><small>Suggestions go to a private review queue.</small></span></div>
+          <div><span className="feature-promise-icon" aria-hidden="true">⌁</span><span><strong>Ideas, not promises</strong><small>We review requests; we can’t promise a build or reply.</small></span></div>
+        </div>
+        <button className="feature-share" type="button" onClick={() => void share()}>{copied ? 'Link copied' : 'Share this page'} <span aria-hidden="true">↗</span></button>
+      </section>
+
+      <section className="feature-form-card" aria-labelledby="feature-form-title">
+        <div className="feature-form-heading"><div><span className="feature-card-kicker">THE IDEA BOX</span><h2 id="feature-form-title">Make a suggestion</h2></div><span className="feature-card-stamp" aria-hidden="true">V.</span></div>
+        {submitted ? <div className="feature-success" role="status" aria-live="polite">
+          <span className="feature-success-mark" aria-hidden="true">✓</span><h3>Idea received.</h3><p>Thanks for helping shape Veynor. Your suggestion is in the private review queue; it hasn’t been published or promised for a release.</p>
+          <button type="button" className="feature-submit-again" onClick={() => setSubmitted(false)}>Send another idea <span aria-hidden="true">↗</span></button>
+        </div> : <form onSubmit={submit}>
+          <label className="feature-field">Where does it belong?
+            <select value={category} onChange={event => setCategory(event.target.value)}>
+              {CATEGORIES.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+          </label>
+          <label className="feature-field">Give the idea a short name
+            <input value={title} onChange={event => setTitle(event.target.value)} name="title" autoComplete="off" maxLength={100} minLength={6} placeholder="e.g. Focus mode that follows my schedule" required />
+            <small>{title.length}/100 · 6 minimum</small>
+          </label>
+          <label className="feature-field">What problem would it solve?
+            <textarea value={details} onChange={event => setDetails(event.target.value)} name="details" maxLength={1500} minLength={30} rows={6} placeholder="Describe what you’re trying to do, what gets in the way, and what a better experience might look like." required />
+            <small>{details.length}/1500 · 30 minimum</small>
+          </label>
+          <label className="feature-trap" aria-hidden="true">Leave this field blank<input name="website" value={website} onChange={event => setWebsite(event.target.value)} tabIndex={-1} autoComplete="off" /></label>
+          <p className="feature-privacy-note">Please don’t include passwords or personal details. We store the idea text for team review; it is not shown publicly, and this form doesn’t ask for contact information.</p>
+          {error and <p className="feature-form-error" role="alert">{error}</p>}
+          <button className="feature-submit" type="submit" disabled={busy}>{busy ? 'Sending…' : 'Send suggestion'}<span aria-hidden="true">↗</span></button>
+          <p className="feature-form-footnote">Suggestions are reviewed by people. They may be declined, combined, or considered for a later release.</p>
+        </form>}
+      </section>
+    </div>
+    <footer className="feature-public-footer"><span>VEYNOR OS · COMMUNITY INPUT</span><span>Build carefully. Listen closely.</span></footer>
+  </main>)
+}

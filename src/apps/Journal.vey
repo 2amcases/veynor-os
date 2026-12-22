@@ -1,0 +1,11 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+export { journalStore, type JournalEntry } from './JournalEntries'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Written entries', component: lazy(() => import('./JournalEntries')) },
+  { id: 'voice-journal', label: 'Voice entries', component: lazy(() => import('./VoiceJournal')) },
+]
+export default fn Journal(props: AppProps) {
+  return <Workspace {...props} title="Journal" sections={sections} />
+}

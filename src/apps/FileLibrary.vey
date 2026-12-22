@@ -1,0 +1,48 @@
+import { useMemo, useRef, useState } from 'react'
+import { clearFiles, filesStore, importFiles, removeFile } from '../kernel/files'
+import { commands, type AppProps } from '../kernel/system'
+import { AppPage, Section } from './ui'
+import { fileKind } from '../kernel/fileFinder'
+import { Icon } from '../shell/icons'
+type Sort = 'name' | 'size' | 'date'
+const sizeLabel = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
+export default fn Files({ target }: AppProps) {
+  const files = filesStore.use(state => state.files)
+  const [search, setSearch] = useState({ value: '', target })
+  const query = search.target == target ? search.value : ''
+  const [sort, setSort] = useState<Sort>('name')
+  const input = useRef<HTMLInputElement>(null)
+  # A search destination remains visible even if a previous local filter hid it.
+  const visible = useMemo(() => files.filter(item => item.file.name.toLowerCase().includes(query.toLowerCase())).sort((a, b) => sort == 'size' ? b.file.size - a.file.size : sort == 'date' ? b.file.lastModified - a.file.lastModified : a.file.name.localeCompare(b.file.name)), [files, query, sort])
+  return <AppPage title="Files" reveal={target} actions={<><button className="btn ghost" onClick={() => commands.openApp('finder')}>Finder</button><button className="btn" onClick={() => input.current?.click()}>Import</button></>}>
+    <Section label="On this device"><label className="duplicate-drop file-drop">
+      <span className="unzip-glyph" aria-hidden="true"><Icon name="files" size={40} weight={1.5} /></span>
+      <strong>Choose files to browse</strong>
+      <span className="muted small">Your browser only grants access to files you select.</span>
+      <input ref={input} type="file" multiple onChange={event => {
+        if event.target.files?.length {
+          importFiles(event.target.files, { append: true })
+        }
+        event.target.value = ''
+      }} />
+    </label></Section>
+    {files.length > 0 and <Section label={`${visible.length} of ${files.length} files`}>
+      <div className="file-toolbar">
+        <input className="field" aria-label="Search files" placeholder="Search files" value={query} onChange={event => setSearch({ value: event.target.value, target })} />
+        <select value={sort} onChange={event => setSort(event.target.value as Sort)} aria-label="Sort files"><option value="name">Name</option><option value="size">Largest</option><option value="date">Newest</option></select>
+      </div>
+      <div className="list file-list">{visible.map(item => <div className="list-row file-row" key={item.id} data-search-id={item.id} tabIndex={-1}>
+        <div className="file-type">{item.file.type.split('/')[0]?.toUpperCase() or 'FILE'}</div>
+        <div className="file-main"><strong className="file-name">{item.file.name}</strong><span className="muted small">{sizeLabel(item.file.size)}· {item.file.type or 'Unknown type'}</span></div>
+        {fileKind(item.file) == 'photo' and <button className="btn ghost" onClick={() => commands.openApp('photos', { id: item.id })}>Photos</button>}
+        {/\.zip$/i.test(item.file.name) and <button className="btn ghost" onClick={() => commands.openApp('unzipper', { id: item.id })}>Extract</button>}
+        {/\.(md|markdown)$/i.test(item.file.name) and <button className="btn ghost" onClick={() => commands.openApp('markdown-pdf', { id: item.id })}>To PDF</button>}
+        <a className="btn ghost" href={item.url} download={item.file.name}>Download</a>
+        <button className="btn danger" aria-label={`Remove ${item.file.name} from view`} onClick={() => removeFile(item.id)}>Remove</button>
+      </div>)}</div>
+      {not visible.length and <p className="muted small">No matching files.</p>}
+      <button className="btn ghost" onClick={clearFiles}>Clear current view</button>
+    </Section>}
+    <p className="muted small file-note">Imported files are available until you lock or reload VeynorOS. Removing a file from this view leaves the original on your device.</p>
+  </AppPage>
+}

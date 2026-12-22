@@ -1,0 +1,258 @@
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { commands, hasPermission, registerApps, system } from './kernel/system'
+import { isSilenced, refreshFocus, startFocusAutoReply } from './kernel/focus'
+import { watchVpn } from './kernel/vpn'
+import { device, refreshDevice } from './kernel/quickControls'
+import { ensurePasscode } from './kernel/security'
+import { antiTheft } from './kernel/antiTheft'
+import { track } from './kernel/analytics'
+import { setBatteryInterval, useBattery, useFormFactor } from './kernel/platform'
+import { APPS } from './apps/registry'
+import { WALLPAPERS, LIGHT_WALLPAPERS } from './shell/wallpapers'
+import { accentTokens, resolveScheme, useDeviceDark } from './kernel/theme'
+import LockScreen from './shell/LockScreen'
+import PhoneShell from './shell/PhoneShell'
+import DesktopShell from './shell/DesktopShell'
+import { hasLinuxDesktop, isGestureHud, LinuxToolShell, useLinuxAutoUnlock } from './shell/LinuxWorkspace'
+import GestureHud from './shell/GestureHud'
+import { DevRunPrompt, HandoffBanner, MirrorBar, PermissionPrompt, Toast } from './shell/Chrome'
+import { syncDevLink } from './kernel/devLink'
+import { startDemoHandoff } from './kernel/demoHandoff'
+import { checkShopStatus } from './kernel/shopApps'
+import ClockAlerts from './shell/ClockAlerts'
+import ReminderAlerts from './shell/ReminderAlerts'
+import GestureOverlay from './shell/GestureOverlay'
+import { deviceShortcut, sheetControls } from './kernel/homeScreen'
+import ReactiveWallpaper, { MusicGlow } from './shell/ReactiveWallpaper'
+import { startMusicVisual } from './kernel/musicVisual'
+import { BootSplash, useBootDone } from './shell/Logo2AM'
+import { startAutomation } from './kernel/automation'
+import { startAntiSpy } from './kernel/antiSpy'
+import { startDriverChecks } from './kernel/drivers'
+import { startHomeCloud } from './kernel/homeCloud'
+import { startEcosystem } from './kernel/ecosystem'
+import { softwareUpdates, startSoftwareUpdates } from './kernel/softwareUpdates'
+import type { TuningProfile } from './kernel/system'
+registerApps(APPS)
+startAutomation()
+startAntiSpy()
+# The old App Garden kept its list of website shortcuts here. It is gone, so clear what it left behind.
+try { localStorage.removeItem('veynor:system.web-apps:installed') } catch {}
+void syncDevLink()
+startDemoHandoff()
+void checkShopStatus()
+startDriverChecks()
+startHomeCloud()
+startEcosystem()
+startSoftwareUpdates()
+const SmartSearch = lazy(() => import('./shell/SmartSearch'))
+export default fn App() {
+  const [ready, setReady] = useState(false)
+  const locked = system.use(s => s.locked)
+  useLinuxAutoUnlock(ready, locked)
+  const searchOpen = system.use(s => s.searchOpen)
+  const wallpaper = system.use(s => s.wallpaper)
+  const ff = useFormFactor()
+  const autoLock = system.use(s => s.autoLockMinutes)
+  const theftEnabled = antiTheft.use(s => s.enabled)
+  const theftIdleLockMinutes = antiTheft.use(s => s.idleLockMinutes)
+  const perf = system.use(s => s.perf)
+  const startupApps = system.use(s => s.startupApps)
+  const refreshRate = system.use(s => s.refreshRate)
+  const eink = system.use(s => s.eink)
+  const tuning = system.use(s => s.tuning)
+  const appearance = system.use(s => s.appearance)
+  const accent = system.use(s => s.accent)
+  const osUpdateAvailable = softwareUpdates.use(s => s.available)
+  const deviceDark = useDeviceDark()
+  const scheme = eink ? 'light' : resolveScheme(appearance, deviceDark)
+  const tokens = accentTokens(accent, scheme)
+  const wasLocked = useRef(true)
+  const calm = perf.lowPower or perf.reduceMotion or eink
+  const solid = perf.lowPower or perf.reduceTransparency or eink
+  const boot = useBootDone(ready, calm)
+  // The music wallpaper watches the player and its two switches; it does nothing until a switch is on and a song plays.
+  useEffect(() => { startMusicVisual() }, [])
+  useEffect(() => {
+    document.documentElement.style.colorScheme = scheme
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', scheme == 'light' ? '#f2f2f7' : '#050507')
+  }, [scheme])
+  useEffect(() => {
+    setBatteryInterval(perf.lowPower ? 120_000 : 30_000)
+  }, [perf.lowPower])
+
+  # #71 Performance limits: minimized apps close after the suspend time, and
+  # on a laptop the Battery saver profile can take over when the charger is
+  # unplugged (and hand back the previous profile when it's plugged in).
+  useEffect(() => {
+    if not tuning.suspendMinutes {
+      return
+    }
+    const timer = setInterval(() => commands.suspendIdleWindows(), 60_000)
+    return () => clearInterval(timer)
+  }, [tuning.suspendMinutes])
+  const battery = useBattery()
+  const autoProfile = useRef<TuningProfile | null>(null)
+  useEffect(() => {
+    if tuning.onBattery != 'battery' or not battery {
+      autoProfile.current = null
+      return
+    }
+    if not battery.charging and tuning.profile != 'battery' and autoProfile.current == null {
+      autoProfile.current = tuning.profile
+      commands.setTuningProfile('battery')
+      if not isSilenced('update') {
+        commands.toast('On battery: Battery saver profile')
+      }
+    } elif battery.charging and autoProfile.current != null {
+      const back = autoProfile.current
+      autoProfile.current = null
+      if system.get().tuning.profile == 'battery' {
+        commands.setTuningProfile(back == 'custom' ? 'balanced' : back)
+      }
+    }
+  }, [battery, tuning.onBattery, tuning.profile])
+  useEffect(() => {
+    # XFCE owns session startup. Opening a Veynor tool is independent of that session.
+    if not hasLinuxDesktop and wasLocked.current and not locked and startupApps.length {
+      # Give the shell one frame to mount before creating startup windows.
+      const timer = setTimeout(() => startupApps.forEach(appId => commands.openApp(appId)), 0)
+      wasLocked.current = locked
+      return () => clearTimeout(timer)
+    }
+    wasLocked.current = locked
+  }, [locked, startupApps])
+  useEffect(() => {
+    ensurePasscode().then(() => {
+      setReady(true)
+      track('launch')
+    })
+  }, [])
+  useEffect(() => {
+    if ready and not locked and osUpdateAvailable and not isSilenced('update') {
+      commands.toast('A Veynor OS update is ready', { label: 'Review', run: () => commands.openApp('settings', { id: 'Software update', tool: 'main' }) })
+    }
+  }, [ready, locked, osUpdateAvailable])
+  # Brightness: a soft dimmer over everything; a host with a real backlight is told as well. Read the host's switches once unlocked.
+  const dim = device.use(s => 1 - s.brightness)
+  useEffect(() => {
+    if not ready or locked {
+      return
+    }
+    void refreshDevice()
+  }, [ready, locked])
+  # VPN: show where the tunnel is, whichever screen is open (the host owns the tunnel).
+  useEffect(() => {
+    if not ready or locked {
+      return
+    }
+    return watchVpn()
+  }, [ready, locked])
+  # Focus: end itself on time, and (when auto-reply is on and Messages may use texts) answer saved contacts.
+  useEffect(() => {
+    if not ready or locked {
+      return
+    }
+    refreshFocus()
+    const stop = startFocusAutoReply(() => hasPermission('messages', 'sms'))
+    const timer = setInterval(() => refreshFocus(), 30_000)
+    return () => {
+      stop()
+      clearInterval(timer)
+    }
+  }, [ready, locked])
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if system.get().locked {
+        return
+      }
+      if (event.metaKey or event.ctrlKey) and event.key.toLowerCase() == 'k' {
+        event.preventDefault()
+        commands.toggleSearch()
+      }
+      # No home bar or side button on a computer: Alt+H goes home, Alt+L locks.
+      const action = deviceShortcut(event)
+      if action {
+        event.preventDefault()
+        if action == 'lock' { if not hasLinuxDesktop { sheetControls.closeControls(); commands.lock() } } else { commands.goHome() }
+      }
+      # #74 Quick tab closer: Alt+W closes the app in front, Alt+Shift+W everything, Alt+M the minimized ones.
+      if event.altKey and not event.ctrlKey and not event.metaKey and event.code == 'KeyW' {
+        event.preventDefault()
+        if event.shiftKey {
+          commands.closeAll()
+        } else {
+          const { focused } = system.get()
+          if focused {
+            commands.closeWindow(focused)
+          }
+        }
+      }
+      if event.altKey and not event.ctrlKey and not event.metaKey and event.code == 'KeyM' {
+        event.preventDefault()
+        commands.closeMinimized()
+      }
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [])
+
+  # Auto-lock: after the chosen idle time, or after the device has been
+  # hidden (screen off, app switched away) for more than 30 seconds.
+  useEffect(() => {
+    # On the Linux desktop the Linux login and screen locker do this job.
+    if locked or hasLinuxDesktop {
+      return
+    }
+    let idle: ReturnType<typeof setTimeout> | undefined
+    const arm = () => {
+      clearTimeout(idle)
+      const lockMinutes = theftEnabled ? theftIdleLockMinutes : autoLock
+      if lockMinutes > 0 {
+        idle = setTimeout(commands.lock, lockMinutes * 60_000)
+      }
+    }
+    let hiddenAt = 0
+    const onVisibility = () => {
+      if document.hidden {
+        hiddenAt = Date.now()
+        if theftEnabled {
+          commands.lock()
+        }
+      } elif hiddenAt and Date.now() - hiddenAt > 30_000 {
+        commands.lock()
+      } else {
+        arm()
+      }
+    }
+    const events = ['pointerdown', 'keydown', 'wheel'] as const
+    events.forEach(e => window.addEventListener(e, arm, { passive: true }))
+    document.addEventListener('visibilitychange', onVisibility)
+    arm()
+    return () => {
+      clearTimeout(idle)
+      events.forEach(e => window.removeEventListener(e, arm))
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [locked, autoLock, theftEnabled, theftIdleLockMinutes])
+  # The desktop gesture bar is its own tiny window: just the bar, no wallpaper, splash or lock screen.
+  if isGestureHud {
+    return <GestureHud />
+  }
+  return (<div className={`os${calm ? ' reduce-motion' : ''}${solid ? ' reduce-transparency' : ''}${eink ? ' eink' : scheme == 'light' ? ' scheme-light' : ''} refresh-${refreshRate}`} style={{ background: eink ? '#fff' : (scheme == 'light' ? LIGHT_WALLPAPERS : WALLPAPERS)[wallpaper], ...(eink ? {} : { '--accent': tokens.accent, '--accent-fill': tokens.fill, '--accent-2': tokens.fill }) } as CSSProperties}>
+    <ReactiveWallpaper />
+    <MusicGlow scope="wallpaper" />
+    {ready and (locked ? <LockScreen /> : hasLinuxDesktop ? <LinuxToolShell /> : ff == 'desktop' ? <DesktopShell /> : <PhoneShell formFactor={ff} />)}
+    <PermissionPrompt />
+    {ready and not locked and <DevRunPrompt />}
+    {ready and not locked and <MirrorBar />}
+    <Toast />
+    {ready and not locked and <GestureOverlay />}
+    {ready and not locked and <HandoffBanner />}
+    <ClockAlerts />
+    {ready and not locked and <ReminderAlerts />}
+    <div className="dimmer" style={{ opacity: dim }} aria-hidden="true" />
+    {not boot.done and <BootSplash leaving={boot.leaving} />}
+    {ready and not locked and searchOpen and <Suspense fallback={null}><SmartSearch /></Suspense>}
+  </div>)
+}

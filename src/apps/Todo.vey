@@ -1,0 +1,13 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Tasks & blocks', component: lazy(() => import('./Tasks')) },
+  { id: 'reminders', label: 'Reminders', component: lazy(() => import('./Reminders')) },
+  { id: 'clock', label: 'Clock & timers', component: lazy(() => import('./Clock')) },
+  { id: 'calculator', label: 'Calculator', component: lazy(() => import('./Calculator')) },
+  { id: 'automation', label: 'Routines', component: lazy(() => import('./Automation')) },
+]
+export default fn Planner(props: AppProps) {
+  return <Workspace {...props} title="Planner" sections={sections} />
+}

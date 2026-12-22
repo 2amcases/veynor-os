@@ -1,0 +1,112 @@
+import { handSize, pinchAmount, poseOf, PINCH_OFF, type Point } from './gestures'
+
+# Desktop gesture Phase 1: one small pinch opens Smart Search. Nothing else.
+# Trust first:
+#  - Resting, typing, waving or losing the hand does nothing.
+#  - After tracking comes back, or after any gesture, a neutral (open, still) hand must be held
+#    before the next pinch counts.
+#  - One pinch = one action. It fires when the pinch is released, and only if it was a deliberate
+#    tap: held at least MIN_HOLD and at most MAX_HOLD. Holding longer does nothing.
+#  - A moving hand (typing, waving) can't pinch.
+# Pure: the caller feeds hand points and the time; this returns the new state, an event, and
+# what to show.
+
+export type IntentPhase = 'lost' | 'waiting-neutral' | 'ready' | 'pinching' | 'cooldown'
+export type Feedback = 'lost' | 'waiting' | 'ready' | 'pinch' | 'registered' | 'rejected'
+# seenAt: last time a hand was seen. neutralSince: when the current neutral, still hand started
+# (0 = not neutral). wrist/wristAt: last wrist position. speed: smoothed wrist speed, hand sizes per second.
+export interface IntentState {
+  phase: IntentPhase;
+  seenAt: number;
+  neutralSince: number;
+  pinchStart: number;
+  cooldownUntil: number;
+  wrist: Point | null;
+  wristAt: number;
+  speed: number;
+}
+export interface IntentConfig { neutralMs: number; minHoldMs: number; maxHoldMs: number; cooldownMs: number; lostMs: number; maxSpeed: number; openGap: number }
+export const INTENT_CONFIG: IntentConfig = { neutralMs: 350, minHoldMs: 60, maxHoldMs: 650, cooldownMs: 700, lostMs: 300, maxSpeed: 1.6, openGap: PINCH_OFF * 1.4 }
+export const INTENT_START: IntentState = { phase: 'lost', seenAt: -Infinity, neutralSince: 0, pinchStart: 0, cooldownUntil: 0, wrist: null, wristAt: 0, speed: 0 }
+export interface IntentStep { state: IntentState; event: 'search' | null; feedback: Feedback }
+
+const FEEDBACK: Record<IntentPhase, Feedback> = { lost: 'lost', 'waiting-neutral': 'waiting', ready: 'ready', pinching: 'pinch', cooldown: 'registered' }
+
+export fn stepIntent(state: IntentState, hand: Point[] | null, now: number, config: IntentConfig = INTENT_CONFIG): IntentStep {
+  const done = (next: IntentState, event: 'search' | null = null, feedback?: Feedback): IntentStep => ({ state: next, event, feedback: feedback ?? FEEDBACK[next.phase] })
+  if not hand or hand.length < 21 or handSize(hand) < 0.02 {
+    # Brief dropouts are ignored. A real loss cancels everything and needs a neutral hand again.
+    if now - state.seenAt > config.lostMs {
+      return done({ ...state, phase: 'lost', neutralSince: 0, wrist: null, speed: 0 })
+    }
+    return done(state)
+  }
+  const size = handSize(hand)
+  const wrist = hand[0]
+  const dt = state.wrist ? Math.max(1, now - state.wristAt) / 1000 : 0
+  const instant = state.wrist and dt > 0 ? Math.hypot(wrist.x - state.wrist.x, wrist.y - state.wrist.y) / size / dt : 0
+  const speed = state.wrist ? state.speed * 0.6 + instant * 0.4 : 0
+  const pose = poseOf(hand, state.phase == 'pinching')
+  const still = speed <= config.maxSpeed
+  const open = pose != 'pinch' and pose != 'fist' and pinchAmount(hand) >= config.openGap
+  let next: IntentState = { ...state, seenAt: now, wrist, wristAt: now, speed }
+  const neutralNow = open and still
+  next.neutralSince = neutralNow ? (state.neutralSince or now) : 0
+
+  if state.phase == 'lost' or state.phase == 'waiting-neutral' {
+    if neutralNow and now - next.neutralSince >= config.neutralMs { return done({ ...next, phase: 'ready' }) }
+    return done({ ...next, phase: 'waiting-neutral' })
+  }
+  if state.phase == 'cooldown' {
+    if now >= state.cooldownUntil { return done({ ...next, phase: 'waiting-neutral', neutralSince: 0 }) }
+    return done(next)
+  }
+  if state.phase == 'ready' {
+    if pose == 'pinch' {
+      if not still { return done({ ...next, phase: 'waiting-neutral', neutralSince: 0 }, null, 'rejected') }
+      return done({ ...next, phase: 'pinching', pinchStart: now })
+    }
+    return done(next)
+  }
+  # pinching
+  const held = now - state.pinchStart
+  if not still or held > config.maxHoldMs {
+    # Moving while pinched, or holding: not a deliberate tap. Do nothing; start over from neutral.
+    return done({ ...next, phase: 'waiting-neutral', neutralSince: 0 }, null, 'rejected')
+  }
+  if pose != 'pinch' {
+    if held >= config.minHoldMs {
+      return done({ ...next, phase: 'cooldown', cooldownUntil: now + config.cooldownMs, neutralSince: 0 }, 'search', 'registered')
+    }
+    return done({ ...next, phase: 'waiting-neutral', neutralSince: 0 }, null, 'rejected')
+  }
+  return done(next)
+}
+
+# Counters for the accident and intent tests in Gesture Control.
+export interface IntentStats { events: number; rejected: number; pinchesSeen: number; lastDelayMs: number | null }
+export fn tallyStep(stats: IntentStats, previous: IntentState, step: IntentStep, now: number): IntentStats {
+  const next = { ...stats }
+  if step.event { next.events++; next.lastDelayMs = Math.round(now - previous.pinchStart) }
+  if step.feedback == 'rejected' { next.rejected++ }
+  if step.state.phase == 'pinching' and previous.phase != 'pinching' { next.pinchesSeen++ }
+  return next
+}
+export const STATS_START: IntentStats = { events: 0, rejected: 0, pinchesSeen: 0, lastDelayMs: null }
+
+const finite = (v: unknown, fallback: number) => typeof v == 'number' and Number.isFinite(v) ? v : fallback
+
+# The desktop host often sends stats: {}. Fill any missing or non-numeric field from the previous
+# counters, then from STATS_START, so the Test it card shows 0 instead of NaN.
+export fn mergeStats(base: IntentStats | null | undefined, incoming: unknown): IntentStats {
+  const b = base and typeof base == 'object' ? base : STATS_START
+  const r = incoming and typeof incoming == 'object' and not Array.isArray(incoming) ? incoming as Record<string, unknown> : {}
+  const pick = (key: 'events' | 'rejected' | 'pinchesSeen') => key in r ? finite(r[key], finite(b[key], 0)) : finite(b[key], 0)
+  const baseDelay = typeof b.lastDelayMs == 'number' and Number.isFinite(b.lastDelayMs) ? b.lastDelayMs : null
+  let lastDelayMs = baseDelay
+  if 'lastDelayMs' in r {
+    const d = r.lastDelayMs
+    lastDelayMs = typeof d == 'number' and Number.isFinite(d) ? d : null
+  }
+  return { events: pick('events'), rejected: pick('rejected'), pinchesSeen: pick('pinchesSeen'), lastDelayMs }
+}

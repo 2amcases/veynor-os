@@ -1,0 +1,69 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { platform } from './platform'
+
+# The switches and sliders in the control panel. Brightness and sound work in any browser (a soft dimmer over the OS, and a
+# master volume for the OS's own audio). Wi-Fi and Bluetooth can only be switched by a host that has them (the phone
+# build or the Linux image); a browser can only show their state. Nothing here pretends otherwise.
+export const MIN_BRIGHTNESS = 0.3
+export interface DeviceState { brightness: number; volume: number; muted: boolean; wifi: boolean | null; bluetooth: boolean | null }
+const saved = storageFor('system.device')
+const clamp = (value: unknown, low: number, high: number, fallback: number): number => typeof value == 'number' and Number.isFinite(value) ? Math.max(low, Math.min(high, value)) : fallback
+export const device = createStore<DeviceState>({
+  brightness: clamp(saved.get<number>('brightness', 1), MIN_BRIGHTNESS, 1, 1),
+  volume: clamp(saved.get<number>('volume', 1), 0, 1, 1),
+  muted: saved.get<boolean>('muted', false) == true,
+  wifi: null,
+  bluetooth: null,
+})
+fn keep(patch: Partial<DeviceState>) {
+  device.set(patch)
+  const s = device.get()
+  saved.set('brightness', s.brightness)
+  saved.set('volume', s.volume)
+  saved.set('muted', s.muted)
+}
+
+/** What the OS's own audio is multiplied by: 0 when muted, otherwise the master volume. */
+export const masterGain = (state: DeviceState = device.get()): number => state.muted ? 0 : state.volume
+
+export fn setBrightness(level: number) {
+  const value = clamp(level, MIN_BRIGHTNESS, 1, 1)
+  keep({ brightness: value })
+  void platform().device?.brightness?.set(value).catch(() => undefined)
+}
+export fn setVolume(level: number) {
+  const value = clamp(level, 0, 1, 1)
+  keep({ volume: value, muted: value == 0 ? device.get().muted : false })
+  void platform().device?.volume?.set(value).catch(() => undefined)
+}
+export fn toggleMute() {
+  const muted = not device.get().muted
+  keep({ muted })
+  void platform().device?.volume?.set(muted ? 0 : device.get().volume).catch(() => undefined)
+}
+
+/** Which of these switches this device can really flip. */
+export const hostHas = (name: 'wifi' | 'bluetooth'): boolean => Boolean(platform().device?.[name])
+export async fn toggleSwitch(name: 'wifi' | 'bluetooth'): Promise<void> {
+  const control = platform().device?.[name]
+  if not control { return }
+  const next = not (device.get()[name] ?? false)
+  device.set({ [name]: next })
+  try {
+    await control.set(next)
+  } catch {
+    device.set({ [name]: not next })
+  }
+}
+/** Read the host's real values (when it has them) so the panel shows the truth. */
+export async fn refreshDevice(): Promise<void> {
+  const host = platform().device
+  if not host { return }
+  const patch: Partial<DeviceState> = {}
+  try { if host.wifi { patch.wifi = await host.wifi.get() } } catch {}
+  try { if host.bluetooth { patch.bluetooth = await host.bluetooth.get() } } catch {}
+  try { if host.brightness { patch.brightness = clamp(await host.brightness.get(), MIN_BRIGHTNESS, 1, 1) } } catch {}
+  try { if host.volume { patch.volume = clamp(await host.volume.get(), 0, 1, 1) } } catch {}
+  device.set(patch)
+}

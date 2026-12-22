@@ -1,0 +1,13 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Library', component: lazy(() => import('./PhotoLibrary')) },
+  { id: 'background-remover', label: 'Remove background', component: lazy(() => import('./BackgroundRemover')) },
+  { id: 'large-photos', label: 'Large photos', component: lazy(() => import('./LargePhotos')) },
+  { id: 'screenshot-cleaner', label: 'Screenshots', component: lazy(() => import('./ScreenshotCleaner')) },
+  { id: 'photo-duplicates', label: 'Duplicates', component: lazy(() => import('./PhotoDuplicates')) },
+]
+export default fn Photos(props: AppProps) {
+  return <Workspace {...props} title="Photos" sections={sections} />
+}

@@ -1,0 +1,99 @@
+import { useEffect, useRef, useState } from 'react'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { SCORE_LEAGUES, parseScoreboard, scoreboardUrl, sortScoreGames, type ScoreGame } from '../kernel/liveScores'
+import { Icon } from '../shell/icons'
+import { AppPage, EmptyState, StatusNotice } from './ui'
+
+const relay = 'https://api.allorigins.win/raw?url='
+const GROUPS = [
+  { id: 'all', label: 'All sports', leagues: SCORE_LEAGUES.map(item => item.id) },
+  { id: 'football', label: 'Football', leagues: ['nfl', 'ncaaf'] },
+  { id: 'basketball', label: 'Basketball', leagues: ['nba', 'wnba', 'ncaam'] },
+  { id: 'baseball', label: 'Baseball', leagues: ['mlb'] },
+  { id: 'hockey', label: 'Hockey', leagues: ['nhl'] },
+  { id: 'soccer', label: 'Soccer', leagues: ['mls', 'epl'] },
+]
+fn feedLeagues(group: string) {
+  const ids = GROUPS.find(item => item.id == group)?.leagues ?? GROUPS[0].leagues
+  return SCORE_LEAGUES.filter(item => ids.includes(item.id))
+}
+fn gameTime(game: ScoreGame) {
+  if game.state == 'final' { return game.status || 'Final' }
+  if game.state == 'live' { return [game.period, game.clock].filter(Boolean).join(' · ') || game.status }
+  return game.date ? new Date(game.date).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : game.status
+}
+
+export default fn LiveScores({ appId }: AppProps) {
+  const [group, setGroup] = useState('all')
+  const [games, setGames] = useState<ScoreGame[]>([])
+  const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [error, setError] = useState('')
+  const [lastUpdated, setLastUpdated] = useState<number | null>(null)
+  const sequence = useRef(0)
+  const anyLive = games.some(game => game.state == 'live')
+
+  const load = async (nextGroup = group, quiet = false) => {
+    if not (hasPermission(appId, 'network') or await requestPermission(appId, 'network')) {
+      setError('Allow network access to load live scores.')
+      return
+    }
+    const requestId = ++sequence.current
+    if quiet { setRefreshing(true) } else { setLoading(true) }
+    setError('')
+    const leagues = feedLeagues(nextGroup)
+    const results = await Promise.allSettled(leagues.map(async league => {
+      const response = await fetch(`${relay}${encodeURIComponent(scoreboardUrl(league))}`, { headers: { Accept: 'application/json' } })
+      if not response.ok { throw new Error(`${league.label} feed returned ${response.status}.`) }
+      return parseScoreboard(JSON.parse(await response.text()), league)
+    }))
+    if requestId == sequence.current {
+      const fulfilled = results.filter((result): result is PromiseFulfilledResult<ScoreGame[]> => result.status == 'fulfilled')
+      const received = fulfilled.flatMap(result => result.value)
+      setGames(sortScoreGames(received))
+      setLastUpdated(Date.now())
+      const failed = results.length - fulfilled.length
+      if not fulfilled.length { setError('Scores are temporarily unavailable. Check your connection and try again.') }
+      elif failed { setError(`${failed} scoreboard${failed == 1 ? '' : 's'} could not refresh. Showing the available leagues.`) }
+    }
+    if requestId == sequence.current { setLoading(false); setRefreshing(false) }
+  }
+
+  useEffect(() => {
+    let mounted = true
+    const run = async () => { if mounted { await load(group) } }
+    void run()
+    const interval = setInterval(() => {
+      if not document.hidden and mounted { void load(group, true) }
+    }, anyLive ? 60_000 : 5 * 60_000)
+    return () => { mounted = false; sequence.current += 1; clearInterval(interval) }
+  }, [group, anyLive])
+
+  const liveCount = games.filter(game => game.state == 'live').length
+  const updatedLabel = lastUpdated ? new Date(lastUpdated).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'
+  return <AppPage title="Live Scores" actions={<button className="icon-btn" aria-label="Refresh scores" disabled={loading or refreshing} onClick={() => void load(group, true)}><Icon name="reload" size={17} /></button>}>
+    <div className="scores-masthead">
+      <div><span className="scores-kicker">THE SCOREBOARD</span><h2>{liveCount ? `${liveCount} live ${liveCount == 1 ? 'game' : 'games'}` : 'Every game, at a glance.'}</h2><p>Scores and schedules across the leagues you follow.</p></div>
+      <span className={`scores-live-mark${liveCount ? ' active' : ''}`} aria-label={liveCount ? 'Games are live' : 'No games currently live'}><i />{liveCount ? 'LIVE' : 'SPORTS'}</span>
+    </div>
+    <div className="scores-updated"><span>{refreshing ? 'Refreshing scores…' : lastUpdated ? `Updated ${updatedLabel}` : 'Waiting for scoreboard'}</span><span>{anyLive ? 'Refreshes every minute' : 'Refreshes every 5 minutes'}</span></div>
+    <nav className="scores-filters" aria-label="Filter scores by sport">
+      {GROUPS.map(item => <button key={item.id} className={`scores-filter${group == item.id ? ' active' : ''}`} aria-pressed={group == item.id} onClick={() => setGroup(item.id)}>{item.label}</button>)}
+    </nav>
+    {error and <StatusNotice kind={lastUpdated ? 'offline' : 'error'}>{error}</StatusNotice>}
+    {loading and <div className="scores-loading" role="status"><span className="scores-pulse" />Loading scoreboards…</div>}
+    {!loading and !games.length and !error and <EmptyState icon="media" title="No games on the board">There are no listed games for this selection right now. Try another sport or refresh later.</EmptyState>}
+    <div className="scores-grid">
+      {games.map(game => <article className={`score-card ${game.state}`} key={game.id}>
+        <header><span className="score-league">{game.leagueLabel}</span><span className={`score-state ${game.state}`}>{game.state == 'live' and <i />}{game.state == 'live' ? gameTime(game) || 'LIVE' : game.state == 'final' ? 'FINAL' : 'UPCOMING'}</span></header>
+        <div className="score-teams">
+          {game.teams.slice().sort((a, b) => a.homeAway == 'away' ? -1 : b.homeAway == 'away' ? 1 : 0).map(team => <div className={`score-team${team.winner ? ' winner' : ''}`} key={team.homeAway}>
+            <span className="score-team-abbr">{team.abbreviation}</span><span className="score-team-name">{team.name}</span><strong>{team.score || '—'}</strong>
+          </div>)}
+        </div>
+        <footer><span>{game.state == 'scheduled' ? gameTime(game) : game.name}</span><a href={game.link} target="_blank" rel="noopener noreferrer" aria-label={`Open ${game.name} score source`}><Icon name="external" size={14} /></a></footer>
+      </article>)}
+    </div>
+    <p className="scores-footnote">Score data from ESPN’s public scoreboard feeds through a browser relay. Feeds are not an official Veynor integration and may be delayed, unavailable, or change without notice. Veynor labels a game live only when the feed reports it in progress.</p>
+  </AppPage>
+}

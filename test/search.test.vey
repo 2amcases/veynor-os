@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { normalizeSearch, searchDocuments, type SearchDocument } from '../src/kernel/search.vey'
+import { buildSearchCatalog, SEARCH_SETTINGS } from '../src/kernel/searchCatalog.vey'
+const apps = ['clock', 'notes', 'journal', 'todo', 'files', 'settings', 'calculator'].map(id => ({ id, name: id == 'clock' ? 'Clock' : id, icon: '◷' }))
+const fixture = {
+  unlocked: true,
+  apps,
+  notes: [{ id: 'n1', title: 'Café planning', body: 'Book the studio for launch day', tags: ['founder'], updated: 10 }, { id: 'n2', title: 'Clock', body: 'New ideas', updated: 1 }],
+  entries: [{ id: 'j1', title: 'Launch reflections', body: 'Studio visit went well', mood: '🙂', updated: 2 }],
+  tasks: [{ id: 't1', title: 'Book studio', done: false }, { id: 't2', title: 'Launch invitation', done: true }],
+  files: [{ id: 'f1', name: 'launch-plan.pdf', type: 'application/pdf', size: 1024, modified: 3 }],
+}
+const catalog = buildSearchCatalog(fixture)
+test('exact app titles rank above aliases and body matches', () => {
+  assert.equal(searchDocuments(catalog, 'Clock')[0].id, 'app:clock')
+  assert.equal(searchDocuments(catalog, 'alarm')[0].id, 'app:clock')
+})
+test('prefixes, accents, case, punctuation and whitespace normalize', () => {
+  assert.equal(normalizeSearch('  CAFÉ · To‑Do! '), 'cafe to do')
+  assert.equal(searchDocuments(catalog, 'CAFE plan')[0].id, 'note:n1')
+  assert.equal(searchDocuments(catalog, ' PDF ', 'files')[0].id, 'file:f1')
+})
+test('small title typos tolerate omissions and transpositions', () => {
+  for query in ['clck', 'clok', 'clcok', 'cloxk'] {
+    assert.equal(searchDocuments(catalog, query)[0].id, 'app:clock')
+  }
+  assert.equal(searchDocuments(catalog, 'qz')[0], undefined)
+})
+test('every query word must match, independent of word order', () => {
+  assert.deepEqual(searchDocuments(catalog, 'studio launch', 'notes').map(item => item.id), ['note:n1'])
+  assert.equal(searchDocuments(catalog, 'studio impossible').length, 0)
+})
+test('search includes tags and a useful body excerpt', () => {
+  assert.equal(searchDocuments(catalog, 'founder')[0].id, 'note:n1')
+  assert.match(searchDocuments(catalog, 'studio', 'notes')[0].preview, /studio/)
+})
+test('filters separate personal content and browse completed tasks', () => {
+  assert.equal(searchDocuments(catalog, 'launch', 'journal')[0].id, 'entry:j1')
+  assert.equal(searchDocuments(catalog, 'launch', 'files')[0].id, 'file:f1')
+  assert.equal(searchDocuments(catalog, 'launch', 'tasks')[0].subtitle, 'Tasks · Completed')
+  assert.equal(searchDocuments(catalog, '', 'tasks').length, 2)
+})
+test('empty global query offers apps without private previews', () => {
+  assert.ok(searchDocuments(catalog, '  ').every(item => item.category == 'apps' and not item.preview))
+})
+test('destinations identify the actual document and settings section', () => {
+  for [category, targetId, appId] in [['notes', 'n1', 'notes'], ['journal', 'j1', 'journal'], ['tasks', 't1', 'todo'], ['files', 'f1', 'files']] as const {
+    const result = searchDocuments(catalog, '', category).find(item => item.targetId == targetId)
+    assert.equal(result?.appId, appId)
+  }
+  assert.equal(searchDocuments(catalog, 'audio', 'settings')[0].targetId, 'App volume')
+  assert.equal(catalog.filter(item => item.category == 'settings').length, SEARCH_SETTINGS.length)
+})
+test('locked catalog never exposes apps or private data', () => {
+  assert.deepEqual(buildSearchCatalog({ ...fixture, unlocked: false }), [])
+})
+test('corrupt data and unavailable apps are handled safely', () => {
+  const results = buildSearchCatalog({ unlocked: true, apps: [], notes: fixture.notes })
+  assert.deepEqual(results, [])
+  const corrupt = buildSearchCatalog({ unlocked: true, apps, notes: [null, 17, {}, { id: 'x', title: 42, body: {}, tags: [null, 'tag'] }], entries: 'bad', tasks: [null] })
+  assert.equal(corrupt.find(item => item.id == 'note:x')?.title, 'Untitled note')
+  assert.equal(corrupt.find(item => item.id == 'note:x')?.keywords, 'tag')
+})
+test('results are bounded, deterministic and do not mutate the catalog', () => {
+  const before = JSON.stringify(catalog)
+  assert.equal(searchDocuments(catalog, '', 'all', 3).length, 3)
+  assert.deepEqual(searchDocuments(catalog, 'launch'), searchDocuments(catalog, 'launch'))
+  assert.equal(JSON.stringify(catalog), before)
+})
+test('very long queries and literal special characters do not throw', () => {
+  assert.doesNotThrow(() => searchDocuments(catalog, '[.*+?]'.repeat(5000)))
+  const document: SearchDocument = { id: 'a', category: 'notes', title: 'A', subtitle: '', icon: '', appId: 'notes', body: 'word '.repeat(1000) + 'needle' }
+  assert.ok(searchDocuments([document], 'needle')[0].preview.length < 155)
+})

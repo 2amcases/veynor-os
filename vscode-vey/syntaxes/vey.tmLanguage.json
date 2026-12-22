@@ -1,0 +1,79 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vey",
+  "scopeName": "source.vey",
+  "patterns": [{ "include": "#program" }],
+  "repository": {
+    "program": {
+      "patterns": [
+        { "include": "#comments" }, { "include": "#style-block" }, { "include": "#strings" }, { "include": "#numbers" },
+        { "include": "#declarations" }, { "include": "#keywords" }, { "include": "#types" }, { "include": "#jsx" }, { "include": "#operators" }, { "include": "#calls" }, { "include": "#punctuation" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.number-sign.vey", "match": "#.*$" },
+        { "name": "comment.line.double-slash.vey", "match": "//.*$" },
+        { "name": "comment.block.vey", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "style-block": {
+      "name": "meta.style.vey",
+      "begin": "\\b(style)\\b\\s*(\"[^\"]*\")?\\s*(\\{)",
+      "beginCaptures": { "1": { "name": "keyword.other.style.vey" }, "2": { "name": "string.quoted.double.vey" }, "3": { "name": "punctuation.section.block.begin.vey" } },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.section.block.end.vey" } },
+      "contentName": "source.css.embedded.vey",
+      "patterns": [{ "include": "source.css" }]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.triple.vey", "begin": "\"\"\"", "end": "\"\"\"" },
+        { "name": "string.interpolated.vey", "begin": "[fF]\"", "end": "\"", "patterns": [{ "include": "#fstring-expr" }, { "include": "#escapes" }] },
+        { "name": "string.interpolated.vey", "begin": "[fF]'", "end": "'", "patterns": [{ "include": "#fstring-expr" }, { "include": "#escapes" }] },
+        { "name": "string.template.vey", "begin": "`", "end": "`", "patterns": [{ "name": "meta.embedded.expression.vey", "begin": "\\$\\{", "end": "\\}", "beginCaptures": { "0": { "name": "punctuation.definition.template-expression.begin.vey" } }, "endCaptures": { "0": { "name": "punctuation.definition.template-expression.end.vey" } }, "patterns": [{ "include": "#program" }] }, { "include": "#escapes" }] },
+        { "name": "string.quoted.double.vey", "begin": "\"", "end": "\"", "patterns": [{ "include": "#escapes" }] },
+        { "name": "string.quoted.single.vey", "begin": "'", "end": "'", "patterns": [{ "include": "#escapes" }] },
+        { "name": "string.regexp.vey", "match": "(?<=[=(,:\\[!&|?{};]|^|\\breturn|\\bcase)\\s*/(?![/*])(?:\\\\.|\\[(?:\\\\.|[^\\]])*\\]|[^/\\\\\\n])+/[gimsuyd]*" }
+      ]
+    },
+    "fstring-expr": { "name": "meta.embedded.expression.vey", "begin": "(?<!\\{)\\{(?!\\{)", "end": "\\}", "patterns": [{ "include": "#program" }] },
+    "escapes": { "name": "constant.character.escape.vey", "match": "\\\\(x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\}|u[0-9A-Fa-f]{4}|.)" },
+    "numbers": { "name": "constant.numeric.vey", "match": "\\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\\d[\\d_]*(\\.\\d[\\d_]*)?([eE][+-]?\\d+)?n?)\\b" },
+    "declarations": {
+      "patterns": [
+        { "match": "\\b(fn)\\s*(\\*)?\\s*([A-Za-z_$][\\w$]*)?", "captures": { "1": { "name": "storage.type.function.vey" }, "3": { "name": "entity.name.function.vey" } } },
+        { "match": "\\b(class|struct|interface|enum|type)\\s+([A-Za-z_$][\\w$]*)", "captures": { "1": { "name": "storage.type.vey" }, "2": { "name": "entity.name.type.vey" } } },
+        { "match": "\\b(let|const|var)\\b", "name": "storage.type.vey" },
+        { "match": "\\b(init)\\s*(?=\\()", "name": "storage.type.constructor.vey" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.vey", "match": "\\b(if|elif|else|for|in|of|while|do|break|continue|return|match|case|switch|default|try|catch|finally|throw|yield|await|pass|step)\\b" },
+        { "name": "keyword.operator.logical.vey", "match": "\\b(and|or|not|is|instanceof|typeof|delete|void|as|satisfies|keyof)\\b" },
+        { "name": "keyword.other.vey", "match": "\\b(import|export|from|async|static|extends|implements|get|set|new|readonly|declare|global|abstract|private|public|protected|override)\\b" },
+        { "name": "constant.language.vey", "match": "\\b(true|false|null|undefined|this|super)\\b" },
+        { "name": "support.function.builtin.vey", "match": "\\b(print|assert|len|str|int|float|bool|keys|values|entries|range|sleep|type_of|sum|min|max|sorted|reversed|enumerate|zip|unique|chunk|clamp|input|read_file|write_file|json)\\b(?=\\s*\\()" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "match": ":\\s*([A-Z][\\w$]*|number|string|boolean|unknown|any|never|void|object|symbol|bigint)\\b", "captures": { "1": { "name": "support.type.vey" } } },
+        { "name": "support.type.primitive.vey", "match": "\\b(number|string|boolean|unknown|any|never|void|object|symbol|bigint)\\b" }
+      ]
+    },
+    "jsx": {
+      "patterns": [
+        { "name": "meta.tag.vey", "begin": "(</?)([A-Za-z][\\w.-]*)?", "beginCaptures": { "1": { "name": "punctuation.definition.tag.vey" }, "2": { "name": "entity.name.tag.vey" } }, "end": "(/?>)", "endCaptures": { "1": { "name": "punctuation.definition.tag.vey" } }, "patterns": [
+          { "match": "\\b([a-zA-Z-:]+)(=)", "captures": { "1": { "name": "entity.other.attribute-name.vey" }, "2": { "name": "keyword.operator.assignment.vey" } } },
+          { "name": "meta.embedded.expression.vey", "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#program" }] },
+          { "include": "#strings" }
+        ] }
+      ]
+    },
+    "operators": { "name": "keyword.operator.vey", "match": "\\|>|\\.\\.=?|=>|\\?\\?=?|\\?\\.|\\*\\*=?|===?|!==?|<=|>=|&&=?|\\|\\|=?|\\+\\+|--|[-+*/%]=?|<<|>>>?|[&|^~!<>?:=]" },
+    "calls": { "match": "\\b([A-Za-z_$][\\w$]*)\\s*(?=\\()", "captures": { "1": { "name": "entity.name.function.call.vey" } } },
+    "punctuation": { "name": "punctuation.vey", "match": "[{}()\\[\\];,.]" }
+  }
+}

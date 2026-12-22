@@ -1,0 +1,42 @@
+import { formatTime, media, player } from '../kernel/media'
+import { getAppOwner } from '../kernel/system'
+import { Icon } from '../shell/icons'
+const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2]
+const SLEEP = [null, 15, 30, 45, 60] as const
+
+/** Full player controls for the shared OS audio player, shown inside Audiobooks and Podcasts. */
+export default fn PlayerBar({ appId }: { appId: string }) {
+  const track = player.use(s => s.track)
+  const playing = player.use(s => s.playing)
+  const time = player.use(s => s.time)
+  const duration = player.use(s => s.duration)
+  const rate = player.use(s => s.rate)
+  const sleepAt = player.use(s => s.sleepAt)
+  const error = player.use(s => s.error)
+  if not track or getAppOwner(track.appId) != getAppOwner(appId) {
+    return null
+  }
+  const sleepLeft = sleepAt ? Math.max(1, Math.round((sleepAt - Date.now()) / 60_000)) : null
+  return (<div className="player-bar">
+    <div className="row gap-sm">
+      {track.artwork and <img className="player-art" src={track.artwork} alt="" />}
+      <div className="player-meta"><div className="list-title">{track.title}</div><div className="muted small">{track.subtitle}</div></div>
+    </div>
+    <input className="player-seek" type="range" min={0} max={duration or 0} step={1} value={Math.min(time, duration or 0)} aria-label="Position" onChange={e => media.seek(Number(e.target.value))} />
+    <div className="row between small muted"><span>{formatTime(time)}</span><span>-{formatTime(Math.max(0, duration - time))}</span></div>
+    <div className="player-controls">
+      <button className="btn ghost" onClick={() => media.skip(-15)} aria-label="Back 15 seconds"><Icon name="skip-back" size={18} /> 15</button>
+      <button className="btn player-play" onClick={() => media.toggle()} aria-label={playing ? 'Pause' : 'Play'}>{playing ? <Icon name="pause" size={22} /> : <Icon name="play" size={22} />}</button>
+      <button className="btn ghost" onClick={() => media.skip(30)} aria-label="Forward 30 seconds">30 <Icon name="reload" size={18} /></button>
+    </div>
+    <div className="row between">
+      <select className="player-opt" aria-label="Speed" value={rate} onChange={e => media.setRate(Number(e.target.value))}>{RATES.map(r => <option key={r} value={r}>{r}×</option>)}</select>
+      <select className="player-opt" aria-label="Sleep timer" value={sleepLeft ? 'on' : ''} onChange={e => media.sleep(e.target.value ? Number(e.target.value) : null)}>
+        {sleepLeft ? <option value="on">Sleep in {sleepLeft}min</option> : null}
+        {SLEEP.map(m => <option key={m ?? 'off'} value={m ?? ''}>{m ? `Sleep in ${m} min` : 'Sleep timer off'}</option>)}
+      </select>
+      <button className="btn ghost" onClick={media.stop}>Stop</button>
+    </div>
+    {error and <p className="small pw-flag">{error}</p>}
+  </div>)
+}

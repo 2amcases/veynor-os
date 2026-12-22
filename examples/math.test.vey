@@ -1,0 +1,13 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { add, mean, fizzbuzz } from "./math"
+
+test("add and mean", () => {
+  assert.equal(add(2, 3), 5)
+  assert.equal(mean([1, 2, 3, 4]), 2.5)
+  assert.equal(mean([]), 0)
+})
+
+test("fizzbuzz", () => {
+  assert.deepEqual([fizzbuzz(n) for n in 1..=15].slice(-6), ["Buzz", "11", "Fizz", "13", "14", "FizzBuzz"])
+})

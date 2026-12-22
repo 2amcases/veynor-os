@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Claude (Web)
+Comment=Open the official Claude site in its own Chrome window
+Exec=/usr/local/bin/veynor-web-app claude
+TryExec=google-chrome-stable
+Icon=web-browser
+Terminal=false
+Categories=Network;
+Keywords=AI;Chat;

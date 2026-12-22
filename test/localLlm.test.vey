@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Local, no-cost AI: the prompt it is given, the reply cleanup, and the worker conversation (with a fake worker, so no model downloads).
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+;(globalThis as { window?: unknown }).window = {}
+const L = await import('../src/kernel/localLlm.vey')
+const { assistantConfig, assistantSettings } = await import('../src/kernel/assistant.vey')
+
+after(() => {
+  hooks.deregister()
+  delete (globalThis as { window?: unknown }).window
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+type Req = Parameters<import('../src/kernel/localLlm.vey').WorkerLike['postMessage']>[0]
+fn fakeWorker(script: (req: Req, send: (m: import('../src/kernel/localLlm.vey').WorkerMessage) => void) => void) {
+  const requests: Req[] = []
+  const w = {
+    onmessage: null as ((e: { data: import('../src/kernel/localLlm.vey').WorkerMessage }) => void) | null,
+    terminated: false,
+    requests,
+    postMessage(r: Req) { requests.push(r); script(r, m => queueMicrotask(() => w.onmessage?.({ data: m }))) },
+    terminate() { w.terminated = true },
+  }
+  return w
+}
+
+test('the model sees a short system prompt, the device facts, and only the last few turns, each cut short', () => {
+  const history = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 == 0 ? 'user' as const : 'assistant' as const, text: `turn ${i} ${'x'.repeat(900)}` }))
+  const messages = L.buildMessages(history, 'Time: noon')
+  assert.equal(messages[0].role, 'system')
+  assert.match(messages[0].content, /Time: noon/)
+  assert.match(messages[0].content, /\/run/)
+  assert.equal(messages.length, 1 + 6)
+  assert.ok(messages.slice(1).every(m => m.content.length <= 600))
+  assert.match(messages[messages.length - 1].content, /^turn 9/)
+  assert.deepEqual(L.buildMessages([{ role: 'user', text: '   ' }]).map(m => m.role), ['system'])
+})
+
+test('reply cleanup removes leaked chat markers and nothing else', () => {
+  assert.equal(L.cleanReply('Hi there.<|im_end|>'), 'Hi there.')
+  assert.equal(L.cleanReply('<|im_start|>assistant\nSure thing'), 'Sure thing')
+  assert.equal(L.cleanReply('  A < B and B > C  '), 'A < B and B > C')
+})
+
+test('a question goes to the worker, tokens stream through, and the status follows download then ready', async () => {
+  const w = fakeWorker((req, send) => {
+    if req.type == 'generate' {
+      send({ type: 'download', percent: 40 })
+      send({ type: 'loading' })
+      send({ type: 'token', id: req.id, text: 'Hello' })
+      send({ type: 'token', id: req.id, text: ' there<|im_end|>' })
+      send({ type: 'done', id: req.id, text: 'Hello there<|im_end|>' })
+    }
+  })
+  L.useWorkerFactory(() => w)
+  const seen: string[] = []
+  const phases: string[] = []
+  const stopWatching = L.localStatus.subscribe(() => phases.push(L.localStatus.get().phase))
+  const reply = await L.askLocal([{ role: 'user', text: 'hi' }], { signal: new AbortController().signal, model: L.DEFAULT_LOCAL_MODEL, context: 'Time: noon', onToken: t => seen.push(t) })
+  stopWatching()
+  assert.equal(reply, 'Hello there')
+  assert.deepEqual(seen, ['Hello', ' there<|im_end|>'])
+  assert.ok(phases.includes('downloading') and phases.includes('loading'))
+  assert.equal(L.localStatus.get().phase, 'ready')
+  const first = w.requests[0] as Extract<Req, { type: 'generate' }>
+  assert.equal(first.model, L.DEFAULT_LOCAL_MODEL)
+  assert.equal(first.messages[first.messages.length - 1].content, 'hi')
+})
+
+test('the model is loaded once and reused for the next question', async () => {
+  let made = 0
+  const w = fakeWorker((req, send) => { if req.type == 'generate' { send({ type: 'done', id: req.id, text: 'ok' }) } })
+  L.useWorkerFactory(() => { made += 1; return w })
+  const ask = () => L.askLocal([{ role: 'user', text: 'hi' }], { signal: new AbortController().signal, model: L.DEFAULT_LOCAL_MODEL, onToken: () => undefined })
+  await ask()
+  await ask()
+  assert.equal(made, 1)
+  L.stopLocalModel()
+  assert.equal(w.terminated, true)
+  assert.equal(L.localStatus.get().phase, 'idle')
+})
+
+test('stopping tells the worker to stop and the question ends, and a failure shows the reason', async () => {
+  const w = fakeWorker(() => undefined)
+  L.useWorkerFactory(() => w)
+  const controller = new AbortController()
+  const pending = L.askLocal([{ role: 'user', text: 'hi' }], { signal: controller.signal, model: L.DEFAULT_LOCAL_MODEL, onToken: () => undefined })
+  controller.abort()
+  await assert.rejects(pending, /Stopped/)
+  assert.ok(w.requests.some(r => r.type == 'stop'))
+  const broken = fakeWorker((req, send) => { if req.type == 'generate' { send({ type: 'error', id: req.id, message: 'Could not load the model.' }) } })
+  L.useWorkerFactory(() => broken)
+  await assert.rejects(L.askLocal([{ role: 'user', text: 'hi' }], { signal: new AbortController().signal, model: L.DEFAULT_LOCAL_MODEL, onToken: () => undefined }), /Could not load the model/)
+  assert.equal(L.localStatus.get().phase, 'error')
+  await assert.rejects(L.askLocal([{ role: 'user', text: 'hi' }], { signal: new AbortController().signal, model: 'not/a-model', onToken: () => undefined }), /Pick a local model/)
+  L.stopLocalModel()
+})
+
+test('settings: off by default, only the two known models can be picked, and the choice is remembered', () => {
+  assert.equal(assistantConfig.get().local, false)
+  assert.equal(assistantConfig.get().localModel, L.DEFAULT_LOCAL_MODEL)
+  assert.equal(assistantSettings.set({ localModel: 'evil/model' }), false)
+  assert.equal(assistantConfig.get().localModel, L.DEFAULT_LOCAL_MODEL)
+  assert.equal(assistantSettings.set({ local: true, localModel: L.LOCAL_MODELS[1].id }), true)
+  assert.equal(assistantConfig.get().local, true)
+  const stored = JSON.parse(values.get('veynor:system.prefs:assistant')!)
+  assert.equal(stored.local, true)
+  assert.equal(stored.localModel, L.LOCAL_MODELS[1].id)
+  assistantSettings.set({ local: false })
+})

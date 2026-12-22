@@ -1,0 +1,31 @@
+import { useRef, useState } from 'react'
+import { filesStore, importFiles } from '../kernel/files'
+import { fileKind, formatFileSize } from '../kernel/fileFinder'
+import { commands, type AppProps } from '../kernel/system'
+import { AppPage, Section } from './ui'
+import { Icon } from '../shell/icons'
+export default fn PhotoLibrary({ target, windowId }: AppProps) {
+  const files = filesStore.use(state => state.files)
+  const photos = files.filter(item => fileKind(item.file) == 'photo')
+  const picker = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState('')
+  const [sort, setSort] = useState('newest')
+  const [selection, setSelection] = useState({ id: target?.id ?? '', target })
+  const selectedId = selection.target == target ? selection.id : target?.id ?? ''
+  const selected = photos.find(item => item.id == selectedId)
+  const visible = photos.filter(item => item.file.name.toLowerCase().includes(query.toLowerCase())).sort((a, b) => sort == 'largest' ? b.file.size - a.file.size : b.file.lastModified - a.file.lastModified)
+  return <AppPage title="Photos" reveal={target} actions={<button className="btn" onClick={() => picker.current?.click()}>Add photos</button>}>
+    <input ref={picker} type="file" accept="image/*" multiple hidden aria-label="Add photos to library" onChange={event => {
+      if event.target.files?.length {
+        importFiles(event.target.files, { append: true })
+      }
+      event.target.value = ''
+    }} />
+    {selected and <Section label="Selected photo"><img className="photos-selected" src={selected.url} alt={selected.file.name} /><strong className="photo-card-name">{selected.file.name}</strong><p className="muted small">{formatFileSize(selected.file.size)}</p><div className="photos-actions"><button className="btn" onClick={() => commands.openApp('background-remover', { id: selected.id })}>Remove background</button><a className="btn ghost" href={selected.url} download={selected.file.name}>Download original</a><button className="btn ghost" onClick={() => {
+      setSelection({ id: '', target })
+      commands.clearAppTarget(windowId)
+    }}>Close preview</button></div></Section>}
+    {photos.length > 0 ? <Section label="Your library"><div className="file-toolbar"><input className="field" type="search" aria-label="Search photos" placeholder="Search photos" value={query} onChange={event => setQuery(event.target.value)} /><select value={sort} aria-label="Sort photos" onChange={event => setSort(event.target.value)}><option value="newest">Newest</option><option value="largest">Largest</option></select></div><div className="photo-grid">{visible.map(item => <button className="photo-card" key={item.id} data-search-id={item.id} aria-label={`Preview ${item.file.name}`} onClick={() => setSelection({ id: item.id, target })}><img src={item.url} alt="" loading="lazy" /><span className="photo-card-name">{item.file.name}</span><span className="muted small">{formatFileSize(item.file.size)}</span></button>)}</div>{not visible.length and <p className="empty muted">No matching photos.</p>}</Section> : <div className="finder-empty"><span aria-hidden="true"><Icon name="photos" size={44} weight={1.4} /></span><strong>Your photos, together</strong><p>Browse photos, remove backgrounds, and review large images and screenshots here.</p><button className="btn" onClick={() => picker.current?.click()}>Choose photos</button></div>}
+    <p className="muted small file-note">Photos and Files share your selected collection until you lock or reload VeynorOS. Your originals stay on your device.</p>
+  </AppPage>
+}

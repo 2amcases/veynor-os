@@ -1,0 +1,166 @@
+import { useEffect, useRef, useState } from 'react'
+import { AppPage, Section } from './ui'
+import { filesStore } from '../kernel/files'
+import type { AppProps } from '../kernel/system'
+import { Icon } from '../shell/icons'
+interface Entry { name: string; url: string; size: number; blob: Blob }
+interface Folder {
+  getDirectoryHandle(name: string, options: { create: boolean }): Promise<Folder>;
+  getFileHandle(name: string, options: { create: boolean }): Promise<{ createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void>; abort(): Promise<void> }> }>;
+}
+const folderPicker = (window as Window & { showDirectoryPicker?: (options: { mode: string }) => Promise<Folder> }).showDirectoryPicker
+const sizeLabel = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
+export default fn Unzipper({ target }: AppProps) {
+  const selectedFile = filesStore.use(state => state.files.find(item => item.id == target?.id)?.file)
+  const worker = useRef<Worker | null>(null)
+  const urls = useRef<string[]>([])
+  const generation = useRef(0)
+  const [entries, setEntries] = useState<Entry[]>([])
+  const [busy, setBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [status, setStatus] = useState('Choose a ZIP archive to extract.')
+  const [error, setError] = useState('')
+  const [archive, setArchive] = useState('')
+  const clear = () => {
+    urls.current.forEach(url => URL.revokeObjectURL(url))
+    urls.current = []
+  }
+  useEffect(() => () => {
+    generation.current++
+    worker.current?.terminate()
+    clear()
+  }, [])
+  const cancel = () => {
+    generation.current++
+    worker.current?.terminate()
+    worker.current = null
+    setBusy(false)
+    setStatus('Extraction canceled.')
+  }
+  const extract = async (file: File) => {
+    const run = ++generation.current
+    worker.current?.terminate()
+    clear()
+    setEntries([])
+    setError('')
+    setArchive(file.name)
+    if file.size > 100 * 1024 * 1024 {
+      setBusy(false)
+      setError('Choose a ZIP smaller than 100 MB.')
+      return
+    }
+    setBusy(true)
+    setStatus('Extracting…')
+    const started = performance.now()
+    try {
+      const buffer = await file.arrayBuffer()
+      if run != generation.current {
+        return
+      }
+      const next = new Worker(new URL('./unzip.worker.vey', import.meta.url), { type: 'module' })
+      worker.current = next
+      next.onmessage = (event: MessageEvent<{ error?: string; entries?: { name: string; buffer: ArrayBuffer }[] }>) => {
+        if run != generation.current {
+          return
+        }
+        next.terminate()
+        worker.current = null
+        setBusy(false)
+        if event.data.error {
+          setError(event.data.error)
+          setStatus('Extraction failed.')
+          return
+        }
+        const result = (event.data.entries ?? []).map(entry => {
+          const blob = new Blob([entry.buffer])
+          const url = URL.createObjectURL(blob)
+          urls.current.push(url)
+          return { name: entry.name, url, blob, size: entry.buffer.byteLength }
+        })
+        setEntries(result)
+        setStatus(`${result.length} files · ${sizeLabel(result.reduce((total, entry) => total + entry.size, 0))} · ${((performance.now() - started) / 1000).toFixed(2)} seconds`)
+      }
+      next.onerror = () => {
+        next.terminate()
+        worker.current = null
+        setBusy(false)
+        setError('Could not read this archive. Try a standard, unencrypted ZIP.')
+      }
+      next.postMessage(buffer, [buffer])
+    } catch {
+      if run == generation.current {
+        setBusy(false)
+        setError('Could not read this file.')
+      }
+    }
+  }
+  const saveFolder = async () => {
+    if not folderPicker {
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const destination = await folderPicker({ mode: 'readwrite' })
+      # A new folder avoids overwriting existing user files.
+      const root = await destination.getDirectoryHandle(`Extracted-${crypto.randomUUID()}`, { create: true })
+      for entry in entries {
+        const parts = entry.name.split('/').filter(Boolean)
+        let folder = root
+        for part in parts.slice(0, -1) {
+          folder = await folder.getDirectoryHandle(part, { create: true })
+        }
+        const file = await folder.getFileHandle(parts.at(-1)!, { create: true })
+        const output = await file.createWritable()
+        try {
+          await output.write(entry.blob)
+          await output.close()
+        } catch (error) {
+          await output.abort()
+          throw error
+        }
+      }
+      setStatus(`Saved ${entries.length} files to a new folder.`)
+    } catch (error) {
+      if not (error instanceof DOMException and error.name == 'AbortError') {
+        setError('Could not save all files. Some files may have been saved; you can download them individually.')
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+  useEffect(() => {
+    if selectedFile {
+      void extract(selectedFile)
+    }
+  }, [selectedFile])
+  return <AppPage title="Unzipper">
+    <Section label="ZIP archive">
+      <label className="unzip-drop" onDragOver={event => event.preventDefault()} onDrop={event => {
+        event.preventDefault()
+        if not saving and event.dataTransfer.files[0] {
+          void extract(event.dataTransfer.files[0])
+        }
+      }}>
+        <span className="unzip-glyph" aria-hidden="true"><Icon name="unzipper" size={40} weight={1.5} /></span>
+        <strong>Choose a ZIP or drop it here</strong>
+        <input type="file" accept=".zip,application/zip" disabled={saving} onChange={event => {
+          const file = event.target.files?.[0]
+          event.target.value = ''
+          if file {
+            void extract(file)
+          }
+        }} />
+      </label>
+      {archive and <p className="unzip-name">{archive}</p>}
+      <p className="muted small" role="status">{status}</p>
+      {error and <p className="error" role="alert">{error}</p>}
+      {busy and <div className="row gap"><span className="spinner" /><button className="btn ghost" onClick={cancel}>Cancel</button></div>}
+      <p className="muted small unzip-note">Files stay on this device. Standard ZIP files up to 100 MB; up to 250 MB extracted. Password-protected ZIPs are unsupported.</p>
+    </Section>
+    {!!entries.length and <Section label="Extracted files">
+      {folderPicker and <button className="btn" disabled={saving} onClick={() => void saveFolder()}>{saving ? 'Saving…' : 'Save all to folder'}</button>}
+      <div className="list unzip-list">{entries.map(entry => <a className="list-row unzip-file" key={entry.name} href={entry.url} download={entry.name.split('/').at(-1)}><span className="unzip-name">{entry.name}</span><span className="muted small">{sizeLabel(entry.size)}· Download ↓</span></a>)}</div>
+    </Section>}
+  </AppPage>
+}

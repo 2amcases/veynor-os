@@ -1,0 +1,104 @@
+import { lazy } from 'react'
+import type { AppDef } from '../kernel/system'
+
+# Each app's code loads the first time it's opened, not at boot, so the lock
+# screen appears fast no matter how many apps are installed.
+const Browser = lazy(() => import('./Browser'))
+const Camera = lazy(() => import('./Camera'))
+const GestureLab = lazy(() => import('./GestureLab'))
+const CreativeSuite = lazy(() => import('./CreativeSuite'))
+const Shop = lazy(() => import('./Shop'))
+const Assistant = lazy(() => import('./Assistant'))
+const Calculator = lazy(() => import('./Calculator'))
+const Chess = lazy(() => import('./Chess'))
+const Clock = lazy(() => import('./Clock'))
+const Messages = lazy(() => import('./Messages'))
+const Notes = lazy(() => import('./Notes'))
+const SecondBrain = lazy(() => import('./SecondBrain'))
+const Phone = lazy(() => import('./Phone'))
+const Settings = lazy(() => import('./Settings'))
+const Wallet = lazy(() => import('./Wallet'))
+const Unzipper = lazy(() => import('./Unzipper'))
+const MarkdownToPdf = lazy(() => import('./MarkdownToPdf'))
+const FocusSettings = lazy(() => import('./FocusSettings'))
+const VpnSettings = lazy(() => import('./VpnSettings'))
+const DuplicateFinder = lazy(() => import('./DuplicateFinder'))
+const LargePhotos = lazy(() => import('./LargePhotos'))
+const ScreenshotCleaner = lazy(() => import('./ScreenshotCleaner'))
+const Maintenance = lazy(() => import('./Maintenance'))
+const ScreenRecorder = lazy(() => import('./ScreenRecorder'))
+const SecondScreen = lazy(() => import('./SecondScreen'))
+const Journal = lazy(() => import('./Journal'))
+const VoiceJournal = lazy(() => import('./VoiceJournal'))
+const Todo = lazy(() => import('./Todo'))
+const Steps = lazy(() => import('./Steps'))
+const Fitness = lazy(() => import('./Fitness'))
+const Media = lazy(() => import('./Media'))
+const Music = lazy(() => import('./Music'))
+const BackgroundRemover = lazy(() => import('./BackgroundRemover'))
+const Photos = lazy(() => import('./Photos'))
+const Files = lazy(() => import('./Files'))
+const Finder = lazy(() => import('./Finder'))
+const Automation = lazy(() => import('./Automation'))
+const Passwords = lazy(() => import('./Passwords'))
+const Translate = lazy(() => import('./Translate'))
+const LiveTranslate = lazy(() => import('./LiveTranslate'))
+const Subtitles = lazy(() => import('./Subtitles'))
+const Audiobooks = lazy(() => import('./Audiobooks'))
+const Podcasts = lazy(() => import('./Podcasts'))
+const Maps = lazy(() => import('./Maps'))
+const News = lazy(() => import('./News'))
+const LiveScores = lazy(() => import('./LiveScores'))
+const Reminders = lazy(() => import('./Reminders'))
+
+# Main apps appear in the launcher. Embedded utility definitions retain
+# permission identities, saved data, and old search/automation shortcuts.
+export const APPS: AppDef[] = [
+  { id: 'camera', name: 'Camera', icon: '◉', tint: ['#34d399', '#059669'], component: Camera, permissions: ['camera', 'microphone'] },
+  { id: 'gesture-lab', name: 'Gesture Lab', icon: '✋', tint: ['#22d3ee', '#0e7490'], component: GestureLab, permissions: ['camera'] },
+  { id: 'creative-suite', name: 'Creative Suite', icon: '✎', tint: ['#a78bfa', '#6366f1'], component: CreativeSuite },
+  { id: 'app-shop', name: 'App Shop', icon: '▣', tint: ['#f59e0b', '#c2410c'], component: Shop, permissions: ['network'] },
+  { id: 'browser', name: 'Browser', icon: '◎', tint: ['#38bdf8', '#2563eb'], component: Browser, permissions: ['network'] },
+  { id: 'phone', name: 'Phone', icon: '✆', tint: ['#34d399', '#059669'], component: Phone, permissions: ['phone'], inDock: true },
+  { id: 'messages', name: 'Messages', icon: '✉', tint: ['#4ade80', '#16a34a'], component: Messages, permissions: ['sms', 'contacts'], inDock: true },
+  { id: 'assistant', name: 'Assistant', icon: '✦', tint: ['#8b5cf6', '#ec4899'], component: Assistant, permissions: ['system.control', 'network', 'microphone'], inDock: true },
+  { id: 'notes', name: 'Notes', icon: '✎', tint: ['#f59e0b', '#f97316'], component: Notes },
+  { id: 'second-brain', name: 'Second Brain', icon: '◈', tint: ['#6366f1', '#0ea5e9'], component: SecondBrain },
+  { id: 'reminders', embeddedIn: 'todo', name: 'Reminders', icon: '◔', tint: ['#f87171', '#dc2626'], component: Reminders },
+  { id: 'clock', embeddedIn: 'todo', name: 'Clock', icon: '◷', tint: ['#334155', '#0f172a'], component: Clock },
+  { id: 'calculator', embeddedIn: 'todo', name: 'Calculator', icon: '±', tint: ['#f97316', '#e11d48'], component: Calculator },
+  { id: 'chess', name: 'Chess', icon: '♞', tint: ['#d4bc8c', '#344d43'], component: Chess },
+  { id: 'unzipper', embeddedIn: 'files', name: 'Unzipper', icon: '▣', tint: ['#38bdf8', '#4f46e5'], component: Unzipper },
+  { id: 'focus', embeddedIn: 'settings', name: 'Focus', icon: '◐', tint: ['#818cf8', '#4338ca'], component: FocusSettings },
+  { id: 'vpn', embeddedIn: 'settings', name: 'VPN', icon: '⛨', tint: ['#34d399', '#047857'], component: VpnSettings },
+  { id: 'markdown-pdf', embeddedIn: 'files', name: 'Markdown to PDF', icon: '▤', tint: ['#34d399', '#0f766e'], component: MarkdownToPdf },
+  { id: 'duplicates', embeddedIn: 'files', name: 'Duplicates', icon: '⌕', tint: ['#f472b6', '#db2777'], component: DuplicateFinder },
+  { id: 'large-photos', embeddedIn: 'photos', name: 'Large Photos', icon: '▧', tint: ['#f59e0b', '#ea580c'], component: LargePhotos },
+  { id: 'screenshot-cleaner', embeddedIn: 'photos', name: 'Screenshots', icon: '▤', tint: ['#a78bfa', '#7c3aed'], component: ScreenshotCleaner },
+  { id: 'maintenance', embeddedIn: 'settings', name: 'Maintenance', icon: '✚', tint: ['#22c55e', '#15803d'], component: Maintenance },
+  { id: 'second-screen', name: 'Second Screen', icon: '▭', tint: ['#818cf8', '#4338ca'], component: SecondScreen },
+  { id: 'screen-recorder', embeddedIn: 'settings', name: 'Recorder', icon: '●', tint: ['#ef4444', '#991b1b'], component: ScreenRecorder },
+  { id: 'journal', embeddedIn: 'notes', name: 'Journal', icon: '✦', tint: ['#ec4899', '#be185d'], component: Journal },
+  { id: 'voice-journal', embeddedIn: 'notes', name: 'Voice Journal', icon: '◉', tint: ['#c084fc', '#9333ea'], component: VoiceJournal, permissions: ['microphone'] },
+  { id: 'todo', name: 'Planner', icon: '✓', tint: ['#22d3ee', '#0e7490'], component: Todo },
+  { id: 'fitness', name: 'Fitness', icon: '⌁', tint: ['#4ade80', '#15803d'], component: Fitness },
+  { id: 'media', name: 'Media', icon: '♫', tint: ['#c084fc', '#db2777'], component: Media },
+  { id: 'music', embeddedIn: 'media', name: 'Music', icon: '♫', tint: ['#f472b6', '#db2777'], component: Music },
+  { id: 'steps', embeddedIn: 'fitness', name: 'Steps', icon: '⌁', tint: ['#4ade80', '#15803d'], component: Steps },
+  { id: 'background-remover', embeddedIn: 'photos', name: 'Remove BG', icon: '◌', tint: ['#f43f5e', '#be123c'], component: BackgroundRemover },
+  { id: 'photos', name: 'Photos', icon: '▧', tint: ['#fb7185', '#a78bfa'], component: Photos },
+  { id: 'files', name: 'Files', icon: '▱', tint: ['#94a3b8', '#475569'], component: Files },
+  { id: 'finder', embeddedIn: 'files', name: 'Finder', icon: '⌕', tint: ['#38bdf8', '#6366f1'], component: Finder },
+  { id: 'automation', embeddedIn: 'todo', name: 'Routines', icon: '⚡', tint: ['#facc15', '#ea580c'], component: Automation },
+  { id: 'passwords', embeddedIn: 'settings', name: 'Passwords', icon: '⚿', tint: ['#60a5fa', '#1d4ed8'], component: Passwords, permissions: ['network'] },
+  { id: 'translate', name: 'Translate', icon: '文', tint: ['#38bdf8', '#0369a1'], component: Translate, permissions: ['network', 'microphone'] },
+  { id: 'live-translate', embeddedIn: 'translate', name: 'Live Translate', icon: '⇄', tint: ['#2dd4bf', '#0f766e'], component: LiveTranslate, permissions: ['network', 'microphone'] },
+  { id: 'subtitles', embeddedIn: 'settings', name: 'Subtitles', icon: '㏄', tint: ['#fbbf24', '#b45309'], component: Subtitles, permissions: ['network'] },
+  { id: 'audiobooks', embeddedIn: 'media', name: 'Audiobooks', icon: '❦', tint: ['#fb923c', '#c2410c'], component: Audiobooks, permissions: ['network'] },
+  { id: 'podcasts', embeddedIn: 'media', name: 'Podcasts', icon: '◎', tint: ['#c084fc', '#7e22ce'], component: Podcasts, permissions: ['network'] },
+  { id: 'maps', name: 'Maps', icon: '➤', tint: ['#4ade80', '#0284c7'], component: Maps, permissions: ['network', 'location'] },
+  { id: 'news', name: 'News', icon: '▤', tint: ['#d6a64f', '#9b522e'], component: News, permissions: ['network'] },
+  { id: 'live-scores', name: 'Live Scores', icon: '◉', tint: ['#e87943', '#a83238'], component: LiveScores, permissions: ['network'] },
+  { id: 'wallet', name: 'Wallet', icon: '◈', tint: ['#059669', '#047857'], component: Wallet },
+  { id: 'settings', name: 'Settings', icon: '⚙', tint: ['#64748b', '#334155'], component: Settings, inDock: true },
+]

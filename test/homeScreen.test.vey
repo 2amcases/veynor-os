@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Home screen: customizable layout, widget rules, carousel paging, and the 2-second swipe.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const H = await import('../src/kernel/homeScreen.vey')
+
+beforeEach(() => {
+  values.clear()
+  H.homeControls.reset()
+})
+after(() => {
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+test('a fresh home screen shows the clock, quick controls and the default widgets', () => {
+  assert.deepEqual(H.home.get(), { showClock: true, showQuick: true, widgets: H.DEFAULT_WIDGETS })
+})
+
+test('bad saved layouts fall back safely: duplicates, unknown apps, junk types and too many widgets', () => {
+  assert.deepEqual(H.cleanHome(null).widgets, H.DEFAULT_WIDGETS)
+  assert.deepEqual(H.cleanHome({ widgets: ['notes', 'notes', 7, 'ghost', 'clock'] }, ['notes', 'clock']).widgets, ['notes', 'clock'])
+  assert.equal(H.cleanHome({ widgets: ['a', 'b', 'c', 'd', 'e', 'f'] }).widgets.length, H.MAX_WIDGETS)
+  assert.deepEqual(H.cleanHome({ showClock: false, showQuick: 'no' }), { showClock: false, showQuick: true, widgets: H.DEFAULT_WIDGETS })
+})
+
+test('widgets toggle on and off, stop at the limit, and move one place at a time', () => {
+  assert.deepEqual(H.toggleWidget(['a'], 'b'), ['a', 'b'])
+  assert.deepEqual(H.toggleWidget(['a', 'b'], 'a'), ['b'])
+  const full = ['a', 'b', 'c', 'd']
+  assert.deepEqual(H.toggleWidget(full, 'e'), full)
+  assert.deepEqual(H.moveWidget(['a', 'b', 'c'], 'b', -1), ['b', 'a', 'c'])
+  assert.deepEqual(H.moveWidget(['a', 'b', 'c'], 'c', 1), ['a', 'b', 'c'])
+  assert.deepEqual(H.moveWidget(['a', 'b', 'c'], 'zzz', 1), ['a', 'b', 'c'])
+})
+
+test('customizing saves and survives a restart', () => {
+  H.homeControls.setShowClock(false)
+  H.homeControls.toggleWidget('messages')
+  const saved = JSON.parse(values.get([...values.keys()].find(k => k.endsWith('system.home:layout')) ?? '') ?? 'null')
+  assert.equal(saved.showClock, false)
+  assert.equal(saved.widgets.includes('messages'), false)
+  assert.equal(H.home.get().showClock, false)
+})
+
+test('the app carousel splits apps into pages and always has at least one page', () => {
+  assert.deepEqual(H.paginate([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+  assert.deepEqual(H.paginate([], 20), [[]])
+  assert.deepEqual(H.paginate([1, 2], 0), [[1], [2]])
+})
+
+test('only a swipe up held for 2 seconds opens the carousel', () => {
+  assert.equal(H.opensCarousel(H.CAROUSEL_HOLD_MS, 80), true)
+  assert.equal(H.opensCarousel(H.CAROUSEL_HOLD_MS - 1, 80), false)
+  assert.equal(H.opensCarousel(3000, 10), false)
+})
+
+test('a hold only counts while the finger stays still: small wobble is fine, a swipe cancels it', () => {
+  assert.equal(H.LONG_PRESS_MS, 800)
+  assert.equal(H.movedTooFar(3, 4), false)
+  assert.equal(H.movedTooFar(15, 15), false)
+  assert.equal(H.movedTooFar(0, -30), true)
+  assert.equal(H.movedTooFar(0, 0), false)
+})
+
+test('the hold circle is the finger contact radius plus 25px, and a bad contact size cannot break it', () => {
+  assert.equal(H.holdRadius(0), 25)
+  assert.equal(H.holdRadius(40), 45)
+  assert.equal(H.movedTooFar(0, 44, 40), false)
+  assert.equal(H.movedTooFar(0, 46, 40), true)
+  assert.equal(H.movedTooFar(0, 26, 0), true)
+  assert.equal(H.contactSize(1, 1), 1)
+  assert.equal(H.contactSize(30, 44), 44)
+  assert.equal(H.contactSize(500, 500), 80)
+  assert.equal(H.contactSize(NaN, NaN), 0)
+  assert.equal(H.contactSize(-5, -5), 0)
+})
+
+test('Alt+H goes home and Alt+L locks, and nothing else (no Ctrl, Command or Shift) is taken from the browser', async () => {
+  const { deviceShortcut } = await import('../src/kernel/homeScreen')
+  const key = (code: string, extra = {}) => ({ altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, code, ...extra })
+  assert.equal(deviceShortcut(key('KeyH')), 'home'); assert.equal(deviceShortcut(key('KeyL')), 'lock')
+  assert.equal(deviceShortcut(key('KeyX')), null)
+  for extra in [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: false }] { assert.equal(deviceShortcut(key('KeyL', extra)), null, JSON.stringify(extra)) }
+})

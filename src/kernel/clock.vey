@@ -1,0 +1,107 @@
+import { useSyncExternalStore } from 'react'
+import { storageFor } from './storage'
+export interface Alarm { id: string; time: string; at: number; enabled: boolean }
+interface ClockState { alarms: Alarm[]; deadline: number | null; remaining: number; alerts: string[] }
+const storage = storageFor('clock')
+const saved = storage.get<Partial<ClockState>>('schedule', {})
+let state: ClockState = {
+  alarms: Array.isArray(saved.alarms) ? saved.alarms.filter(a => a and /^\d{2}:\d{2}$/.test(a.time) and Number.isFinite(a.at)) : [],
+  deadline: typeof saved.deadline == 'number' and Number.isFinite(saved.deadline) ? saved.deadline : null,
+  remaining: typeof saved.remaining == 'number' and saved.remaining >= 0 ? saved.remaining : 0,
+  alerts: Array.isArray(saved.alerts) ? saved.alerts.filter(a => typeof a == 'string') : [],
+}
+const listeners = new Set<() => void>()
+let audio: AudioContext | undefined
+fn enableAudio() {
+  try {
+    audio ??= new AudioContext()
+    void audio.resume().catch(() => {
+
+    })
+  } catch {
+  }
+}
+export fn playClockTone() {
+  if not audio or audio.state != 'running' {
+    return
+  }
+  const oscillator = audio.createOscillator()
+  const gain = audio.createGain()
+  oscillator.frequency.value = 880
+  gain.gain.setValueAtTime(0, audio.currentTime)
+  gain.gain.linearRampToValueAtTime(0.15, audio.currentTime + 0.02)
+  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.5)
+  oscillator.connect(gain)
+  gain.connect(audio.destination)
+  oscillator.start()
+  oscillator.stop(audio.currentTime + 0.5)
+  oscillator.onended = () => {
+    oscillator.disconnect()
+    gain.disconnect()
+  }
+}
+fn update(patch: Partial<ClockState>) {
+  state = { ...state, ...patch }
+  storage.set('schedule', state)
+  listeners.forEach(listener => listener())
+}
+export fn useClock() {
+  return useSyncExternalStore(listener => {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }, () => state)
+}
+export fn nextAlarm(time: string, now = Date.now()): number {
+  const [hour, minute] = time.split(':').map(Number)
+  const date = new Date(now)
+  date.setHours(hour, minute, 0, 0)
+  if date.getTime() <= now {
+    date.setDate(date.getDate() + 1)
+  }
+  return date.getTime()
+}
+export const clock = {
+  addAlarm(time: string) {
+    if not /^([01]\d|2[0-3]):[0-5]\d$/.test(time) {
+      return
+    }
+    enableAudio()
+    update({ alarms: [...state.alarms, { id: crypto.randomUUID(), time, at: nextAlarm(time), enabled: true }] })
+  },
+  toggleAlarm(id: string) {
+    enableAudio()
+    update({ alarms: state.alarms.map(a => a.id == id ? { ...a, enabled: not a.enabled, at: nextAlarm(a.time) } : a) })
+  },
+  deleteAlarm(id: string) {
+    update({ alarms: state.alarms.filter(a => a.id != id) })
+  },
+  startTimer(ms: number) {
+    if Number.isFinite(ms) and ms > 0 {
+      enableAudio()
+      update({ deadline: Date.now() + ms, remaining: ms })
+    }
+  },
+  pauseTimer() {
+    update({ remaining: Math.max(0, (state.deadline ?? Date.now()) - Date.now()), deadline: null })
+  },
+  resetTimer() {
+    update({ deadline: null, remaining: 0 })
+  },
+  dismiss() {
+    update({ alerts: [] })
+  },
+}
+export fn checkClock(now = Date.now()) {
+  const due = state.alarms.filter(a => a.enabled and a.at <= now)
+  const timerDue = state.deadline != null and state.deadline <= now
+  if not due.length and not timerDue {
+    return
+  }
+  update({
+    alarms: state.alarms.map(a => due.includes(a) ? { ...a, enabled: false } : a),
+    ...(timerDue ? { deadline: null, remaining: 0 } : {}),
+    alerts: [...state.alerts, ...due.map(a => `Alarm · ${a.time}`), ...(timerDue ? ['Timer finished'] : [])],
+  })
+}

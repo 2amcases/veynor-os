@@ -1,0 +1,47 @@
+# Per-app isolated storage. Every key is namespaced by app id, and apps only
+# ever receive a handle scoped to their own namespace — one app cannot read
+# another app's data through this API.
+const ROOT = 'veynor:'
+fn safeGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+fn safeSet(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+  }
+}
+export interface AppStorage {
+  get<T>(key: string, fallback: T): T;
+  set<T>(key: string, value: T): void;
+  remove(key: string): void;
+}
+export fn storageFor(appId: string): AppStorage {
+  const prefix = `${ROOT}${appId}:`
+  return {
+    get<T>(key: string, fallback: T): T {
+      const raw = safeGet(prefix + key)
+      if (raw == null or raw == undefined) {
+        return fallback
+      }
+      try {
+        return JSON.parse(raw) as T
+      } catch {
+        return fallback
+      }
+    },
+    set<T>(key: string, value: T) {
+      safeSet(prefix + key, JSON.stringify(value))
+    },
+    remove(key: string) {
+      try {
+        localStorage.removeItem(prefix + key)
+      } catch {
+      }
+    },
+  }
+}

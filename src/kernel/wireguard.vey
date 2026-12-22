@@ -1,0 +1,294 @@
+# WireGuard, the parts that need no network: key making (X25519), reading and writing config text, safety checks on
+# imported configs, and the "set up my own server" plan. Nothing here opens a tunnel: that is the host's job
+# (see Vpn in platform.vey). Private keys are only ever handled in memory here; storing them is kernel/vpn.vey.
+
+// ── X25519 (RFC 7748). Slow-but-correct BigInt version: a key pair takes a few milliseconds. ─────────────────────
+const P = 2n ** 255n - 19n
+const A24 = 121665n
+const mod = (a: bigint): bigint => ((a % P) + P) % P
+fn power(base: bigint, exponent: bigint): bigint {
+  let result = 1n
+  let b = mod(base)
+  let e = exponent
+  while e > 0n {
+    if e & 1n { result = mod(result * b) }
+    b = mod(b * b)
+    e >>= 1n
+  }
+  return result
+}
+const decodeLE = (bytes: Uint8Array): bigint => bytes.reduceRight((n, byte) => (n << 8n) | BigInt(byte), 0n)
+fn encodeLE(value: bigint): Uint8Array {
+  const out = new Uint8Array(32)
+  let v = value
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(v & 255n)
+    v >>= 8n
+  }
+  return out
+}
+
+/** The "clamping" every X25519 private key goes through before use. */
+export fn clampKey(key: Uint8Array): Uint8Array {
+  const k = new Uint8Array(key)
+  k[0] &= 248
+  k[31] &= 127
+  k[31] |= 64
+  return k
+}
+
+/** X25519(scalar, u): 32 bytes in, 32 bytes out, exactly as RFC 7748 defines it. */
+export fn x25519(scalar: Uint8Array, u: Uint8Array): Uint8Array {
+  if scalar.length != 32 or u.length != 32 { throw new Error('X25519 needs 32-byte inputs') }
+  const k = decodeLE(clampKey(scalar))
+  const uCopy = new Uint8Array(u)
+  uCopy[31] &= 127
+  const x1 = mod(decodeLE(uCopy))
+  let x2 = 1n
+  let z2 = 0n
+  let x3 = x1
+  let z3 = 1n
+  let swap = 0n
+  for (let t = 254n; t >= 0n; t--) {
+    const bit = (k >> t) & 1n
+    swap ^= bit
+    if swap { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2] }
+    swap = bit
+    const a = mod(x2 + z2)
+    const aa = mod(a * a)
+    const b = mod(x2 - z2)
+    const bb = mod(b * b)
+    const e = mod(aa - bb)
+    const c = mod(x3 + z3)
+    const d = mod(x3 - z3)
+    const da = mod(d * a)
+    const cb = mod(c * b)
+    const sum = mod(da + cb)
+    const diff = mod(da - cb)
+    x3 = mod(sum * sum)
+    z3 = mod(x1 * mod(diff * diff))
+    x2 = mod(aa * bb)
+    z2 = mod(e * mod(aa + A24 * e))
+  }
+  if swap { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2] }
+  return encodeLE(mod(x2 * power(z2, P - 2n)))
+}
+
+const BASEPOINT = (() => {
+  const b = new Uint8Array(32)
+  b[0] = 9
+  return b
+})()
+
+// ── base64 and keys ────────────────────────────────────────────────────────────────────────────
+export fn toBase64(bytes: Uint8Array): string {
+  let s = ''
+  for byte in bytes { s += String.fromCharCode(byte) }
+  return btoa(s)
+}
+export fn fromBase64(text: string): Uint8Array | null {
+  if not /^[A-Za-z0-9+/]{43}=$/.test(text) { return null }
+  try {
+    const raw = atob(text)
+    return Uint8Array.from(raw, ch => ch.charCodeAt(0))
+  } catch { return null }
+}
+/** A WireGuard key as text: exactly 32 bytes in standard base64 (44 characters ending in "="). */
+export const isKey = (text: unknown): text is string => typeof text == 'string' and fromBase64(text)?.length == 32
+
+export interface KeyPair { privateKey: string; publicKey: string }
+export fn publicKeyOf(privateKey: string): string {
+  const bytes = fromBase64(privateKey)
+  if not bytes or bytes.length != 32 { throw new Error('That is not a WireGuard private key.') }
+  return toBase64(x25519(bytes, BASEPOINT))
+}
+/** A new key pair from the device's secure random generator, like `wg genkey` and `wg pubkey`. */
+export fn generateKeyPair(random: (n: number) => Uint8Array = n => crypto.getRandomValues(new Uint8Array(n))): KeyPair {
+  const privateBytes = clampKey(random(32))
+  return { privateKey: toBase64(privateBytes), publicKey: toBase64(x25519(privateBytes, BASEPOINT)) }
+}
+/** A pre-shared key adds a second secret on top of the key pair. */
+export fn generatePresharedKey(random: (n: number) => Uint8Array = n => crypto.getRandomValues(new Uint8Array(n))): string { return toBase64(random(32)) }
+
+// ── profile model and checks ───────────────────────────────────────────────────────────────────
+export type AutoConnect = 'off' | 'untrusted' | 'always'
+export interface WgPeer { publicKey: string; presharedKey: string; endpoint: string; allowedIPs: string[]; keepalive: number }
+export interface WgProfile { id: string; name: string; privateKey: string; addresses: string[]; dns: string[]; mtu: number | null; peers: WgPeer[]; killSwitch: boolean; autoConnect: AutoConnect }
+
+const V4 = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
+const V6 = /^[0-9a-fA-F:]{2,39}$/
+export const isIp = (text: string): boolean => V4.test(text) or (text.includes(':') and V6.test(text) and (text.match(/:/g) ?? []).length >= 2)
+/** An address with its size, like 10.8.0.2/32 or fd00::2/128. */
+export fn isCidr(text: string): boolean {
+  const [ip, bits, ...rest] = text.split('/')
+  if rest.length or bits == undefined or not /^\d{1,3}$/.test(bits) or not isIp(ip) { return false }
+  return Number(bits) <= (V4.test(ip) ? 32 : 128)
+}
+const HOST = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/
+/** host:port where host is a domain, an IPv4 address or [an IPv6 address]. */
+export fn isEndpoint(text: string): boolean {
+  const m = text.match(/^(\[[0-9a-fA-F:]+\]|[^:\s]+):(\d{1,5})$/)
+  if not m { return false }
+  const port = Number(m[2])
+  const host = m[1]
+  return port >= 1 and port <= 65535 and (host.startsWith('[') ? isIp(host.slice(1, -1)) : V4.test(host) or HOST.test(host))
+}
+export const cleanName = (text: string): string => String(text ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+
+export const MAX_PEERS = 8
+export const MAX_CONF_BYTES = 10_000
+// wg-quick can run shell commands from these lines. A config from someone else must never be allowed to do that.
+const FORBIDDEN = ['preup', 'postup', 'predown', 'postdown', 'saveconfig', 'table', 'fwmark']
+
+export type Parsed = { ok: true; profile: WgProfile } | { ok: false; error: string }
+
+/** Read a standard WireGuard .conf. Refuses anything that could run commands or looks wrong, with a plain reason. */
+export fn parseConf(text: string, name = 'My VPN', newId: () => string = () => `vpn-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`): Parsed {
+  if typeof text != 'string' or not text.trim() { return { ok: false, error: 'The config is empty.' } }
+  if text.length > MAX_CONF_BYTES { return { ok: false, error: 'That config is too long to be a WireGuard config.' } }
+  const profile: WgProfile = { id: newId(), name: cleanName(name) or 'My VPN', privateKey: '', addresses: [], dns: [], mtu: null, peers: [], killSwitch: false, autoConnect: 'off' }
+  let section: 'interface' | 'peer' | '' = ''
+  let peer: WgPeer | null = null
+  let line = 0
+  for raw in text.split(/\r?\n/) {
+    line += 1
+    const row = raw.replace(/[#;].*$/, '').trim()
+    if not row { continue }
+    const header = row.match(/^\[(Interface|Peer)\]$/i)
+    if header {
+      section = header[1].toLowerCase() as 'interface' | 'peer'
+      if section == 'peer' {
+        if profile.peers.length >= MAX_PEERS { return { ok: false, error: `A config can have at most ${MAX_PEERS} peers.` } }
+        peer = { publicKey: '', presharedKey: '', endpoint: '', allowedIPs: [], keepalive: 0 }
+        profile.peers.push(peer)
+      }
+      continue
+    }
+    const pair = row.match(/^([A-Za-z]+)\s*=\s*(.*)$/)
+    if not pair or not section { return { ok: false, error: `Line ${line} is not understood.` } }
+    const key = pair[1].toLowerCase()
+    const value = pair[2].trim()
+    if FORBIDDEN.includes(key) { return { ok: false, error: `Line ${line}: "${pair[1]}" can run commands on your device, so Veynor will not import it.` } }
+    const list = value.split(',').map(v => v.trim()).filter(Boolean)
+    if section == 'interface' {
+      if key == 'privatekey' {
+        if not isKey(value) { return { ok: false, error: 'The PrivateKey is not a valid WireGuard key.' } }
+        profile.privateKey = value
+      } elif key == 'address' {
+        if not list.length or not list.every(isCidr) { return { ok: false, error: 'The Address must look like 10.8.0.2/32.' } }
+        profile.addresses.push(...list)
+      } elif key == 'dns' {
+        if not list.every(isIp) { return { ok: false, error: 'DNS must be IP addresses, such as 1.1.1.1.' } }
+        profile.dns.push(...list)
+      } elif key == 'mtu' {
+        const mtu = Number(value)
+        if not Number.isInteger(mtu) or mtu < 576 or mtu > 9000 { return { ok: false, error: 'MTU must be a number between 576 and 9000.' } }
+        profile.mtu = mtu
+      } elif key == 'listenport' {
+        if not /^\d{1,5}$/.test(value) or Number(value) > 65535 { return { ok: false, error: 'ListenPort is not valid.' } }
+      } else { return { ok: false, error: `Line ${line}: "${pair[1]}" is not a setting Veynor understands.` } }
+    } elif peer {
+      if key == 'publickey' {
+        if not isKey(value) { return { ok: false, error: 'A peer PublicKey is not a valid WireGuard key.' } }
+        peer.publicKey = value
+      } elif key == 'presharedkey' {
+        if not isKey(value) { return { ok: false, error: 'The PresharedKey is not a valid WireGuard key.' } }
+        peer.presharedKey = value
+      } elif key == 'endpoint' {
+        if not isEndpoint(value) { return { ok: false, error: 'The Endpoint must look like vpn.example.com:51820 or 203.0.113.5:51820.' } }
+        peer.endpoint = value
+      } elif key == 'allowedips' {
+        if not list.length or not list.every(isCidr) { return { ok: false, error: 'AllowedIPs must look like 0.0.0.0/0 or 10.8.0.0/24.' } }
+        peer.allowedIPs.push(...list)
+      } elif key == 'persistentkeepalive' {
+        const n = value == 'off' ? 0 : Number(value)
+        if not Number.isInteger(n) or n < 0 or n > 65535 { return { ok: false, error: 'PersistentKeepalive must be a number of seconds.' } }
+        peer.keepalive = n
+      } else { return { ok: false, error: `Line ${line}: "${pair[1]}" is not a setting Veynor understands.` } }
+    }
+  }
+  if not profile.privateKey { return { ok: false, error: 'The config has no PrivateKey.' } }
+  if not profile.addresses.length { return { ok: false, error: 'The config has no Address.' } }
+  if not profile.peers.length { return { ok: false, error: 'The config has no [Peer] (the server) section.' } }
+  for p in profile.peers {
+    if not p.publicKey or not p.endpoint or not p.allowedIPs.length { return { ok: false, error: 'Each [Peer] needs a PublicKey, an Endpoint and AllowedIPs.' } }
+  }
+  return { ok: true, profile }
+}
+
+/** Write a profile as a standard .conf (this contains the private key: only for the host, or a deliberate export). */
+export fn toConf(profile: WgProfile): string {
+  const lines = ['[Interface]', `PrivateKey = ${profile.privateKey}`, `Address = ${profile.addresses.join(', ')}`]
+  if profile.dns.length { lines.push(`DNS = ${profile.dns.join(', ')}`) }
+  if profile.mtu { lines.push(`MTU = ${profile.mtu}`) }
+  for peer in profile.peers {
+    lines.push('', '[Peer]', `PublicKey = ${peer.publicKey}`)
+    if peer.presharedKey { lines.push(`PresharedKey = ${peer.presharedKey}`) }
+    lines.push(`Endpoint = ${peer.endpoint}`, `AllowedIPs = ${peer.allowedIPs.join(', ')}`)
+    if peer.keepalive { lines.push(`PersistentKeepalive = ${peer.keepalive}`) }
+  }
+  return lines.join('\n') + '\n'
+}
+
+/** Does this profile send ALL traffic through the VPN (0.0.0.0/0 or ::/0)? */
+export const isFullTunnel = (profile: WgProfile): boolean => profile.peers.some(p => p.allowedIPs.some(ip => ip == '0.0.0.0/0' or ip == '::/0'))
+
+/** A copy that is safe to show or log: the private and pre-shared keys are replaced. */
+export fn redacted(profile: WgProfile): WgProfile {
+  return { ...profile, privateKey: '(hidden)', peers: profile.peers.map(p => ({ ...p, presharedKey: p.presharedKey ? '(hidden)' : '' })) }
+}
+
+// ── "Set up my own server" ─────────────────────────────────────────────────────────────────────
+export const DNS_CHOICES = [{ id: 'cloudflare', label: 'Cloudflare', ips: ['1.1.1.1', '1.0.0.1'] }, { id: 'quad9', label: 'Quad9 (blocks known bad sites)', ips: ['9.9.9.9', '149.112.112.112'] }]
+export interface ServerPlanInput { name: string; host: string; port: number; fullTunnel: boolean; dnsId: string }
+export interface ServerPlan { profile: WgProfile; serverConf: string; script: string; serverPublicKey: string }
+export type PlanResult = { ok: true; plan: ServerPlan } | { ok: false; error: string }
+const SUBNET = '10.8.0'
+
+/**
+ * Make everything for one phone and one server: a keypair for each side and a pre-shared key. The profile goes to the
+ * device. The script (which holds the SERVER's private key) is shown once and never stored by Veynor.
+ */
+export fn planServer(input: ServerPlanInput, random: (n: number) => Uint8Array = n => crypto.getRandomValues(new Uint8Array(n)), newId: () => string = () => `vpn-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`): PlanResult {
+  const name = cleanName(input.name) or 'My VPN'
+  const host = String(input.host ?? '').trim()
+  const port = Number(input.port)
+  if not Number.isInteger(port) or port < 1 or port > 65535 { return { ok: false, error: 'The port must be a number from 1 to 65535 (51820 is the usual one).' } }
+  if not (V4.test(host) or HOST.test(host)) { return { ok: false, error: 'Enter the server as an IP address (203.0.113.5) or a domain name (vpn.example.com).' } }
+  const dns = DNS_CHOICES.find(d => d.id == input.dnsId) ?? DNS_CHOICES[0]
+  const server = generateKeyPair(random)
+  const client = generateKeyPair(random)
+  const preshared = generatePresharedKey(random)
+  const profile: WgProfile = {
+    id: newId(), name, privateKey: client.privateKey, addresses: [`${SUBNET}.2/32`], dns: dns.ips, mtu: null, killSwitch: input.fullTunnel, autoConnect: 'off',
+    peers: [{ publicKey: server.publicKey, presharedKey: preshared, endpoint: `${host}:${port}`, allowedIPs: input.fullTunnel ? ['0.0.0.0/0', '::/0'] : [`${SUBNET}.0/24`], keepalive: 25 }],
+  }
+  const serverConf = [
+    '[Interface]', `PrivateKey = ${server.privateKey}`, `Address = ${SUBNET}.1/24`, `ListenPort = ${port}`,
+    'PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o IFACE -j MASQUERADE',
+    'PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o IFACE -j MASQUERADE',
+    '', '[Peer]', `PublicKey = ${client.publicKey}`, `PresharedKey = ${preshared}`, `AllowedIPs = ${SUBNET}.2/32`, '',
+  ].join('\n')
+  const script = [
+    '#!/bin/sh',
+    '# Veynor WireGuard server setup for Ubuntu or Debian. Run as root on your own server: sudo sh setup.sh',
+    '# This file contains your server\'s SECRET key. Do not share it and delete it when you are done.',
+    'set -eu',
+    'apt-get update && apt-get install -y wireguard iptables',
+    'IFACE=$(ip route show default | awk \'{print $5; exit}\')',
+    '[ -n "$IFACE" ] || { echo "Could not find the network interface"; exit 1; }',
+    'umask 077',
+    'mkdir -p /etc/wireguard',
+    "cat > /etc/wireguard/wg0.conf <<'WGCONF'",
+    serverConf.trimEnd(),
+    'WGCONF',
+    'sed -i "s/IFACE/$IFACE/g" /etc/wireguard/wg0.conf',
+    'echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf',
+    'sysctl -p /etc/sysctl.d/99-wireguard.conf',
+    `(command -v ufw >/dev/null && ufw allow ${port}/udp) || true`,
+    'systemctl enable --now wg-quick@wg0',
+    'echo "WireGuard is running. Check it with: wg show"',
+    '',
+  ].join('\n')
+  return { ok: true, plan: { profile, serverConf, script, serverPublicKey: server.publicKey } }
+}

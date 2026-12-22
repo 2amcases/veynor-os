@@ -1,0 +1,62 @@
+import { createStore } from './store'
+import { system } from './system'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+export const WORKOUT_KINDS = ['Walk', 'Run', 'Cycle', 'Strength', 'Stretch', 'Other'] as const
+export type WorkoutKind = typeof WORKOUT_KINDS[number]
+export interface Workout { id: string; kind: WorkoutKind; minutes: number; date: string; note: string }
+const disk = secureStorageFor('fitness')
+export const fitnessStore = createStore<{ workouts: Workout[]; weeklyGoal: number }>({ workouts: [], weeklyGoal: 150 })
+export const localDay = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+const validDay = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) and localDay(new Date(`${value}T12:00:00`)) == value
+const validWorkout = (value: unknown): value is Workout => {
+  if not value or typeof value != 'object' {
+    return false
+  }
+  const w = value as Workout
+  return typeof w.id == 'string' and WORKOUT_KINDS.includes(w.kind) and Number.isInteger(w.minutes) and w.minutes > 0 and w.minutes <= 1440 and typeof w.date == 'string' and validDay(w.date) and typeof w.note == 'string'
+}
+onVaultOpen(() => {
+  const saved = disk.get<unknown>('workouts', [])
+  const goal = disk.get<unknown>('weeklyGoal', 150)
+  fitnessStore.set({ workouts: Array.isArray(saved) ? saved.filter(validWorkout) : [], weeklyGoal: typeof goal == 'number' and Number.isInteger(goal) and goal > 0 and goal <= 10080 ? goal : 150 })
+})
+const reset = () => fitnessStore.set({ workouts: [], weeklyGoal: 150 })
+onVaultClose(reset)
+onAppDataCleared('fitness', reset)
+export const fitness = {
+  add(input: Omit<Workout, 'id'>): boolean {
+    const workout = { ...input, id: crypto.randomUUID(), note: input.note.trim().slice(0, 500) }
+    if system.get().locked or not vaultOpen() or not validWorkout(workout) {
+      return false
+    }
+    const workouts = [workout, ...fitnessStore.get().workouts]
+    disk.set('workouts', workouts)
+    fitnessStore.set({ workouts })
+    return true
+  },
+  remove(id: string) {
+    if system.get().locked or not vaultOpen() {
+      return
+    }
+    const workouts = fitnessStore.get().workouts.filter(item => item.id != id)
+    disk.set('workouts', workouts)
+    fitnessStore.set({ workouts })
+  },
+  setGoal(value: number): boolean {
+    if system.get().locked or not vaultOpen() or not Number.isInteger(value) or value <= 0 or value > 10080 {
+      return false
+    }
+    disk.set('weeklyGoal', value)
+    fitnessStore.set({ weeklyGoal: value })
+    return true
+  },
+}
+export fn workoutSummary(workouts: Workout[], now = new Date()) {
+  const today = localDay(now)
+  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7)
+  const nextMonday = new Date(monday)
+  nextMonday.setDate(nextMonday.getDate() + 7)
+  const week = workouts.filter(item => item.date >= localDay(monday) and item.date < localDay(nextMonday))
+  return { today: workouts.filter(item => item.date == today).reduce((sum, item) => sum + item.minutes, 0), week: week.reduce((sum, item) => sum + item.minutes, 0), sessions: week.length }
+}

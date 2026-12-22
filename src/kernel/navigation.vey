@@ -1,0 +1,18 @@
+import { useEffect, useEffectEvent } from 'react'
+import { system, type AppTarget } from './system'
+
+# Listen to destination changes from the OS command bus. Editors initialize
+# from their first target and preserve their draft on later navigation.
+export fn useAppNavigation(windowId: string, onTarget: (target: AppTarget) => void, tool = 'main') {
+  const navigate = useEffectEvent(onTarget)
+  useEffect(() => {
+    let previous = system.get().windows.find(window => window.id == windowId)?.target
+    return system.subscribe(() => {
+      const target = system.get().windows.find(window => window.id == windowId)?.target
+      if target and target != previous and (target.tool ?? 'main') == tool {
+        previous = target
+        navigate(target)
+      }
+    })
+  }, [windowId, tool])
+}

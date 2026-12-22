@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs once, at the first Xfce login after veynor-install.sh: Veynor menu entries, the dock with
+# pins and open windows, and full-screen apps. Removes its own autostart entry when done.
+#   sh veynor-first-login <release folder>
+REL="$1"
+LIN="$HOME/.local/share/veynor-linux"
+LOG="$HOME/veynor-backups/first-login-$(date +%Y%m%d-%H%M%S).log"
+mkdir -p "$HOME/veynor-backups"
+# Wait for the panel, which the dock and menu changes need.
+i=0
+while ! pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+sleep 3
+{
+  python3 "$REL/install-launchers.py" "$REL/linux-launchers.json" "$HOME/veynor-backups/launchers-$(date +%Y%m%d-%H%M%S)"
+  sh "$LIN/veynor-dock"
+  sh "$LIN/veynor-fullscreen"
+} >"$LOG" 2>&1
+# Mark the first login as done only if the desktop really came up (veynor-make-default needs it).
+if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ -x "$HOME/.local/bin/veynor-workspace" ]; then
+  date +%s > "$LIN/first-login-done"
+fi
+rm -f "$HOME/.config/autostart/veynor-first-login.desktop"
+command -v notify-send >/dev/null && notify-send "Veynor is ready" "Open Smart Search from the dock. Wi-Fi and Bluetooth are in Settings."
+exit 0

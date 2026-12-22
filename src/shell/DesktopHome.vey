@@ -1,0 +1,24 @@
+import { commands } from '../kernel/system'
+import { useNow } from '../kernel/platform'
+import { home } from '../kernel/homeScreen'
+import { Icon } from './icons'
+import { HomeWidget } from './HomeScreen'
+
+# The desktop home: the time and date, your widgets and a way into search. No greeting and no name: the 2AM logo
+# lives in the menu bar.
+export default fn DesktopHome() {
+  const now = useNow('minute')
+  const layout = home.use(s => s)
+  return <main className="desktop-home" aria-label="Veynor home">
+    <section className="home-launcher">
+      {layout.showClock and <div className="home-clock"><span className="home-time">{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M/i, '')}</span><span className="home-date">{now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</span></div>}
+      <button className="home-search-launch" onClick={() => commands.toggleSearch(true)}>
+        <Icon name="search" size={19} />
+        <span className="home-search-copy"><strong>Find an app or task</strong><small>Search apps, files, and settings</small></span>
+        <kbd>⌘ / Ctrl K</kbd>
+      </button>
+      {layout.widgets.length > 0 and <div className="home-widgets desktop-widgets">{layout.widgets.map(id => <HomeWidget key={id} appId={id} />)}</div>}
+      <p className="home-launcher-hint">Open the menu at the bottom left to browse all apps.</p>
+    </section>
+  </main>
+}

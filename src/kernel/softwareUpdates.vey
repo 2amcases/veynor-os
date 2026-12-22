@@ -1,0 +1,151 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+
+export interface SoftwareUpdateState {
+  checking: boolean;
+  downloading: boolean;
+  available: boolean;
+  installing: boolean;
+  autoCheck: boolean;
+  checkFrequency: UpdateCheckFrequency;
+  lastChecked: number | null;
+  message: string;
+}
+
+export type UpdateCheckFrequency = '6h' | '12h' | 'daily'
+const CHECK_INTERVAL: Record<UpdateCheckFrequency, number> = { '6h': 6 * 60 * 60_000, '12h': 12 * 60 * 60_000, daily: 24 * 60 * 60_000 }
+
+const prefs = storageFor('system.software-updates')
+const saved = prefs.get<unknown>('autoCheck', true)
+const savedFrequency = prefs.get<unknown>('checkFrequency', '6h')
+export const softwareUpdates = createStore<SoftwareUpdateState>({
+  checking: false,
+  downloading: false,
+  available: false,
+  installing: false,
+  autoCheck: saved != false,
+  checkFrequency: savedFrequency == '12h' or savedFrequency == 'daily' ? savedFrequency : '6h',
+  lastChecked: null,
+  message: 'Veynor checks for OS updates every 6 hours.',
+})
+let registration: ServiceWorkerRegistration | null = null
+const observed = new WeakSet<ServiceWorkerRegistration>()
+let started = false
+let checkTimer: ReturnType<typeof setInterval> | null = null
+
+export fn setSoftwareCheckFrequency(frequency: UpdateCheckFrequency) {
+  if not ['6h', '12h', 'daily'].includes(frequency) {
+    return
+  }
+  prefs.set('checkFrequency', frequency)
+  softwareUpdates.set({ checkFrequency: frequency, message: `Veynor will check for updates ${frequency == 'daily' ? 'daily' : `every ${frequency.replace('h', ' hours')}`}.` })
+  scheduleAutoCheck()
+}
+
+export fn setSoftwareAutoCheck(enabled: boolean) {
+  prefs.set('autoCheck', enabled)
+  softwareUpdates.set({ autoCheck: enabled, message: enabled ? 'Automatic update checks are on.' : 'Automatic update checks are off.' })
+  scheduleAutoCheck()
+  if enabled and started and navigator.onLine {
+    void checkSoftwareUpdate()
+  }
+}
+
+fn publishRegistration(reg: ServiceWorkerRegistration) {
+  registration = reg
+  const waiting = !!reg.waiting
+  const installing = !!reg.installing
+  softwareUpdates.set({
+    available: waiting,
+    downloading: installing and not waiting,
+    installing: false,
+    message: waiting ? 'A Veynor OS update is ready to install.' : installing ? 'A Veynor OS update is downloading in the background.' : softwareUpdates.get().message,
+  })
+  if observed.has(reg) { return }
+  observed.add(reg)
+  reg.addEventListener('updatefound', () => {
+    const worker = reg.installing
+    if not worker { return }
+    softwareUpdates.set({ downloading: true, available: false, message: 'A Veynor OS update is downloading in the background.' })
+    worker.addEventListener('statechange', () => {
+      if worker.state == 'installed' and navigator.serviceWorker.controller {
+        publishRegistration(reg)
+      }
+    })
+  })
+}
+
+export async fn checkSoftwareUpdate(): Promise<void> {
+  if softwareUpdates.get().checking {
+    return
+  }
+  if not ('serviceWorker' in navigator) {
+    softwareUpdates.set({ checking: false, message: 'This browser does not support over-the-air Veynor updates.' })
+    return
+  }
+  softwareUpdates.set({ checking: true, message: 'Checking for Veynor OS updates…' })
+  try {
+    const reg = registration ?? await navigator.serviceWorker.getRegistration()
+    if not reg {
+      softwareUpdates.set({ checking: false, downloading: false, available: false, lastChecked: Date.now(), message: 'Install Veynor from a supported browser to receive OS updates.' })
+      return
+    }
+    publishRegistration(reg)
+    await reg.update()
+    registration = reg
+    const waiting = !!reg.waiting
+    const downloading = !!reg.installing and not waiting
+    const lastChecked = Date.now()
+    softwareUpdates.set({ checking: false, downloading, available: waiting, installing: false, lastChecked, message: waiting ? 'A Veynor OS update is ready to install.' : downloading ? 'A Veynor OS update is downloading in the background.' : 'Veynor OS is up to date.' })
+  } catch {
+    softwareUpdates.set({ checking: false, lastChecked: Date.now(), message: 'Could not check for updates. Try again when you are online.' })
+  }
+}
+
+export fn installSoftwareUpdate(): string {
+  const reg = registration
+  const waiting = reg?.waiting
+  if not waiting {
+    softwareUpdates.set({ available: false, installing: false, message: 'There is no update ready to install.' })
+    return 'There is no update ready to install.'
+  }
+  softwareUpdates.set({ installing: true, available: false, message: 'Installing the Veynor OS update. Your device will restart shortly.' })
+  navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true })
+  waiting.postMessage({ type: 'SKIP_WAITING' })
+  return 'Installing the Veynor OS update. Your device will restart shortly.'
+}
+
+export fn startSoftwareUpdates() {
+  if started or not ('serviceWorker' in navigator) { return }
+  started = true
+  navigator.serviceWorker.getRegistration().then(reg => {
+    if reg { publishRegistration(reg) }
+  }).catch(() => {})
+  const check = () => {
+    if softwareUpdates.get().autoCheck and navigator.onLine { void checkSoftwareUpdate() }
+  }
+  setTimeout(check, 12_000)
+  scheduleAutoCheck()
+  window.addEventListener('online', check)
+  document.addEventListener('visibilitychange', () => {
+    const state = softwareUpdates.get()
+    if not document.hidden and state.autoCheck and navigator.onLine and (state.lastChecked == null or Date.now() - state.lastChecked >= CHECK_INTERVAL[state.checkFrequency]) {
+      check()
+    }
+  })
+}
+
+fn scheduleAutoCheck() {
+  if not started {
+    return
+  }
+  if checkTimer {
+    clearInterval(checkTimer)
+    checkTimer = null
+  }
+  if softwareUpdates.get().autoCheck {
+    checkTimer = setInterval(() => {
+      if navigator.onLine { void checkSoftwareUpdate() }
+    }, CHECK_INTERVAL[softwareUpdates.get().checkFrequency])
+  }
+}

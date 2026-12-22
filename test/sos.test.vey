@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+
+const values = new Map<string, string>()
+const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { SOS_REGIONS, sosRegion, sos, sosSettings, normalizeContactNumber, readSOSContact, readSOSLocation, freshSOSLocation, buildSOSMessage, buildSOSSms } = await import('../src/kernel/sos')
+const { createVault, openVault, closeVault } = await import('../src/kernel/vault')
+after(async () => {
+  await closeVault()
+  if previous { Object.defineProperty(globalThis, 'localStorage', previous) }
+  else { Reflect.deleteProperty(globalThis, 'localStorage') }
+})
+
+test('SOS only selects explicitly supported emergency regions and rejects arbitrary numbers', () => {
+  assert.equal(sos.get().region, '')
+  assert.equal(sosRegion('us')?.number, '911')
+  assert.equal(sosRegion('eu')?.number, '112')
+  assert.equal(sosRegion('uk')?.number, '999')
+  assert.equal(sosRegion('au')?.number, '000')
+  assert.equal(sosRegion('other'), undefined)
+  assert.equal(sosSettings.setRegion('tel:1234'), false)
+  assert.equal(sos.get().region, '')
+  assert.equal(sosSettings.setRegion('eu'), true)
+  assert.equal(values.get('veynor:system.sos.prefs:region'), '"eu"')
+  assert.ok(SOS_REGIONS.every(region => region.source.startsWith('https://')))
+})
+
+test('emergency contact numbers allow international formatting and reject service codes or link injection', () => {
+  assert.equal(normalizeContactNumber('+1 (555) 123-4567'), '+15551234567')
+  for value in ['911', '112', '*123#', '++15551234567', '1555?body=hello', 'tel:15551234567', '+1234567890123456', '', 123456789] {
+    assert.equal(normalizeContactNumber(value), null, String(value))
+  }
+  assert.deepEqual(readSOSContact({ name: ' Friend\nName ', number: '555-123-4567', extra: 'discard' }), { name: 'Friend Name', number: '5551234567' })
+  assert.equal(readSOSContact({ name: '', number: '5551234567' }), null)
+  assert.equal(readSOSContact(null), null)
+})
+
+test('SOS rejects invalid or stale location fixes and expires sharing after five minutes', () => {
+  const now = Date.now()
+  const fix = { coords: { latitude: 28.5, longitude: -81.3, accuracy: 18.5 }, timestamp: now }
+  const point = readSOSLocation(fix, now)!
+  assert.deepEqual(point, { latitude: 28.5, longitude: -81.3, accuracy: 18.5, at: now })
+  assert.equal(readSOSLocation({ ...fix, timestamp: now - 120001 }, now), null)
+  assert.equal(readSOSLocation({ ...fix, timestamp: now + 5001 }, now), null)
+  for coords in [{ ...fix.coords, latitude: 91 }, { ...fix.coords, longitude: -181 }, { ...fix.coords, accuracy: -1 }, { ...fix.coords, latitude: NaN }] {
+    assert.equal(readSOSLocation({ ...fix, coords }, now), null)
+  }
+  assert.equal(freshSOSLocation(point, now + 300000), point)
+  assert.equal(freshSOSLocation(point, now + 300001), null)
+  const message = buildSOSMessage(point, now)
+  assert.match(message, /accuracy about 19 m/)
+  assert.match(message, /https:\/\/www.google.com\/maps\?q=28.500000,-81.300000/)
+  assert.equal(buildSOSMessage(point, now + 300001), 'I need help. Please contact me. Location not shared.')
+  assert.doesNotMatch(buildSOSMessage(null, now), /maps|28\.5/)
+})
+
+test('SOS produces an encoded message draft only for a valid chosen contact', () => {
+  const message = 'Help & call me\nhttps://example.com/?x=1&y=2'
+  const uri = buildSOSSms('+1 (555) 123-4567', message)!
+  assert.ok(uri.startsWith('sms:+15551234567?&body='))
+  assert.equal(decodeURIComponent(uri.split('?&body=')[1]), message)
+  assert.equal(buildSOSSms('911', message), null, 'contact drafts cannot target short emergency numbers')
+  assert.equal(buildSOSSms('5551234567?&body=injected', message), null)
+})
+
+test('personal SOS contacts are encrypted, unavailable while locked, and restored after unlock', async () => {
+  assert.equal(sosSettings.setContact({ name: 'Trusted Friend', number: '+15551234567' }), false)
+  await createVault('test-sos')
+  assert.equal(await openVault('test-sos'), true)
+  assert.equal(sosSettings.setContact({ name: 'Trusted Friend', number: '+15551234567' }), true)
+  assert.equal(sos.get().contact?.name, 'Trusted Friend')
+  await closeVault()
+  assert.equal(sos.get().contact, null)
+  assert.ok(not [...values.values()].some(value => value.includes('Trusted Friend') or value.includes('+15551234567')))
+  assert.equal(sosSettings.setContact({ name: 'Other', number: '5559998888' }), false)
+  assert.equal(await openVault('test-sos'), true)
+  assert.equal(sos.get().contact?.number, '+15551234567')
+  sosSettings.clearContact()
+  await closeVault()
+  assert.equal(await openVault('test-sos'), true)
+  assert.equal(sos.get().contact, null)
+})

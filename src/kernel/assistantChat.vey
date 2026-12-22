@@ -1,0 +1,72 @@
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+import { brainMatches, routeToBrain, type RouteOptions } from './assistantSecondBrain'
+import { assistantConfig, extractCommands } from './assistant'
+import type { BrainAnswer } from './secondBrain'
+
+# The Assistant's conversation, moved out of the screen so its order can be tested. History lives outside the component: a command
+# like "call ..." opens another app, which unmounts the screen before the reply comes back.
+#
+# Second Brain order (test/assistantSecondBrain.test.vey runs this real code):
+#  1. The question is classified against the unlocked Second Brain BEFORE it is stored anywhere.
+#  2. A match is shown with pushSession(), which never saves. Nothing about it is written to the Assistant's history, which Home
+#     Cloud Sync carries, not even briefly. It lasts for the session and disappears on lock.
+#  3. A match asks for no system-control permission, and never goes online, whatever happens.
+export interface Msg { role: 'user' | 'assistant'; text: string; meta?: string; pending?: boolean; brain?: boolean; sources?: { title: string; location: string; text: string }[] }
+const disk = secureStorageFor('assistant')
+export const chat = createStore<{ msgs: Msg[] }>({ msgs: [] })
+onVaultOpen(() => chat.set({ msgs: disk.get<Msg[]>('history', []).map(m => ({ ...m, pending: false })) }))
+onVaultClose(() => chat.set({ msgs: [] }))
+onAppDataCleared('assistant', () => chat.set({ msgs: [] }))
+// Brain turns are never written, even if one is still in memory when this runs.
+export const persist = () => disk.set('history', chat.get().msgs.filter(m => not m.pending and not m.brain).map(({ role, text, meta }) => ({ role, text, meta })))
+export const push = (m: Msg) => {
+  chat.set(s => ({ msgs: [...s.msgs, m].slice(-100) }))
+  persist()
+}
+/** Shows a Second Brain turn for this session only. Never saved. */
+export const pushSession = (m: Msg) => chat.set(s => ({ msgs: [...s.msgs, { ...m, brain: true }].slice(-100) }))
+export const patchLast = (patch: Partial<Msg>) => chat.set(s => ({ msgs: s.msgs.map((m, i) => i == s.msgs.length - 1 ? { ...m, ...patch } : m) }))
+export fn clearChat() {
+  chat.set({ msgs: [] })
+  disk.set('history', [])
+}
+
+// Texts that start like an OS command keep the Assistant's normal path, so a command is never answered from notes instead.
+const COMMAND_START = /^(?:(?:hey|ok|okay)\s+veynor[,!]?\s*)?(?:please\s+)?(?:open|close|reopen|lock|go home|home|remind|reminders|my reminders|call|text|message|set|turn|play|pause|stop|start|run|sync|handoff|optimi[sz]e|storage|wallpaper|low power|e-?ink|reduce motion|performance|bottleneck|check for|note:|add note|make a pdf|convert|export|what'?s open|help)\b/i
+export const looksLikeCommand = (text: string) => COMMAND_START.test(text.trim())
+
+/** Step 1 of every question: classify first, then store. Returns the matching passages (empty means an ordinary question). */
+export fn beginQuestion(text: string): ReturnType<typeof brainMatches> {
+  const matches = looksLikeCommand(text) ? [] : brainMatches(text)
+  if matches.length > 0 {
+    pushSession({ role: 'user', text })
+  } else {
+    push({ role: 'user', text })
+  }
+  return matches
+}
+
+/** Answers a Second Brain match on this device. No permission for system control, no backend, no saving, whatever fails. */
+export async fn answerFromBrain(text: string, matches: ReturnType<typeof brainMatches>, o: Omit<RouteOptions, 'passages' | 'onToken'>): Promise<void> {
+  pushSession({ role: 'assistant', text: '', pending: true })
+  const r = await routeToBrain(text, { ...o, passages: matches, onToken: t => chat.set(s => ({ msgs: s.msgs.map((m, i) => i == s.msgs.length - 1 ? { ...m, text: m.text + t } : m) })) })
+  const sources = matches.map(({ title, location, text: passage }) => ({ title, location, text: passage }))
+  if o.signal.aborted {
+    patchLast({ text: chat.get().msgs.at(-1)?.text or 'Stopped.', pending: false, meta: 'stopped', sources })
+    return
+  }
+  const answer = r?.answer ? extractCommands(r.answer).text : ''
+  patchLast({ text: answer or r?.message or '', pending: false, meta: r?.meta ?? 'second brain · on this device', sources })
+}
+
+/** The standalone Second Brain "Ask" screen. Uses the Assistant's own on-device model setting and permission flow, never turns the model on,
+ *  and does not construct a model worker, ask to download model files or fetch anything unless the user has explicitly enabled it. */
+export async fn askBrainStandalone(question: string, o: { signal: AbortSignal; onToken: (t: string) => void; networkAllowed: () => Promise<boolean> }): Promise<BrainAnswer> {
+  const passages = brainMatches(question)
+  if passages.length == 0 {
+    return { status: 'no-match', passages: [], answer: null, message: 'Nothing in your Second Brain matches that, so there is no answer to give. Add notes about it, or ask in different words.' }
+  }
+  const r = await routeToBrain(question, { passages, localOn: assistantConfig.get().local, networkAllowed: o.networkAllowed, model: assistantConfig.get().localModel, signal: o.signal, onToken: o.onToken })
+  return r?.answer ? { status: 'answered', passages, answer: r.answer, message: '' } : { status: 'unavailable', passages, answer: null, message: r?.message ?? 'An AI answer is unavailable. Nothing was sent online.' }
+}

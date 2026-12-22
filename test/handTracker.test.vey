@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { MAX_ERRORS, makeFrameLoop } from '../src/kernel/handTracker'
+import { CLICK_HOLD_MS, type GestureFrame, type Point } from '../src/kernel/gestures'
+
+# A fake browser: schedule() queues the next frame, run(ms) delivers it at that time.
+const fakeBrowser = () => {
+  let queued: ((now: number) => void) | null = null
+  let next = 0
+  const cancelled: number[] = []
+  return {
+    schedule: (run: (now: number) => void) => { queued = run; next += 1; return next },
+    cancel: (handle: number) => { cancelled.push(handle); queued = null },
+    run: (ms: number) => { const fn = queued; queued = null; if fn { fn(ms) } },
+    pending: () => queued != null,
+    cancelled,
+  }
+}
+
+# Invented pinch hand (see gestures.test.vey for how hands are built).
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+const pinchHand = (): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[9] = at(0.5, 0.6)
+  ;[[8, 6, 0.44, true], [12, 10, 0.5, false], [16, 14, 0.46, false], [20, 18, 0.4, false]].forEach(([tip, joint, x, open]) => {
+    hand[joint as number] = at(x as number, 0.66)
+    hand[tip as number] = open ? at(x as number, 0.5) : at(x as number, 0.7)
+  })
+  hand[4] = at(hand[8].x + 0.02, hand[8].y)
+  return hand
+}
+
+test('the loop runs detection no faster than the frame cap', () => {
+  const browser = fakeBrowser()
+  let detects = 0
+  const loop = makeFrameLoop({ detect: () => { detects += 1; return null }, onFrame: () => {}, schedule: browser.schedule, cancel: browser.cancel, fps: 10 })
+  loop.start()
+  browser.run(0)
+  browser.run(30)
+  browser.run(60)
+  browser.run(100)
+  assert.equal(detects, 2, 'only frames at least 100 ms apart are analysed at 10 fps')
+  assert.ok(browser.pending(), 'it keeps asking for the next frame')
+})
+
+test('frames flow through the gesture rules: a held pinch becomes one click', () => {
+  const browser = fakeBrowser()
+  const acts: string[] = []
+  const loop = makeFrameLoop({
+    detect: () => pinchHand(), onFrame: (f: GestureFrame) => { if f.act { acts.push(f.act) } },
+    schedule: browser.schedule, cancel: browser.cancel, fps: 1000,
+  })
+  loop.start()
+  for (let t = 0; t <= CLICK_HOLD_MS + 100; t += 20) { browser.run(t) }
+  assert.deepEqual(acts, ['click'])
+})
+
+test('stop cancels the next frame and nothing runs afterwards', () => {
+  const browser = fakeBrowser()
+  let frames = 0
+  const loop = makeFrameLoop({ detect: () => null, onFrame: () => { frames += 1 }, schedule: browser.schedule, cancel: browser.cancel })
+  loop.start()
+  browser.run(0)
+  assert.equal(frames, 1)
+  loop.stop()
+  assert.equal(loop.running(), false)
+  assert.equal(browser.cancelled.length, 1)
+  browser.run(100)
+  assert.equal(frames, 1, 'a stopped loop does nothing')
+  loop.start()
+  assert.equal(loop.running(), true, 'it can be started again')
+})
+
+test('a few errors are survived, but repeated errors stop the loop', () => {
+  const browser = fakeBrowser()
+  let calls = 0
+  let reason = ''
+  const loop = makeFrameLoop({
+    detect: () => { calls += 1; if calls <= 2 or calls == 4 { throw new Error('bad frame') } return null },
+    onFrame: () => {}, onStop: (r: string) => { reason = r },
+    schedule: browser.schedule, cancel: browser.cancel, fps: 1000,
+  })
+  loop.start()
+  for (let t = 0; t < 10; t++) { browser.run(t * 10) }
+  assert.equal(reason, '', 'errors that are not in a row do not stop it')
+  assert.equal(loop.running(), true)
+
+  const second = fakeBrowser()
+  let stopped = ''
+  const broken = makeFrameLoop({ detect: () => { throw new Error('camera gone') }, onFrame: () => {}, onStop: (r: string) => { stopped = r }, schedule: second.schedule, cancel: second.cancel, fps: 1000 })
+  broken.start()
+  for (let t = 0; t < MAX_ERRORS + 2; t++) { second.run(t * 10) }
+  assert.match(stopped, /stopped after repeated errors/)
+  assert.equal(broken.running(), false)
+  assert.equal(second.pending(), false, 'no more frames are requested')
+})
+
+test('starting twice does not start two loops', () => {
+  const browser = fakeBrowser()
+  let schedules = 0
+  const loop = makeFrameLoop({ detect: () => null, onFrame: () => {}, schedule: (run) => { schedules += 1; return browser.schedule(run) }, cancel: browser.cancel })
+  loop.start()
+  loop.start()
+  assert.equal(schedules, 1)
+})

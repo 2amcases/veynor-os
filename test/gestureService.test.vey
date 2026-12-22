@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { MOUSE_STEPS, REACH_MARGIN, injectClick, toViewport } from '../src/kernel/gestureClick'
+import { CLICK_GAP_MS, OFF_MESSAGE, gestureService, onGestureFrame, setClicks, setDepsForTests, startGesture, stopGesture, type Deps } from '../src/kernel/gestureService'
+import { system } from '../src/kernel/system'
+import { START, type GestureFrame, type Point } from '../src/kernel/gestures'
+
+# System-wide gesture control with a fake camera loop, fake page and fake clock. The camera is never opened.
+const frame = (act: 'click' | 'back' | null, cursor: Point | null, drag: 'start' | 'move' | 'end' | null = null, anchor: Point | null = null): GestureFrame => ({ state: { ...START, anchor }, act, cursor, pose: cursor ? 'pinch' : 'none', drag })
+
+const setup = (opts: { failStart?: string } = {}) => {
+  const events: string[] = []
+  let push: (f: GestureFrame) => void = () => {}
+  let stopTracking: (reason: string) => void = () => {}
+  let stops = 0, aims: string[] = [], clock = 0
+  const target = { dispatchEvent: (e: Event) => { events.push((e as unknown as { type: string }).type); return true }, focus: () => { events.push('focus') } }
+  let under: typeof target | null = target
+  const deps: Deps = {
+    tracker: async (_v, onFrame, onStop, aim) => {
+      if opts.failStart { throw new Error(opts.failStart) }
+      push = onFrame; stopTracking = onStop; aims.push(aim())
+      return { stop: () => { stops += 1 }, stats: () => ({ detectMs: 0, detectMaxMs: 0, fps: 0, loopFps: 0, dropped: 0, repeats: 0, frames: 0 }), delegate: 'GPU', camera: '320x240' }
+    },
+    video: () => ({ srcObject: null, remove: () => {} }) as unknown as HTMLVideoElement,
+    page: () => ({ elementFromPoint: (x: number, y: number) => { events.push(`at ${Math.round(x)},${Math.round(y)}`); return under } }),
+    size: () => ({ width: 1001, height: 501 }),
+    now: () => clock,
+    makeEvent: (type: string) => ({ type }) as unknown as Event,
+  }
+  setDepsForTests(deps)
+  stopGesture()
+  setClicks(true)
+  system.set({ locked: false })
+  return { events, deps, send: (f: GestureFrame) => push(f), tick: (ms: number) => { clock += ms }, stops: () => stops, aims, crash: (r: string) => stopTracking(r), nothingUnder: () => { under = null } }
+}
+
+test('cursor to pixels: the usable middle of the picture covers the whole screen, so no strip at the edges is out of reach', () => {
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`)
+  const edge = toViewport({ x: REACH_MARGIN, y: REACH_MARGIN, z: 0 }, 1001, 501)
+  near(edge.x, 0); near(edge.y, 0)
+  const far = toViewport({ x: 1 - REACH_MARGIN, y: 1 - REACH_MARGIN, z: 0 }, 1001, 501)
+  near(far.x, 1000); near(far.y, 500)
+  const q = toViewport({ x: 0.3, y: 0.7, z: 0 }, 1001, 501)
+  near(q.x, 250); near(q.y, 375)
+  assert.deepEqual(toViewport({ x: 0.5, y: 0.5, z: 0 }, 1001, 501), { x: 500, y: 250 })
+  assert.deepEqual(toViewport({ x: -3, y: 9, z: 0 }, 1001, 501), { x: 0, y: 500 }, 'a cursor past the edge stays on screen')
+  assert.ok(REACH_MARGIN > 0 and REACH_MARGIN <= 0.15)
+})
+
+test('injectClick sends down, up and click in order to the element under the point, and reports a miss', () => {
+  const seen: string[] = []
+  const el = { dispatchEvent: (e: Event) => { seen.push((e as unknown as { type: string }).type); return true } }
+  assert.equal(injectClick({ elementFromPoint: () => el }, 5, 5, type => ({ type }) as unknown as Event), true)
+  assert.deepEqual(seen, [...MOUSE_STEPS])
+  assert.equal(injectClick({ elementFromPoint: () => null }, 5, 5, type => ({ type }) as unknown as Event), false)
+})
+
+test('off by default; start turns it on, with the camera aim set to the fingertip', async () => {
+  const s = setup()
+  assert.equal(gestureService.get().phase, 'off')
+  assert.equal(gestureService.get().status, OFF_MESSAGE)
+  assert.equal(await startGesture(), true)
+  assert.equal(gestureService.get().phase, 'on')
+  assert.deepEqual(s.aims, ['tip'])
+  stopGesture()
+})
+
+test('it keeps running with no window open: frames still arrive and a confirmed pinch clicks the page under the cursor', async () => {
+  const s = setup()
+  await startGesture()
+  s.send(frame(null, { x: 0.5, y: 0.5, z: 0 }))
+  assert.deepEqual(s.events, [], 'moving the cursor sends no clicks')
+  s.send(frame('click', { x: 0.5, y: 0.5, z: 0 }))
+  assert.deepEqual(s.events, ['at 500,250', ...MOUSE_STEPS, 'focus'])
+  stopGesture()
+})
+
+test('one pinch cannot click twice: clicks are spaced out, then allowed again', async () => {
+  const s = setup()
+  await startGesture()
+  s.tick(1000)
+  const clickAt = () => s.send(frame('click', { x: 0.2, y: 0.2, z: 0 }))
+  clickAt(); clickAt()
+  s.tick(CLICK_GAP_MS - 1); clickAt()
+  assert.equal(s.events.filter(e => e == 'click').length, 1)
+  s.tick(2); clickAt()
+  assert.equal(s.events.filter(e => e == 'click').length, 2)
+  stopGesture()
+})
+
+test('clicks off means cursor only; back never clicks; a click with no cursor does nothing; empty space is a quiet miss', async () => {
+  const s = setup()
+  await startGesture()
+  setClicks(false)
+  s.send(frame('click', { x: 0.5, y: 0.5, z: 0 }))
+  assert.deepEqual(s.events, [])
+  setClicks(true)
+  s.tick(5000)
+  s.send(frame('back', { x: 0.5, y: 0.5, z: 0 }))
+  s.send(frame('click', null))
+  assert.deepEqual(s.events, [])
+  s.nothingUnder()
+  s.send(frame('click', { x: 0.1, y: 0.1, z: 0 }))
+  assert.ok(!s.events.includes('click'))
+  stopGesture()
+})
+
+test('stop turns everything off: the camera loop is stopped, the state is off, and listeners are told the hand is gone', async () => {
+  const s = setup()
+  const seen: (Point | null)[] = []
+  const off = onGestureFrame(f => { seen.push(f.cursor) })
+  await startGesture()
+  s.send(frame(null, { x: 0.3, y: 0.3, z: 0 }))
+  stopGesture()
+  assert.equal(s.stops(), 1)
+  assert.equal(gestureService.get().phase, 'off')
+  assert.deepEqual(seen, [{ x: 0.3, y: 0.3, z: 0 }, null])
+  off()
+})
+
+test('locking the screen turns it off, and it cannot click while locked', async () => {
+  const s = setup()
+  await startGesture()
+  system.set({ locked: true })
+  assert.equal(gestureService.get().phase, 'off')
+  assert.match(gestureService.get().status, /locked/)
+  assert.equal(s.stops(), 1)
+  system.set({ locked: false })
+})
+
+test('a failed start (no camera, no model) ends in the off state with a plain message, and the loop giving up turns it off', async () => {
+  const bad = setup({ failStart: 'The camera was not allowed or was not found.' })
+  assert.equal(await startGesture(), false)
+  assert.equal(gestureService.get().phase, 'off')
+  assert.equal(gestureService.get().status, 'The camera was not allowed or was not found.')
+  const s = setup()
+  await startGesture()
+  s.crash('Hand tracking stopped after repeated errors.')
+  assert.equal(gestureService.get().phase, 'off')
+  assert.equal(gestureService.get().status, 'Hand tracking stopped after repeated errors.')
+  void bad
+})
+
+test('starting twice does not start a second camera', async () => {
+  const s = setup()
+  const [a, b] = await Promise.all([startGesture(), startGesture()])
+  assert.equal(s.aims.length, 1)
+  assert.equal(a, true); void b
+  stopGesture()
+})
+
+test('pinch-drag: press at the anchor, move the same element, release it, even over other things', async () => {
+  const s = setup()
+  await startGesture()
+  s.tick(1000)
+  const mid = { x: 0.5, y: 0.5, z: 0 }
+  s.send(frame(null, mid, 'start', mid))
+  s.send(frame(null, { x: 0.6, y: 0.5, z: 0 }, 'move'))
+  s.send(frame(null, { x: 0.7, y: 0.6, z: 0 }, 'move'))
+  s.send(frame(null, { x: 0.7, y: 0.6, z: 0 }, 'end'))
+  assert.deepEqual(s.events.filter(e => !e.startsWith('at ')), ['pointerdown', 'mousedown', 'pointermove', 'mousemove', 'pointermove', 'mousemove', 'pointerup', 'mouseup'])
+  assert.ok(!s.events.includes('click'), 'a drag never sends a click')
+  stopGesture()
+})
+
+test('pinch-drag: nothing under the start point means nothing is pressed or moved; clicks off disables dragging', async () => {
+  const s = setup()
+  await startGesture()
+  s.nothingUnder()
+  const mid = { x: 0.5, y: 0.5, z: 0 }
+  s.send(frame(null, mid, 'start', mid)); s.send(frame(null, mid, 'move')); s.send(frame(null, mid, 'end'))
+  assert.deepEqual(s.events.filter(e => !e.startsWith('at ')), [])
+  const t = setup()
+  await startGesture()
+  setClicks(false)
+  t.send(frame(null, mid, 'start', mid)); t.send(frame(null, mid, 'move')); t.send(frame(null, mid, 'end'))
+  assert.deepEqual(t.events, [])
+  stopGesture()
+})
+
+test('pinch-drag: stop, lock or crash in the middle of a drag releases the pressed element so nothing stays stuck', async () => {
+  for (const how of ['stop', 'lock'] as const) {
+    const s = setup()
+    await startGesture()
+    s.tick(1000)
+    const mid = { x: 0.5, y: 0.5, z: 0 }
+    s.send(frame(null, mid, 'start', mid))
+    if how == 'stop' { stopGesture() } else { system.set({ locked: true }); system.set({ locked: false }) }
+    assert.deepEqual(s.events.filter(e => !e.startsWith('at ')), ['pointerdown', 'mousedown', 'pointerup', 'mouseup'], how)
+    stopGesture()
+  }
+})

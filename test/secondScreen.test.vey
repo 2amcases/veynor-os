@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  checksum, codeProblem, createLimiter, fingerprintOf, isInput, packCode, pictureRect, readMessage, stateText, toHostPixels, toNormalized, unpackCode,
+  verificationCode, writeMessage, CODE_MAX_AGE_MS, MAX_TEXT,
+} from '../src/kernel/secondScreen'
+
+# Invented data only: fake SDP text, no network, no devices.
+const sdp = (fp: string) => `v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 ${fp}\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n`
+const FP_A = 'AA:BB:CC:DD:EE:FF:00:11'
+const FP_B = '11:22:33:44:55:66:77:88'
+const NOW = 1_800_000_000_000
+
+test('a pairing code round-trips, even with accents and line breaks in the text', async () => {
+  const text = sdp(FP_A) + 'a=x:Zoë ✓\r\n'
+  const code = await packCode('offer', text, NOW)
+  assert.ok(code.startsWith('VSS2.') or code.startsWith('VSS1.'))
+  const back = await unpackCode(code, NOW + 1000)
+  assert.deepEqual(back, { ok: true, kind: 'offer', sdp: text })
+  assert.deepEqual(await unpackCode(`  ${code.slice(0, 40)}\n${code.slice(40)}  `, NOW), { ok: true, kind: 'offer', sdp: text }, 'spaces and line breaks from copy and paste are ignored')
+})
+
+test('a bad, cut-off, mistyped, old or foreign code is refused with a clear reason', async () => {
+  const code = await packCode('answer', sdp(FP_B), NOW)
+  assert.equal((await unpackCode('', NOW)).ok, false)
+  assert.deepEqual(await unpackCode('', NOW), { ok: false, reason: 'empty' })
+  assert.deepEqual(await unpackCode('hello', NOW), { ok: false, reason: 'format' })
+  assert.deepEqual(await unpackCode(code.slice(0, -10), NOW), { ok: false, reason: 'check' })
+  const flipped = code.slice(0, 20) + (code[20] == 'A' ? 'B' : 'A') + code.slice(21)
+  assert.deepEqual(await unpackCode(flipped, NOW), { ok: false, reason: 'check' })
+  assert.deepEqual(await unpackCode(code, NOW + CODE_MAX_AGE_MS + 1), { ok: false, reason: 'expired' })
+  assert.deepEqual(await unpackCode(code, NOW - 61_000), { ok: false, reason: 'expired' }, 'a code from the future is not trusted either')
+  assert.deepEqual(await unpackCode('VSS1.' + 'a'.repeat(15_000), NOW), { ok: false, reason: 'too-long' })
+  const notSdp = await packCode('offer', 'hello world', NOW)
+  assert.deepEqual(await unpackCode(notSdp, NOW), { ok: false, reason: 'format' })
+  for reason in ['empty', 'format', 'check', 'expired', 'too-long'] as const { assert.ok(codeProblem(reason).length > 5) }
+})
+
+test('checksums differ for different text and are stable', () => {
+  assert.equal(checksum('abc'), checksum('abc'))
+  assert.notEqual(checksum('abc'), checksum('abd'))
+  assert.equal(checksum('').length, 6)
+})
+
+test('both devices work out the same six numbers, and a swapped device gives different ones', async () => {
+  const offer = sdp(FP_A), answer = sdp(FP_B)
+  assert.equal(fingerprintOf(offer), 'sha-256 AA:BB:CC:DD:EE:FF:00:11')
+  const host = await verificationCode(offer, answer)
+  const screen = await verificationCode(offer, answer)
+  assert.match(host!, /^\d{3} \d{3}$/)
+  assert.equal(host, screen)
+  const attacker = await verificationCode(offer, sdp('DE:AD:BE:EF:00:00:00:00'))
+  assert.notEqual(attacker, host)
+  assert.equal(await verificationCode('v=0', answer), null)
+})
+
+test('well-formed touch, mouse, wheel, key and text messages are accepted exactly', () => {
+  const ptr = { t: 'ptr', a: 'down', x: 0.25, y: 0.75, id: 1, kind: 'touch' }
+  assert.deepEqual(readMessage(writeMessage(ptr as any)), ptr)
+  assert.deepEqual(readMessage(JSON.stringify({ t: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: -120 })), { t: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: -120 })
+  assert.deepEqual(readMessage(JSON.stringify({ t: 'key', a: 'down', key: 'a', mods: { shift: true } })), { t: 'key', a: 'down', key: 'a', mods: { shift: true, ctrl: false, alt: false, meta: false } })
+  assert.deepEqual(readMessage(JSON.stringify({ t: 'key', a: 'up', key: 'Backspace', mods: {} }))?.t, 'key')
+  assert.deepEqual(readMessage(JSON.stringify({ t: 'text', s: 'hi 👋' })), { t: 'text', s: 'hi 👋' })
+  assert.deepEqual(readMessage(JSON.stringify({ t: 'hello', name: 'Chris tablet', width: 1280, height: 800 })), { t: 'hello', name: 'Chris tablet', width: 1280, height: 800 })
+  assert.deepEqual(readMessage('{"t":"bye"}'), { t: 'bye' })
+})
+
+test('anything out of range, mistyped or oversized is dropped', () => {
+  const bad = [
+    { t: 'ptr', a: 'down', x: 1.5, y: 0.5, id: 1, kind: 'touch' }, { t: 'ptr', a: 'down', x: -0.1, y: 0.5, id: 1, kind: 'touch' },
+    { t: 'ptr', a: 'down', x: NaN, y: 0.5, id: 1, kind: 'touch' }, { t: 'ptr', a: 'hover', x: 0.5, y: 0.5, id: 1, kind: 'touch' },
+    { t: 'ptr', a: 'down', x: 0.5, y: 0.5, id: 99, kind: 'touch' }, { t: 'ptr', a: 'down', x: 0.5, y: 0.5, id: 1, kind: 'laser' },
+    { t: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 1e9 }, { t: 'key', a: 'down', key: '<script>', mods: {} }, { t: 'key', a: 'down', key: 'a' },
+    { t: 'key', a: 'down', key: '', mods: {} }, { t: 'text', s: '' }, { t: 'text', s: 'x'.repeat(MAX_TEXT + 1) },
+    { t: 'hello', name: 'x', width: 0, height: 10 }, { t: 'size', width: 99999, height: 10 }, { t: 'run', code: 'evil()' }, { t: 5 }, null, [],
+  ]
+  for item in bad { assert.equal(readMessage(JSON.stringify(item)), null, JSON.stringify(item)) }
+  assert.equal(readMessage('not json'), null)
+  assert.equal(readMessage(''), null)
+  assert.equal(readMessage(42 as any), null)
+  assert.equal(readMessage('{"t":"text","s":"' + 'a'.repeat(5000) + '"}'), null)
+})
+
+test('only input messages are treated as input', () => {
+  assert.equal(isInput({ t: 'text', s: 'a' }), true)
+  assert.equal(isInput({ t: 'bye' }), false)
+  assert.equal(isInput({ t: 'hello', name: 'x', width: 1, height: 1 }), false)
+})
+
+test('the flood guard allows a burst, then a steady rate, and recovers with time', () => {
+  let clock = 0
+  const allow = createLimiter(10, 3, () => clock)
+  assert.deepEqual([allow(), allow(), allow(), allow()], [true, true, true, false])
+  clock = 100
+  assert.equal(allow(), true)
+  assert.equal(allow(), false)
+  clock = 5000
+  assert.deepEqual([allow(), allow(), allow(), allow()], [true, true, true, false], 'it never stores more than the burst')
+})
+
+test('touches on the picture map to the host screen, touches on the black bars are ignored', () => {
+  const box = { width: 1000, height: 500 }          # a wide tablet
+  const picture = { width: 1000, height: 1000 }     # a square host screen: bars left and right
+  assert.deepEqual(pictureRect(box, picture), { left: 250, top: 0, width: 500, height: 500 })
+  assert.deepEqual(toNormalized(500, 250, box, picture), { x: 0.5, y: 0.5 })
+  assert.deepEqual(toNormalized(250, 0, box, picture), { x: 0, y: 0 })
+  assert.deepEqual(toNormalized(750, 500, box, picture), { x: 1, y: 1 })
+  assert.equal(toNormalized(100, 250, box, picture), null)
+  assert.equal(toNormalized(900, 250, box, picture), null)
+  assert.equal(pictureRect({ width: 0, height: 10 }, picture), null)
+  assert.equal(toNormalized(1, 1, box, { width: 0, height: 0 }), null)
+  assert.deepEqual(pictureRect({ width: 800, height: 800 }, { width: 1600, height: 800 }), { left: 0, top: 200, width: 800, height: 400 })
+})
+
+test('host pixels stay inside the host screen', () => {
+  assert.deepEqual(toHostPixels(0.5, 0.5, { width: 1280, height: 800 }), { x: 640, y: 400 })
+  assert.deepEqual(toHostPixels(1, 1, { width: 1280, height: 800 }), { x: 1279, y: 799 })
+  assert.deepEqual(toHostPixels(0, 0, { width: 1280, height: 800 }), { x: 0, y: 0 })
+})
+
+test('status text always says something for every state', () => {
+  for role in ['host', 'screen'] as const { for state in ['idle', 'making', 'waiting', 'verify', 'sharing', 'ended', 'failed'] as const { assert.ok(stateText(role, state).length > 4, `${role} ${state}`) } }
+  assert.match(stateText('host', 'failed'), /same Wi-Fi/)
+})
+
+test('a real-sized connection description is squeezed to a copyable size and still round-trips', async () => {
+  const codecs = Array.from({ length: 60 }, (_, i) => `a=rtpmap:${96 + i} VP8/90000\r\na=rtcp-fb:${96 + i} nack pli\r\na=fmtp:${96 + i} max-fr=30;max-fs=3600\r\n`).join('')
+  const big = sdp(FP_A) + codecs + 'a=candidate:1 1 udp 2113937151 abcd1234-aaaa-bbbb-cccc-1234567890ab.local 54321 typ host\r\n'
+  const code = await packCode('offer', big, NOW)
+  assert.ok(code.length < big.length / 2, `code ${code.length} should be far smaller than ${big.length}`)
+  assert.deepEqual(await unpackCode(code, NOW), { ok: true, kind: 'offer', sdp: big })
+})

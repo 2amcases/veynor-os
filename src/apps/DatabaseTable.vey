@@ -1,0 +1,153 @@
+import { useEffect, useRef, useState } from 'react'
+import { pagesStore } from '../kernel/pagesStore'
+import { FILTER_OPS, MAX_COLUMNS, TITLE_COLUMN, addColumn, addRow, cellOf, columnName, columnsOf, moveColumn, needsValue, removeColumn, renameColumn, rowsOf, setCell, setFilters, setSort, unmakeDatabase } from '../kernel/databases'
+import { childrenOf, deletePage, type Filter, type FilterOp, type Page } from '../kernel/pages'
+import { Icon } from '../shell/icons'
+
+# Notes workspace, stage 5: the table screen. All the rules (columns, rows,
+# cells, filters, sort) are in src/kernel/databases.vey and tested there; this
+# file only draws them and passes what the person typed back to those rules.
+
+const change = (run: (pages: Page[]) => Page[]) => pagesStore.set(s => ({ pages: run(s.pages) }))
+
+# A text box that keeps what is being typed to itself and hands it over when
+# the person leaves the box or presses Enter, so the encrypted store is not
+# rewritten on every key.
+fn CellInput({ value, label, className, onCommit }: { value: string; label: string; className?: string; onCommit: (text: string) => void }) {
+  const [text, setText] = useState(value)
+  const editing = useRef(false)
+  useEffect(() => {
+    if not editing.current {
+      setText(value)
+    }
+  }, [value])
+  return <input className={className ?? 'pg-cell'} value={text} aria-label={label}
+    onFocus={() => { editing.current = true }}
+    onChange={e => setText(e.target.value)}
+    onBlur={() => {
+      editing.current = false
+      if text != value {
+        onCommit(text)
+      }
+    }}
+    onKeyDown={e => {
+      if e.key == 'Enter' {
+        e.currentTarget.blur()
+      }
+    }} />
+}
+
+export fn TableView({ id, onOpen }: { id: string; onOpen: (id: string) => void }) {
+  const pages = pagesStore.use(s => s.pages)
+  const table = pages.find(p => p.id == id)
+  const [menuFor, setMenuFor] = useState<string | null>(null)
+  const [sureColumn, setSureColumn] = useState<string | null>(null)
+  const [sureBack, setSureBack] = useState(false)
+  const [focusRow, setFocusRow] = useState<string | null>(null)
+  const wrap = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if focusRow {
+      wrap.current?.querySelector<HTMLInputElement>(`[data-row="${focusRow}"] input`)?.focus()
+      setFocusRow(null)
+    }
+  }, [focusRow, pages])
+  if not table or not table.database {
+    return null
+  }
+  const { columns, filters, sort } = table.database
+  const rows = rowsOf(pages, id)
+  const total = childrenOf(pages, id).length
+  const choices = [{ id: TITLE_COLUMN, name: 'Name' }, ...columns.map(c => ({ id: c.id, name: c.name }))]
+  const newRow = () => {
+    const before = new Set(childrenOf(pages, id).map(p => p.id))
+    const next = addRow(pages, id)
+    const added = next.find(p => p.parentId == id and not before.has(p.id))
+    pagesStore.set({ pages: next })
+    setFocusRow(added ? added.id : null)
+  }
+  const updateFilter = (index: number, patch: Partial<Filter>) => change(p => setFilters(p, id, filters.map((f, i) => i == index ? { ...f, ...patch } : f)))
+  return (<section className="pg-table-section" aria-label="Table">
+    <div className="pg-table-tools">
+      <button className="btn ghost" onClick={() => change(p => setFilters(p, id, [...filters, { columnId: TITLE_COLUMN, op: 'contains', value: '' }]))} disabled={filters.length >= 10}>Add filter</button>
+      <label className="pg-sort"><span>Sort by</span>
+        <select className="field" aria-label="Sort by" value={sort?.columnId ?? ''} onChange={e => change(p => setSort(p, id, e.target.value ? { columnId: e.target.value, dir: sort?.dir ?? 'asc' } : null))}>
+          <option value="">Order added</option>
+          {choices.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+      </label>
+      {sort and <button className="btn ghost" aria-label={sort.dir == 'asc' ? 'Sorted A to Z, tap for Z to A' : 'Sorted Z to A, tap for A to Z'} onClick={() => change(p => setSort(p, id, { columnId: sort.columnId, dir: sort.dir == 'asc' ? 'desc' : 'asc' }))}>{sort.dir == 'asc' ? 'A → Z' : 'Z → A'}</button>}
+    </div>
+    {filters.map((filter, index) => (<div key={index} className="pg-filter" role="group" aria-label={`Filter ${index + 1}`}>
+      <select className="field" aria-label="Filter column" value={filter.columnId} onChange={e => updateFilter(index, { columnId: e.target.value })}>{choices.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
+      <select className="field" aria-label="Filter kind" value={filter.op} onChange={e => updateFilter(index, { op: e.target.value as FilterOp })}>{FILTER_OPS.map(o => <option key={o.op} value={o.op}>{o.label}</option>)}</select>
+      {needsValue(filter.op) and <CellInput className="field" label="Filter value" value={filter.value} onCommit={text => updateFilter(index, { value: text })} />}
+      <button className="pg-x" aria-label="Remove filter" onClick={() => change(p => setFilters(p, id, filters.filter((_, i) => i != index)))}><Icon name="close" size={14} /></button>
+    </div>))}
+    {filters.length > 0 and <p className="muted small" role="status">Showing {rows.length} of {total} rows. {filters.length == 1 ? 'One filter is on.' : `${filters.length} filters are on.`}</p>}
+    <div className="pg-table-wrap" ref={wrap}>
+      <table className="pg-table">
+        <thead><tr>
+          <th scope="col"><span className="pg-th">Name</span></th>
+          {columns.map((column, index) => (<th key={column.id} scope="col">
+            <div className="pg-th">
+              <CellInput className="pg-cell pg-head" label={`Column name: ${column.name}`} value={column.name} onCommit={text => change(p => renameColumn(p, id, column.id, text))} />
+              <button className="pg-x" aria-label={`Options for column ${column.name}`} aria-expanded={menuFor == column.id} onClick={() => {
+                setMenuFor(menuFor == column.id ? null : column.id)
+                setSureColumn(null)
+              }}>⋯</button>
+            </div>
+            {menuFor == column.id and (<div className="pg-colmenu" role="group" aria-label={`Column ${column.name}`}>
+              <button disabled={index == 0} onClick={() => change(p => moveColumn(p, id, column.id, index - 1))}>← Move left</button>
+              <button disabled={index == columns.length - 1} onClick={() => change(p => moveColumn(p, id, column.id, index + 1))}>Move right →</button>
+              {sureColumn == column.id
+                ? <button className="danger" onClick={() => {
+                  change(p => removeColumn(p, id, column.id))
+                  setMenuFor(null)
+                  setSureColumn(null)
+                }}>Tap again: delete column and its text</button>
+                : <button onClick={() => setSureColumn(column.id)}>Delete column</button>}
+            </div>)}
+          </th>))}
+          <th scope="col" className="pg-th-add"><button className="pg-x" aria-label="Add a column" disabled={columns.length >= MAX_COLUMNS} onClick={() => change(p => addColumn(p, id))}><Icon name="plus" size={14} /></button></th>
+        </tr></thead>
+        <tbody>
+          {rows.map(row => (<tr key={row.id} data-row={row.id}>
+            <td><div className="pg-name-cell">
+              <CellInput label={`Name of row ${row.title or 'untitled'}`} value={row.title} onCommit={text => change(p => setCell(p, row.id, TITLE_COLUMN, text))} />
+              <button className="pg-x" aria-label={`Open ${row.title or 'untitled row'} as a page`} onClick={() => onOpen(row.id)}><Icon name="chevron" size={14} /></button>
+            </div></td>
+            {columns.map(column => (<td key={column.id}><CellInput label={`${column.name} of ${row.title or 'untitled row'}`} value={cellOf(row, column.id)} onCommit={text => change(p => setCell(p, row.id, column.id, text))} /></td>))}
+            <td className="pg-td-end"><button className="pg-x" aria-label={`Delete row ${row.title or 'untitled'}`} onClick={() => change(p => deletePage(p, row.id))}><Icon name="trash" size={14} /></button></td>
+          </tr>))}
+        </tbody>
+      </table>
+      {columns.length == 0 and <p className="muted small pg-hint">Tap + to add a column.</p>}
+      {rows.length == 0 and <p className="muted small pg-hint">{total > 0 ? 'No rows match the filters.' : 'No rows yet.'}</p>}
+    </div>
+    <div className="row gap-sm">
+      <button className="btn" onClick={newRow}>New row</button>
+      {sureBack
+        ? <button className="btn danger" onClick={() => {
+          change(p => unmakeDatabase(p, id))
+          setSureBack(false)
+        }}>Tap again: turn back into a page</button>
+        : <button className="btn ghost" onClick={() => setSureBack(true)}>Turn back into a page</button>}
+    </div>
+    {sureBack and <p className="muted small">The rows stay as pages inside it, but the columns, filters and sort are removed.</p>}
+  </section>)
+}
+
+# On a row's own page: its table columns as boxes to fill in, above the writing.
+export fn RowProperties({ row }: { row: Page }) {
+  const parent = pagesStore.use(s => s.pages.find(p => p.id == row.parentId))
+  const current = pagesStore.use(s => s.pages.find(p => p.id == row.id)) ?? row
+  if not parent or not parent.database or parent.deleted or parent.database.columns.length == 0 {
+    return null
+  }
+  return (<section className="pg-props" aria-label={`Details from the table ${parent.title or 'Untitled'}`}>
+    {parent.database.columns.map(column => (<label key={column.id} className="pg-prop">
+      <span>{columnName(parent, column.id)}</span>
+      <CellInput className="field" label={column.name} value={cellOf(current, column.id)} onCommit={text => change(p => setCell(p, row.id, column.id, text))} />
+    </label>))}
+  </section>)
+}

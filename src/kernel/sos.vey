@@ -1,0 +1,70 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+
+# Country selection is public; personal contact details stay in the vault.
+# Never infer an emergency number from language, IP address, or GPS.
+export const SOS_REGIONS = [
+  { id: 'us', name: 'United States', number: '911', source: 'https://www.911.gov/calling-911/frequently-asked-questions/' },
+  { id: 'eu', name: 'European Union', number: '112', source: 'https://digital-strategy.ec.europa.eu/en/policies/112' },
+  { id: 'uk', name: 'United Kingdom', number: '999', source: 'https://www.gov.uk/guidance/999-and-112-the-uks-national-emergency-numbers' },
+  { id: 'au', name: 'Australia', number: '000', source: 'https://www.triplezero.gov.au/' },
+] as const
+export interface SOSContact { name: string; number: string }
+export interface SOSLocation { latitude: number; longitude: number; accuracy: number; at: number }
+const preferences = storageFor('system.sos.prefs')
+const disk = secureStorageFor('system.sos')
+export const sosRegion = (id: unknown) => SOS_REGIONS.find(region => region.id == id)
+export const normalizeContactNumber = (value: unknown): string | null => {
+  if typeof value != 'string' or value.length > 60 or not /^[+\d ()\-.]+$/.test(value) { return null }
+  const number = value.replace(/[ ()\-.]/g, '')
+  return /^\+?\d{7,15}$/.test(number) ? number : null
+}
+export fn readSOSContact(value: unknown): SOSContact | null {
+  if not value or typeof value != 'object' { return null }
+  const raw = value as SOSContact
+  const number = normalizeContactNumber(raw.number)
+  return number and typeof raw.name == 'string' and raw.name.trim() ? { name: raw.name.replace(/[\r\n\t]/g, ' ').trim().slice(0, 60), number } : null
+}
+export const sos = createStore<{ region: string; contact: SOSContact | null }>({ region: sosRegion(preferences.get('region', ''))?.id ?? '', contact: null })
+onVaultOpen(() => sos.set({ contact: readSOSContact(disk.get('contact', null)) }))
+onVaultClose(() => sos.set({ contact: null }))
+onAppDataCleared('system.sos', () => sos.set({ contact: null }))
+export const sosSettings = {
+  setRegion(id: string) {
+    if id != '' and not sosRegion(id) { return false }
+    preferences.set('region', id)
+    sos.set({ region: id })
+    return true
+  },
+  setContact(value: unknown) {
+    const contact = readSOSContact(value)
+    if not vaultOpen() or not contact { return false }
+    disk.set('contact', contact)
+    sos.set({ contact })
+    return true
+  },
+  clearContact() {
+    if not vaultOpen() { return }
+    disk.remove('contact')
+    sos.set({ contact: null })
+  },
+}
+export fn readSOSLocation(position: { coords: { latitude: number; longitude: number; accuracy: number }; timestamp: number }, now = Date.now()): SOSLocation | null {
+  const { latitude, longitude, accuracy } = position.coords
+  const at = position.timestamp
+  if not [latitude, longitude, accuracy, at].every(Number.isFinite) or Math.abs(latitude) > 90 or Math.abs(longitude) > 180 or accuracy < 0 or at > now + 5000 or now - at > 120_000 { return null }
+  return { latitude, longitude, accuracy, at }
+}
+export const freshSOSLocation = (location: SOSLocation | null, now = Date.now()) => location and now >= location.at - 5000 and now - location.at <= 300_000 ? location : null
+export fn buildSOSMessage(location: SOSLocation | null, now = Date.now()): string {
+  const point = freshSOSLocation(location, now)
+  const message = 'I need help. Please contact me.'
+  if not point { return `${message} Location not shared.` }
+  const coordinates = `${point.latitude.toFixed(6)},${point.longitude.toFixed(6)}`
+  return `${message}\nLocation captured ${new Date(point.at).toISOString()} (accuracy about ${Math.ceil(point.accuracy)} m).\nhttps://www.google.com/maps?q=${coordinates}`
+}
+export fn buildSOSSms(number: string, message: string): string | null {
+  const clean = normalizeContactNumber(number)
+  return clean ? `sms:${clean}?&body=${encodeURIComponent(message.slice(0, 2000))}` : null
+}

@@ -1,0 +1,58 @@
+# Gesture Lab diagnostics: how fast is hand tracking really running? Plain numbers, no camera in the way.
+# Everything stays in memory on this device for the last second. No pictures and no hand points are kept.
+#   detectMs  average time the hand model took to look at one new camera picture (and the slowest one)
+#   fps       NEW camera pictures analysed per second: the effective frame rate
+#   loopFps   times the loop ran per second (it also runs on repeated pictures so the hold timers keep counting)
+#   dropped   loop turns that never happened because the previous one ran late (total since Start)
+export interface Diagnostics {
+  detectMs: number
+  detectMaxMs: number
+  fps: number
+  loopFps: number
+  dropped: number
+  repeats: number
+  frames: number
+}
+
+export const NO_STATS: Diagnostics = { detectMs: 0, detectMaxMs: 0, fps: 0, loopFps: 0, dropped: 0, repeats: 0, frames: 0 }
+
+export interface Sample { now: number; detectMs: number; fresh: boolean }
+
+export interface Recorder { record: (sample: Sample) => void; snapshot: (now: number) => Diagnostics; reset: () => void }
+
+# minGap: the wanted time between loop turns (1000 / frame cap). A turn that arrives more than
+# 1.5 gaps after the one before it means at least one turn was missed.
+export fn makeRecorder(minGap: number, windowMs: number = 1000): Recorder {
+  let samples: Sample[] = []
+  let last = -Infinity
+  let dropped = 0
+  let repeats = 0
+  let frames = 0
+  return {
+    record(sample) {
+      if last != -Infinity and sample.now - last > minGap * 1.5 { dropped += Math.round((sample.now - last) / minGap) - 1 }
+      last = sample.now
+      frames += 1
+      if not sample.fresh { repeats += 1 }
+      samples.push(sample)
+    },
+    snapshot(now) {
+      samples = samples.filter(s => now - s.now <= windowMs)
+      const fresh = samples.filter(s => s.fresh)
+      const total = fresh.reduce((sum, s) => sum + s.detectMs, 0)
+      return {
+        detectMs: fresh.length > 0 ? total / fresh.length : 0,
+        detectMaxMs: fresh.reduce((m, s) => Math.max(m, s.detectMs), 0),
+        fps: fresh.length * 1000 / windowMs,
+        loopFps: samples.length * 1000 / windowMs,
+        dropped, repeats, frames,
+      }
+    },
+    reset() { samples = []; last = -Infinity; dropped = 0; repeats = 0; frames = 0 },
+  }
+}
+
+# One short line for the screen, e.g. "GPU - camera 320x240 - look 8.2 ms (max 14) - 29.0 fps - 3 dropped".
+export fn describe(stats: Diagnostics, delegate: string, camera: string): string {
+  return `${delegate} - camera ${camera} - look ${stats.detectMs.toFixed(1)} ms (max ${Math.round(stats.detectMaxMs)}) - ${stats.fps.toFixed(1)} fps - ${stats.dropped} dropped`
+}

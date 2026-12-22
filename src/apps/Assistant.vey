@@ -1,0 +1,254 @@
+import { useEffect, useRef, useState } from 'react'
+import { hasPermission, requestPermission, system, type AppProps } from '../kernel/system'
+import { askOnline, assistantConfig, contextFor, extractCommands, warmOnline } from '../kernel/assistant'
+import { askLocal, localModelInfo, localStatus } from '../kernel/localLlm'
+import { onlineHistory } from '../kernel/assistantSecondBrain'
+import { answerFromBrain, beginQuestion, chat, clearChat, patchLast, persist, push } from '../kernel/assistantChat'
+import { canListen, listen, speak, stopSpeaking } from '../kernel/speech'
+import { interpret } from './assistantBrain'
+import { AppPage } from './ui'
+import { Icon } from '../shell/icons'
+
+# #76 Fast, snappy Assistant. Local answers land before the next frame;
+# online answers stream in token by token and can be stopped with Escape.
+# History lives in kernel/assistantChat.vey (outside the component): a command like "call …" opens another app, which unmounts this screen before the reply comes back.
+const SUGGESTIONS = ['open notes', 'remind me to stretch in 20 minutes', 'close others', 'what\'s open', 'bottleneck check', 'lock']
+const clock = () => performance.now()
+const ms = (t: number) => t < 1 ? '<1 ms' : t < 1000 ? `${Math.round(t)} ms` : `${(t / 1000).toFixed(1)} s`
+export default fn Assistant({ appId }: AppProps) {
+  const msgs = chat.use(s => s.msgs)
+  const online = assistantConfig.use(c => c.online)
+  const voice = assistantConfig.use(c => c.voice)
+  const localOn = assistantConfig.use(c => c.local)
+  const model = localStatus.use(s => s)
+  const [input, setInput] = useState('')
+  const [listening, setListening] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const end = useRef<HTMLDivElement>(null)
+  const field = useRef<HTMLInputElement>(null)
+  const abort = useRef<AbortController | null>(null)
+  const stopListening = useRef<() => void>(() => {
+
+  })
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' })
+  }, [msgs])
+  useEffect(() => {
+    warmOnline()
+    return () => {
+      abort.current?.abort()
+      stopListening.current()
+      stopSpeaking()
+    }
+  }, [])
+  const stop = () => {
+    abort.current?.abort()
+    abort.current = null
+  }
+  const send = async (raw = input) => {
+    const text = raw.trim()
+    if not text or busy {
+      return
+    }
+    setInput('')
+    stop()
+    // Classify against the Second Brain before the question is stored. A match is answered on this device only, with no system-control permission, and is never saved.
+    const matches = beginQuestion(text)
+    if matches.length > 0 {
+      setBusy(true)
+      const controller = new AbortController()
+      abort.current = controller
+      try {
+        await answerFromBrain(text, matches, {
+          localOn,
+          networkAllowed: async () => hasPermission(appId, 'network') or (await requestPermission(appId, 'network')),
+          model: assistantConfig.get().localModel,
+          threads: system.get().tuning.workerThreads,
+          signal: controller.signal,
+        })
+      } finally {
+        setBusy(false)
+        abort.current = null
+      }
+      return
+    }
+    const allowed = hasPermission(appId, 'system.control') or (await requestPermission(appId, 'system.control'))
+    if not allowed {
+      push({ role: 'assistant', text: 'I need permission to control the system to do that. You can allow it next time you ask.' })
+      return
+    }
+    const started = clock()
+    const local = interpret(text)
+    if local != null {
+      push({ role: 'assistant', text: local, meta: `local · ${ms(clock() - started)}` })
+      if voice {
+        void speak(local, 'en', appId)
+      }
+      return
+    }
+    let localNote = ''
+    if localOn {
+      if not hasPermission(appId, 'network') and not (await requestPermission(appId, 'network')) {
+        push({ role: 'assistant', text: 'The on-device model needs the network permission once, to download its files.' })
+        return
+      }
+      setBusy(true)
+      const controller = new AbortController()
+      abort.current = controller
+      push({ role: 'assistant', text: '', pending: true })
+      try {
+        const history = chat.get().msgs.filter(m => not m.pending).slice(-12).map(m => ({ role: m.role, text: m.text }))
+        const reply = await askLocal(history, {
+          signal: controller.signal,
+          model: assistantConfig.get().localModel,
+          context: contextFor(),
+          threads: system.get().tuning.workerThreads,
+          onToken: t => chat.set(s => ({ msgs: s.msgs.map((m, i) => i == s.msgs.length - 1 ? { ...m, text: m.text + t } : m) })),
+        })
+        const { text: shown, commands: cmds } = extractCommands(reply)
+        const results = cmds.map(c => interpret(c)).filter((r): r is string => !!r)
+        const finalText = [shown, ...results.map(r => `✓ ${r}`)].filter(Boolean).join('\n') or 'Done.'
+        patchLast({ text: finalText, pending: false, meta: `on this device · ${localModelInfo(assistantConfig.get().localModel).name.toLowerCase()} · ${ms(clock() - started)}` })
+        if voice {
+          void speak(shown or finalText, 'en', appId)
+        }
+        setBusy(false)
+        abort.current = null
+        persist()
+        return
+      } catch (err) {
+        const aborted = controller.signal.aborted
+        setBusy(false)
+        abort.current = null
+        if aborted {
+          patchLast({ text: chat.get().msgs.at(-1)?.text or 'Stopped.', pending: false, meta: 'stopped' })
+          persist()
+          return
+        }
+        if not online {
+          patchLast({ text: `The on-device model could not answer: ${(err as Error).message}`, pending: false, meta: 'on this device · failed' })
+          persist()
+          return
+        }
+        chat.set(s => ({ msgs: s.msgs.slice(0, -1) }))
+        localNote = 'on-device model failed, used online · '
+      }
+    }
+    if not online {
+      push({ role: 'assistant', text: 'I don\'t know that one offline. Say "help" for what I can do here, or turn on the on-device model or online answers in Settings → Assistant for everything else.', meta: 'local' })
+      return
+    }
+    if not hasPermission(appId, 'network') and not (await requestPermission(appId, 'network')) {
+      push({ role: 'assistant', text: 'Online answers need the network permission.' })
+      return
+    }
+    setBusy(true)
+    const controller = new AbortController()
+    abort.current = controller
+    push({ role: 'assistant', text: '', pending: true })
+    let firstToken = 0
+    try {
+      const history = onlineHistory(chat.get().msgs.filter(m => not m.pending))
+      const reply = await askOnline(history, {
+        signal: controller.signal,
+        onToken: t => {
+          if not firstToken {
+            firstToken = clock()
+          }
+          chat.set(s => ({ msgs: s.msgs.map((m, i) => i == s.msgs.length - 1 ? { ...m, text: m.text + t } : m) }))
+        },
+      })
+      const { text: shown, commands: cmds } = extractCommands(reply)
+      const results = cmds.map(c => interpret(c)).filter((r): r is string => !!r)
+      const finalText = [shown, ...results.map(r => `✓ ${r}`)].filter(Boolean).join('\n') or 'Done.'
+      patchLast({ text: finalText, pending: false, meta: `${localNote}online · first word ${ms((firstToken or clock()) - started)} · total ${ms(clock() - started)}` })
+      if voice {
+        void speak(shown or finalText, 'en', appId)
+      }
+    } catch (err) {
+      const aborted = controller.signal.aborted
+      patchLast({ text: aborted ? (chat.get().msgs.at(-1)?.text or 'Stopped.') : `Couldn't get an online answer: ${(err as Error).message}`, pending: false, meta: aborted ? 'stopped' : 'online · failed' })
+    } finally {
+      setBusy(false)
+      abort.current = null
+      persist()
+    }
+  }
+  const toggleMic = async () => {
+    if listening {
+      stopListening.current()
+      return
+    }
+    if not canListen() {
+      push({ role: 'assistant', text: 'Voice input isn\'t supported in this browser. Try Chrome or Edge.' })
+      return
+    }
+    if not hasPermission(appId, 'microphone') and not (await requestPermission(appId, 'microphone')) {
+      return
+    }
+    setListening(true)
+    let heard = ''
+    stopListening.current = listen({
+      lang: 'en',
+      onText: (t, final) => {
+        heard = t
+        setInput(t)
+        if final {
+          stopListening.current()
+          void send(t)
+        }
+      },
+      onError: m => {
+        push({ role: 'assistant', text: m })
+      },
+      onEnd: () => {
+        setListening(false)
+        if heard and not chat.get().msgs.some(m => m.text == heard and m.role == 'user') {
+          setInput(heard)
+        }
+      },
+    })
+  }
+  const recall = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if e.key == 'ArrowUp' and not input {
+      const last = [...msgs].reverse().find(m => m.role == 'user')
+      if last {
+        e.preventDefault()
+        setInput(last.text)
+      }
+    }
+    if e.key == 'Escape' {
+      if busy {
+        stop()
+      } else {
+        setInput('')
+      }
+    }
+  }
+  const openCount = system.use(s => s.windows.length)
+  const chips = msgs.length ? [] : SUGGESTIONS.filter(s => s != 'close others' or openCount > 1)
+  return (<AppPage title="Assistant" actions={<>
+    <span className={`assistant-mode ${online ? 'online' : ''}`} title={online ? 'Local first, online for the rest' : 'Local only'}>{localOn and online ? 'on device + online' : localOn ? 'on device' : online ? 'local + online' : 'local'}</span>
+    <button className="btn ghost" onClick={clearChat}>Clear</button>
+  </>}>
+    <div className="chat">
+      {msgs.length == 0 and <p className="muted empty">Ask for anything Veynor can do. Local answers are instant{online ? '; other answers come from your selected backend.' : '. Turn on online answers in Settings → Assistant for everything else.'}</p>}
+      {!!chips.length and <div className="chips">{chips.map(c => <button key={c} className="tag-chip" onClick={() => void send(c)}>{c}</button>)}</div>}
+      {msgs.map((m, i) => (<div key={i} className={`bubble ${m.role}${m.pending ? ' pending' : ''}`}>
+        {m.text or (m.pending ? (model.phase == 'downloading' ? <span role="status">Downloading the on-device model, {model.percent}%. This happens once.</span> : model.phase == 'loading' ? <span role="status">Waking the model…</span> : <span className="typing" aria-label="Thinking"><i /><i /><i /></span>) : '')}
+        {m.pending and m.text and <span className="cursor" aria-hidden="true" />}
+        {m.meta and not m.pending and <span className="bubble-meta">{m.meta}</span>}
+        {!!m.sources?.length and not m.pending and <div className="small" role="group" aria-label="Sources from your Second Brain"><strong>Sources</strong>{m.sources.map((p, n) => <div key={n}><div className="muted">[{n + 1}] {p.title} · {p.location}</div><div style={{ whiteSpace: 'pre-wrap' }}>{p.text}</div></div>)}</div>}
+      </div>))}
+      <div ref={end} />
+    </div>
+    <form className="chat-input" onSubmit={e => {
+      e.preventDefault()
+      void send()
+    }}>
+      <input ref={field} className="field" autoFocus placeholder={listening ? 'Listening…' : 'Ask Veynor'} value={input} onChange={e => setInput(e.target.value)} onKeyDown={recall} aria-label="Ask Veynor" />
+      {canListen() and <button type="button" className={`btn ghost mic ${listening ? 'on' : ''}`} aria-label={listening ? 'Stop listening' : 'Speak'} aria-pressed={listening} onClick={() => void toggleMic()}>{listening ? <Icon name="stop" size={16} /> : <Icon name="mic" size={20} />}</button>}
+      {busy ? <button type="button" className="btn ghost" onClick={stop} aria-label="Stop">Stop</button> : <button className="btn" type="submit">Send</button>}
+    </form>
+  </AppPage>)
+}

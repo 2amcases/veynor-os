@@ -1,0 +1,7 @@
+[package]
+name = "vhand-send"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vhand-proto = { path = "../proto" }

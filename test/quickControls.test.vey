@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Control panel switches: brightness and sound work anywhere, Wi-Fi and Bluetooth only when the host really has them.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const Q = await import('../src/kernel/quickControls.vey')
+const { appVolume } = await import('../src/kernel/audio.vey')
+
+after(() => {
+  hooks.deregister()
+  delete (globalThis as { window?: unknown }).window
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+const hostCalls: string[] = []
+let wifiOn = true
+let failWifi = false
+const host = { name: 'linux', battery: async () => null, online: () => true, telephony: { dial: async () => undefined }, sms: null, device: {
+  wifi: { get: async () => wifiOn, set: async (on: boolean) => { hostCalls.push(`wifi:${on}`); if (failWifi) { throw new Error('no radio') } wifiOn = on } },
+  bluetooth: { get: async () => false, set: async (on: boolean) => { hostCalls.push(`bluetooth:${on}`) } },
+  brightness: { get: async () => 0.6, set: async (level: number) => { hostCalls.push(`brightness:${level}`) } },
+  volume: { get: async () => 0.4, set: async (level: number) => { hostCalls.push(`volume:${level}`) } },
+} }
+
+test('a browser has no Wi-Fi or Bluetooth switch, and doing nothing is the safe answer', async () => {
+  ;(globalThis as { window?: unknown }).window = {}
+  assert.equal(Q.hostHas('wifi'), false)
+  assert.equal(Q.hostHas('bluetooth'), false)
+  await Q.toggleSwitch('wifi')
+  await Q.refreshDevice()
+  assert.equal(Q.device.get().wifi, null)
+})
+
+test('brightness never goes below the minimum (the screen cannot be made black) and is remembered', () => {
+  Q.setBrightness(0)
+  assert.equal(Q.device.get().brightness, Q.MIN_BRIGHTNESS)
+  Q.setBrightness(5)
+  assert.equal(Q.device.get().brightness, 1)
+  Q.setBrightness(0.55)
+  assert.equal(JSON.parse(values.get('veynor:system.device:brightness')!), 0.55)
+  Q.setBrightness(Number.NaN)
+  assert.equal(Q.device.get().brightness, 1)
+})
+
+test('sound: the master volume multiplies every app volume, mute silences, raising the volume unmutes', () => {
+  Q.setVolume(1)
+  assert.equal(appVolume('music'), 1)
+  Q.setVolume(0.5)
+  assert.equal(appVolume('music'), 0.5)
+  Q.toggleMute()
+  assert.equal(Q.device.get().muted, true)
+  assert.equal(appVolume('music'), 0)
+  assert.equal(Q.masterGain({ ...Q.device.get(), muted: false }), 0.5)
+  Q.setVolume(0.8)
+  assert.equal(Q.device.get().muted, false)
+  assert.equal(appVolume('music'), 0.8)
+  Q.setVolume(-3)
+  assert.equal(Q.device.get().volume, 0)
+  Q.setVolume(1)
+})
+
+test('with a real host, switches call it, a failure puts the switch back, and the panel reads the true values', async () => {
+  ;(globalThis as { window?: unknown }).window = { veynorHost: host }
+  assert.equal(Q.hostHas('wifi'), true)
+  await Q.refreshDevice()
+  assert.deepEqual([Q.device.get().wifi, Q.device.get().bluetooth, Q.device.get().brightness, Q.device.get().volume], [true, false, 0.6, 0.4])
+  await Q.toggleSwitch('wifi')
+  assert.equal(Q.device.get().wifi, false)
+  assert.ok(hostCalls.includes('wifi:false'))
+  failWifi = true
+  await Q.toggleSwitch('wifi')
+  assert.equal(Q.device.get().wifi, false, 'a failed switch is put back')
+  failWifi = false
+  await Q.toggleSwitch('bluetooth')
+  assert.equal(Q.device.get().bluetooth, true)
+  Q.setBrightness(0.7)
+  Q.setVolume(0.9)
+  await new Promise(r => setTimeout(r, 0))
+  assert.ok(hostCalls.includes('brightness:0.7') and hostCalls.includes('volume:0.9'))
+})
+
+
+test('mute reaches native volume and unmute restores the selected level', async () => {
+  ;(globalThis as { window?: unknown }).window = { veynorHost: host }
+  Q.setVolume(0.65)
+  Q.toggleMute()
+  assert.equal(Q.device.get().muted, true)
+  assert.equal(hostCalls.at(-1), 'volume:0')
+  Q.toggleMute()
+  assert.equal(Q.device.get().muted, false)
+  assert.equal(hostCalls.at(-1), 'volume:0.65')
+})

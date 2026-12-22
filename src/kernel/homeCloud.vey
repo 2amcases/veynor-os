@@ -1,0 +1,333 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { commands, system } from './system'
+import { exportVaultData, importVaultData, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen, type VaultExport } from './vault'
+import { device } from './device'
+import { NIGHT_BACKEND_URL } from './nightBackend'
+import { assertNightSession, nightCloudFetch, nightSessionVersion, nightSignedIn } from './nightCloud'
+
+# #72 Home Cloud Sync. Your settings and app data travel between your own
+# devices through the existing Night Inc backend or an optional server you
+# run at home. Everything is encrypted on the device with a passphrase only you
+# know before it leaves, so the home server stores ciphertext it cannot read.
+# The newest snapshot wins: a device pulls whatever was synced after its own
+# last sync, then pushes its current state.
+
+/** Preferences that follow the user. Device-specific ones (refresh rate, performance limits, drivers) stay put. */
+export const SYNCED_PREFS = ['wallpaper', 'appTint', 'appearance', 'accent', 'homeLayout', 'folders', 'perf', 'eink', 'autoLockMinutes', 'appVolumes', 'startupApps', 'analytics', 'ecosystem'] as const
+export interface Snapshot { v: 1; device: string; at: number; prefs: Record<string, unknown>; apps: VaultExport | null }
+export interface Envelope { v: 1; salt: string; iv: string; ct: string }
+export interface RemoteSnapshot { updatedAt: number; device: string; envelope: Envelope }
+interface CloudState {
+  provider: 'night' | 'home';
+  url: string;
+  enabled: boolean;
+  autoSync: boolean;
+  syncApps: boolean;
+  lastSync: number | null;
+  lastDevice: string | null;
+  syncing: boolean;
+  status: string | null;
+  error: string | null;
+  hasSecrets: boolean;
+}
+const prefs = storageFor('system.prefs')
+const config = storageFor('system.homecloud')
+const secrets = secureStorageFor('system.homecloud')
+const savedProvider = config.get<unknown>('provider', null)
+const initialProvider = savedProvider == 'home' or savedProvider == 'night' ? savedProvider : config.get<string>('url', '') ? 'home' : 'night'
+export const cloud = createStore<CloudState>({
+  provider: initialProvider,
+  url: (() => {
+    if initialProvider == 'night' {
+      return NIGHT_BACKEND_URL
+    }
+    const u = config.get<unknown>('url', '')
+    return typeof u == 'string' ? u : ''
+  })(),
+  enabled: config.get<unknown>('enabled', false) == true,
+  autoSync: config.get<unknown>('autoSync', true) != false,
+  syncApps: config.get<unknown>('syncApps', true) != false,
+  lastSync: (() => {
+    const t = config.get<unknown>('lastSync', null)
+    return typeof t == 'number' ? t : null
+  })(),
+  lastDevice: (() => {
+    const d = config.get<unknown>('lastDevice', null)
+    return typeof d == 'string' ? d : null
+  })(),
+  syncing: false,
+  status: null,
+  error: null,
+  hasSecrets: false,
+})
+onVaultOpen(() => cloud.set({ hasSecrets: !!secrets.get('passphrase', '') }))
+onVaultClose(() => cloud.set({ hasSecrets: false }))
+export const normalizeServerUrl = (input: string): string | null => {
+  const text = input.trim().replace(/\/+$/, '')
+  if not text {
+    return ''
+  }
+  try {
+    const u = new URL(text)
+    if u.protocol != 'https:' and u.protocol != 'http:' {
+      return null
+    }
+    return u.origin + u.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+export const homeCloud = {
+  configure(patch: Partial<Pick<CloudState, 'provider' | 'url' | 'enabled' | 'autoSync' | 'syncApps'>>) {
+    const next: Partial<CloudState> = {}
+    if patch.provider != undefined {
+      next.provider = patch.provider
+      next.url = patch.provider == 'night' ? NIGHT_BACKEND_URL : config.get<string>('url', '')
+    }
+    if patch.url != undefined {
+      const url = normalizeServerUrl(patch.url)
+      if url == null {
+        cloud.set({ error: 'Enter a full address, such as https://veynor-home.local:8787.' })
+        return
+      }
+      next.url = url
+      next.provider = patch.provider ?? 'home'
+    }
+    if patch.enabled != undefined {
+      next.enabled = patch.enabled
+    }
+    if patch.autoSync != undefined {
+      next.autoSync = patch.autoSync
+    }
+    if patch.syncApps != undefined {
+      next.syncApps = patch.syncApps
+    }
+    if next.provider and next.provider != cloud.get().provider {
+      next.lastSync = null
+      next.lastDevice = null
+      next.enabled = patch.enabled ?? false
+    }
+    for [k, v] in Object.entries(next) {
+      if k != 'url' or next.provider != 'night' {
+        config.set(k, v)
+      }
+    }
+    cloud.set({ ...next, error: null })
+  },
+  resetSyncHistory() {
+    config.remove('lastSync')
+    config.remove('lastDevice')
+    config.set('enabled', false)
+    cloud.set({ lastSync: null, lastDevice: null, enabled: false, error: null, status: null })
+  },
+  setSecrets(passphrase: string, token: string) {
+    if not vaultOpen() {
+      return false
+    }
+    secrets.set('passphrase', passphrase.trim())
+    secrets.set('token', token.trim())
+    cloud.set({ hasSecrets: !!passphrase.trim(), error: null })
+    return true
+  },
+  forget() {
+    ['provider', 'url', 'enabled', 'autoSync', 'syncApps', 'lastSync', 'lastDevice'].forEach(k => config.remove(k))
+    if vaultOpen() {
+      secrets.remove('passphrase')
+      secrets.remove('token')
+    }
+    cloud.set({ provider: 'night', url: NIGHT_BACKEND_URL, enabled: false, autoSync: true, syncApps: true, lastSync: null, lastDevice: null, status: null, error: null, hasSecrets: false })
+  },
+}
+
+# ── Snapshots ───────────────────────────────────────────────────────────────
+export fn buildSnapshot(deviceName: string, includeApps: boolean, at = Date.now()): Snapshot {
+  const out: Record<string, unknown> = {}
+  for key in SYNCED_PREFS {
+    const value = prefs.get<unknown>(key, undefined)
+    if value != undefined {
+      out[key] = value
+    }
+  }
+  return { v: 1, device: deviceName, at, prefs: out, apps: includeApps ? exportVaultData() : null }
+}
+const isSnapshot = (x: unknown): x is Snapshot => !!x and typeof x == 'object' and (x as Snapshot).v == 1 and typeof (x as Snapshot).device == 'string' and typeof (x as Snapshot).at == 'number' and !!(x as Snapshot).prefs and typeof (x as Snapshot).prefs == 'object'
+
+/** Writes the snapshot's preferences (only known keys) and app data, then reloads the OS state. */
+export fn applySnapshot(snapshot: Snapshot, options: { apps: boolean }): { prefs: number; apps: number } {
+  let count = 0
+  for key in SYNCED_PREFS {
+    if not (key in snapshot.prefs) {
+      continue
+    }
+    prefs.set(key, snapshot.prefs[key])
+    count++
+  }
+  commands.reloadPrefs()
+  let apps = 0
+  if options.apps and snapshot.apps and typeof snapshot.apps == 'object' and importVaultData(snapshot.apps) {
+    apps = Object.keys(snapshot.apps).length
+  }
+  return { prefs: count, apps }
+}
+
+# ── Encryption: PBKDF2 (150k) from the passphrase, then AES-256-GCM ─────────
+const enc = new TextEncoder()
+const dec = new TextDecoder()
+const b64 = (bytes: Uint8Array) => {
+  let s = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  }
+  return btoa(s)
+}
+const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0))
+async fn syncKey(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey'])
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt as BufferSource, iterations: 150_000 }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+}
+export async fn sealSnapshot(snapshot: Snapshot, passphrase: string): Promise<Envelope> {
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await syncKey(passphrase, salt), enc.encode(JSON.stringify(snapshot)))
+  return { v: 1, salt: b64(salt), iv: b64(iv), ct: b64(new Uint8Array(ct)) }
+}
+
+/** null when the passphrase is wrong or the data is not a Veynor snapshot. */
+export async fn openSnapshot(envelope: Envelope, passphrase: string): Promise<Snapshot | null> {
+  try {
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(envelope.iv) }, await syncKey(passphrase, unb64(envelope.salt)), unb64(envelope.ct))
+    const parsed: unknown = JSON.parse(dec.decode(plain))
+    return isSnapshot(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+# ── Talking to the home server ──────────────────────────────────────────────
+export async fn cloudFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const { url, provider } = cloud.get()
+  if provider == 'night' {
+    return nightCloudFetch(path, init)
+  }
+  if not url {
+    throw new Error('No home server address set.')
+  }
+  const token = vaultOpen() ? secrets.get<string>('token', '') : ''
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> ?? {}), 'content-type': 'application/json' }
+  if token {
+    headers.authorization = `Bearer ${token}`
+  }
+  return fetch(`${url}${path}`, { ...init, headers, cache: 'no-store' })
+}
+async fn fetchRemote(): Promise<RemoteSnapshot | null> {
+  const res = await cloudFetch('/v1/snapshot')
+  if res.status == 404 {
+    return null
+  }
+  if not res.ok {
+    throw new Error(`Home server answered ${res.status}.`)
+  }
+  const body = await res.json() as Partial<RemoteSnapshot>
+  if typeof body.updatedAt != 'number' or not body.envelope or typeof body.envelope.ct != 'string' {
+    throw new Error('The home server returned something that is not a Veynor snapshot.')
+  }
+  return { updatedAt: body.updatedAt, device: typeof body.device == 'string' ? body.device : 'another device', envelope: body.envelope }
+}
+const ago = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+export const cloudConnected = () => {
+  const c = cloud.get()
+  return c.enabled and !!c.url and not system.get().locked and (c.provider == 'home' or nightSignedIn())
+}
+
+/** Pull anything newer than our last sync, then push. Returns a one-line result for the user. */
+export async fn syncNow(why = 'Sync now'): Promise<string> {
+  const state = cloud.get()
+  const fail = (error: string) => {
+    cloud.set({ syncing: false, error, status: null })
+    return error
+  }
+  if not state.url {
+    return fail('Set a home server address first.')
+  }
+  if not vaultOpen() {
+    return fail('Unlock Veynor to sync.')
+  }
+  if state.provider == 'night' and not nightSignedIn() {
+    return fail('Sign in to Night Inc in Settings → Home cloud sync first.')
+  }
+  const passphrase = secrets.get<string>('passphrase', '')
+  if not passphrase {
+    return fail('Set a sync passphrase first.')
+  }
+  if not navigator.onLine {
+    return fail('Offline. Sync will run when the network is back.')
+  }
+  if state.syncing {
+    return 'Already syncing.'
+  }
+  const sessionVersion = nightSessionVersion()
+  const assertConnection = () => {
+    const current = cloud.get()
+    if not vaultOpen() or system.get().locked or current.provider != state.provider or current.url != state.url or not current.enabled {
+      throw new Error('Sync stopped because Veynor locked or the cloud connection changed.')
+    }
+    if state.provider == 'night' {
+      assertNightSession(sessionVersion)
+    }
+  }
+  cloud.set({ syncing: true, error: null })
+  try {
+    assertConnection()
+    const remote = await fetchRemote()
+    assertConnection()
+    let pulled: { prefs: number; apps: number } | null = null
+    if remote and remote.updatedAt > (state.lastSync ?? 0) {
+      const snapshot = await openSnapshot(remote.envelope, passphrase)
+      assertConnection()
+      if not snapshot {
+        return fail(`The passphrase here does not match the one used on ${remote.device}.`)
+      }
+      pulled = applySnapshot(snapshot, { apps: state.syncApps })
+    }
+    const snapshot = buildSnapshot(device.get().name, state.syncApps)
+    const envelope = await sealSnapshot(snapshot, passphrase)
+    assertConnection()
+    const res = await cloudFetch('/v1/snapshot', { method: 'PUT', body: JSON.stringify({ updatedAt: snapshot.at, device: snapshot.device, envelope } satisfies RemoteSnapshot) })
+    assertConnection()
+    if not res.ok {
+      return fail(`Home server refused the upload (${res.status}).`)
+    }
+    config.set('lastSync', snapshot.at)
+    config.set('lastDevice', remote?.device ?? null)
+    const status = pulled ? `${why}: pulled ${pulled.prefs} setting${pulled.prefs == 1 ? '' : 's'}${pulled.apps ? ` and ${pulled.apps} app${pulled.apps == 1 ? '' : 's'}` : ''} from ${remote!.device}, then pushed this device at ${ago(snapshot.at)}.` : `${why}: this device is now the latest, pushed at ${ago(snapshot.at)}.`
+    cloud.set({ syncing: false, lastSync: snapshot.at, lastDevice: remote?.device ?? null, status, error: null })
+    return status
+  } catch (err) {
+    return fail(`Could not sync with ${state.provider == 'night' ? 'Night Inc' : 'your home server'}: ${(err as Error).message or 'network error'}.`)
+  }
+}
+let started = false
+/** Auto sync: shortly after each unlock, then every 15 minutes while unlocked. */
+export fn startHomeCloud() {
+  if started {
+    return
+  }
+  started = true
+  const due = () => {
+    const c = cloud.get()
+    return c.enabled and c.autoSync and c.url and not system.get().locked
+  }
+  onVaultOpen(() => {
+    setTimeout(() => {
+      if due() {
+        void syncNow('Auto sync')
+      }
+    }, 2_500)
+  })
+  setInterval(() => {
+    if due() {
+      void syncNow('Auto sync')
+    }
+  }, 15 * 60_000)
+}

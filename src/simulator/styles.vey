@@ -1,0 +1,16 @@
+export style "device-lab" {
+.device-lab{position:fixed;inset:0;z-index:100;background:#101315;color:#f0f3ee;display:flex;flex-direction:column;font-family:Inter,system-ui,sans-serif;overflow:auto;color-scheme:dark}
+.device-lab-header{display:flex;justify-content:space-between;align-items:center;gap:24px;padding:28px 32px;border-bottom:1px solid #343b3c}
+.device-lab-eyebrow{font-size:11px!important;text-transform:uppercase;letter-spacing:.18em;color:#b9d1c0!important;margin:0 0 12px!important}
+.device-lab h1{font-size:clamp(25px,3vw,40px);letter-spacing:-.045em;margin:0 0 8px;line-height:1.15}
+.device-lab-header p{font-size:14px;color:#b7c0bc;margin:0}.device-lab a{color:#c0e6ce;text-decoration:underline;text-underline-offset:4px;font-size:13px}
+.device-lab-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:16px 32px;background:#191e20}
+.device-lab button{font:inherit;font-size:13px;min-height:44px;padding:10px 16px;background:#262e30;border:1px solid #53615c;border-radius:8px;color:#f0f3ee;cursor:pointer}
+.device-lab button:hover{background:#35423d}.device-lab button[aria-pressed=true]{background:#c0e6ce;color:#142219;border-color:#c0e6ce}.device-lab button:focus-visible,.device-lab a:focus-visible{outline:3px solid #ecbd7e;outline-offset:3px}
+.device-lab-profiles{display:flex;gap:6px;margin-right:12px}.device-lab output{font-size:12px;color:#b7c0bc;margin-left:auto;font-variant-numeric:tabular-nums}
+.device-lab-stage{flex:1;min-height:280px;overflow:auto;display:grid;place-items:safe center;padding:24px;background-image:radial-gradient(#343e3a 1px,transparent 1px);background-size:20px 20px}
+.device-lab-footprint{position:relative;flex-shrink:0;box-shadow:0 12px 60px #0008;outline:1px solid #6c8075;border-radius:4px;background:#050507}
+.device-lab-frame{position:absolute;inset:0;display:block;border:0;transform-origin:top left;background:#050507;color-scheme:normal}
+.device-lab-note{padding:16px 32px;font-size:12px;line-height:1.6;color:#b7c0bc;border-top:1px solid #343b3c}.device-lab-note strong{color:#e8f2ec}
+@media(max-width:650px){.device-lab-header{padding:20px;align-items:flex-start;flex-direction:column;gap:12px}.device-lab-controls{padding:12px 20px;gap:8px}.device-lab output{width:100%;margin:0}.device-lab-note{padding:12px 20px}.device-lab button{padding:10px 12px}}
+}

@@ -1,0 +1,80 @@
+import { useState } from 'react'
+import { AppPage } from './ui'
+import { evaluate } from './calculatorMath'
+const KEYS = ['C', '⌫', '%', '/', '7', '8', '9', '*', '4', '5', '6', '-', '1', '2', '3', '+', '±', '0', '.', '=']
+const LABELS: Record<string, string> = { C: 'Clear', '⌫': 'Backspace', '%': 'Percent', '/': 'Divide', '*': 'Multiply', '-': 'Subtract', '+': 'Add', '±': 'Change sign', '.': 'Decimal point', '=': 'Equals' }
+export default fn Calculator() {
+  const [expr, setExpr] = useState('')
+  const [result, setResult] = useState('0')
+  const [finished, setFinished] = useState(false)
+  const press = (key: string) => {
+    if key == 'C' {
+      setExpr('')
+      setResult('0')
+      setFinished(false)
+      return
+    }
+    if key == '=' {
+      setResult(evaluate(expr))
+      setFinished(true)
+      return
+    }
+    const base = finished ? (result == 'Error' ? '' : result) : expr
+    setFinished(false)
+    if key == '⌫' {
+      setExpr(base.slice(0, -1))
+      return
+    }
+    if key == '±' {
+      const match = base.match(/(?:\d+(?:\.\d*)?|\.\d+)%*$/)
+      if not match {
+        setExpr(base + '-')
+        return
+      }
+      const index = match.index!
+      const prefix = base.slice(0, index)
+      const negative = prefix.endsWith('-') and (prefix.length == 1 or /[+*/-]/.test(prefix[prefix.length - 2]))
+      setExpr(negative ? prefix.slice(0, -1) + match[0] : prefix + '-' + match[0])
+      return
+    }
+    const next = finished and not '+-*/%'.includes(key) ? '' : base
+    if key == '.' {
+      const last = next.split(/[+*/-]/).at(-1) ?? ''
+      if last.includes('.') or last.includes('%') {
+        return
+      }
+      setExpr(next + (last ? '.' : '0.'))
+      return
+    }
+    if key == '%' and not /[\d%]$/.test(next) {
+      return
+    }
+    if '+*/'.includes(key) and not next {
+      return
+    }
+    if '+*/'.includes(key) and /[+*/-]$/.test(next) {
+      setExpr(next.replace(/[+*/-]+$/, key))
+      return
+    }
+    setExpr(next + key)
+  }
+  return (<div className="calculator-app" tabIndex={0} aria-label="Calculator. Type numbers and operators; Enter to calculate, Escape to clear." onKeyDown={event => {
+    if event.ctrlKey or event.metaKey or event.altKey {
+      return
+    }
+    const key = event.key == 'Enter' ? '=' : event.key == 'Escape' ? 'C' : event.key == 'Backspace' ? '⌫' : event.key
+    if event.target instanceof HTMLButtonElement and event.key == 'Enter' {
+      return
+    }
+    if KEYS.includes(key) {
+      event.preventDefault()
+      press(key)
+    }
+  }}><AppPage title="Calculator">
+    <div className="calc-display">
+      <div className="muted calc-expression">{expr.replaceAll('*', '×').replaceAll('/', '÷') or '0'}</div>
+      <output className="calc-result" aria-live="polite">{result}</output>
+    </div>
+    <div className="calc-grid">{KEYS.map(key => (<button key={key} aria-label={LABELS[key] ?? key} className={`calc-key ${'+-*/='.includes(key) ? 'accent' : ''}`} onClick={() => press(key)}>{key == '*' ? '×' : key == '/' ? '÷' : key}</button>))}</div>
+  </AppPage></div>)
+}

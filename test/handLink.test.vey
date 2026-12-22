@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { BONES, HAND_OFF, describeHand, parseHandStatus } from '../src/kernel/handLink.vey'
+
+const pts = Array.from({ length: 21 }, (_, i) => [i / 21, 0.5])
+
+test('parses a daemon status line', () => {
+  const s = parseHandStatus({ paused: false, linked: true, fps: 29.6, mac_ms: 21.4, vm_ms: 0.31, message: '', calibration: [0.1, 0.1, 0.9, 0.9], hands: [{ side: 'Left', pts }] })
+  assert.equal(s.linked, true)
+  assert.equal(s.paused, false)
+  assert.equal(s.hands[0].side, 'Left')
+  assert.equal(s.hands[0].pts.length, 21)
+  assert.equal(s.sensitivity, 0.55)
+  assert.match(describeHand(s), /Tracking at 30 fps · Mac 21 ms · Linux 0.3 ms/)
+})
+
+test('malformed input is dropped, never trusted', () => {
+  assert.deepEqual(parseHandStatus(null), HAND_OFF)
+  const s = parseHandStatus({ hands: [{ pts: [[1, 2]] }, 'x', { side: 'Right', pts }], fps: 'lots', calibration: [1, 2], message: 'm'.repeat(500) })
+  assert.equal(s.hands.length, 1)
+  assert.equal(s.fps, 0)
+  assert.deepEqual(s.calibration, HAND_OFF.calibration)
+  assert.equal(s.message.length, 160)
+  assert.equal(parseHandStatus({ sensitivity: 9 }).sensitivity, 1.25)
+  assert.equal(parseHandStatus({ sensitivity: 0.4 }).sensitivity, 0.4)
+})
+
+test('plain-words states', () => {
+  assert.match(describeHand(HAND_OFF), /^Off/)
+  assert.match(describeHand({ ...HAND_OFF, running: true }), /Waiting for the Mac/)
+  assert.match(describeHand({ ...HAND_OFF, running: true, linked: true }), /Paused/)
+})
+
+test('skeleton bones cover all 21 joints', () => {
+  assert.equal(new Set(BONES.flat()).size, 21)
+})
+
+test('switchable gestures: known names only, and the toggle command', async () => {
+  const { gestureToggle, parseHandStatus } = await import('../src/kernel/handLink.vey')
+  const pts = Array.from({ length: 21 }, () => [0.5, 0.5])
+  const s = parseHandStatus({ linked: true, relativePointer: true, disabledGestures: ['swipe', 'cursor', 'rm -rf', 'media'], hands: [{ side: 'Right', pts }] })
+  assert.deepEqual(s.disabledGestures, ['swipe', 'media'])
+  assert.equal(s.relativePointer, true)
+  assert.equal(gestureToggle('pinch', false), 'gesture pinch off')
+})
+
+test('remap and custom gesture fields: allow-listed only', async () => {
+  const { bindCommand, learnCommand, parseHandStatus } = await import('../src/kernel/handLink.vey')
+  const s = parseHandStatus({ bindings: { search: 'show-desktop', 'swipe-left': 'rm -rf', pinch: 'search' }, customAction: 'play-pause', momentumScroll: true, learning: true })
+  assert.deepEqual(s.bindings, { search: 'show-desktop' })
+  assert.equal(s.customAction, 'play-pause')
+  assert.equal(s.momentumScroll, true)
+  assert.equal(bindCommand('swipe-right', 'nothing'), 'bind swipe-right nothing')
+  assert.equal(learnCommand('nothing'), null)
+  assert.equal(learnCommand('next-track'), 'learn next-track')
+})
+
+test('first-use lessons: one at a time, done by doing, out of the way once finished', async () => {
+  const { advanceLessons, currentLesson, parseLessons, skipLesson, LESSONS_START } = await import('../src/kernel/handLink.vey')
+  const live = (seen: Record<string, number>, extra = {}) => parseHandStatus({ running: true, linked: true, paused: false, seen, ...extra })
+  let p = advanceLessons(LESSONS_START, live({ point: 40 }))
+  assert.equal(currentLesson(p, live({}))?.id, 'point')
+  assert.equal(p.baseline, 40)
+  p = advanceLessons(p, live({ point: 41 }))
+  assert.deepEqual(p.done, ['point'])
+  p = advanceLessons(p, live({ point: 50 }))
+  assert.equal(p.baseline, 0, 'click baseline taken from the click count')
+  assert.equal(advanceLessons(p, parseHandStatus({ running: true, linked: true, paused: true, seen: { click: 3 } })), p, 'paused: no progress')
+  p = advanceLessons(p, live({ click: 1 }))
+  p = skipLesson(p, live({}))
+  assert.deepEqual(p.done, ['point', 'click', 'scroll'])
+  assert.equal(currentLesson(p, live({}, { disabledGestures: ['search'] })), null, 'window lesson skipped when two-finger gestures are off')
+  p = advanceLessons(p, live({}, { disabledGestures: ['search'] }))
+  assert.equal(p.finished, true)
+  assert.equal(currentLesson(p, live({})), null, 'finished stays finished')
+  assert.deepEqual(parseLessons({ done: ['point', 'rm -rf', 'point'], baseline: -1, finished: 'yes' }), { done: ['point'], baseline: null, finished: false })
+})
+

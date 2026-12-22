@@ -1,0 +1,16 @@
+import { useEffect, useRef } from 'react'
+import { registerAppGestures, unregisterAppGestures, type AppGesture } from '../kernel/gestureSdk'
+
+# For apps: declare local hand gestures while mounted. The handler gets the intent name.
+#   useAppGestures('notes', ['bold'], [{ pose: 'peace', intent: 'bold', label: 'Bold', alternative: 'Ctrl+B' }], intent => ...)
+# Rejected gestures are logged with the reason and simply never fire.
+export fn useAppGestures(appId: string, intents: string[], gestures: AppGesture[], handler: (intent: string) => void) {
+  const latest = useRef(handler)
+  latest.current = handler
+  const key = JSON.stringify([intents, gestures])
+  useEffect(() => {
+    const review = registerAppGestures({ appId, intents, gestures }, intent => latest.current(intent))
+    review.rejected.forEach(r => console.warn(`Gesture for ${appId} rejected: ${r.reason}`))
+    return () => unregisterAppGestures(appId)
+  }, [appId, key])
+}

@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Music: song names, playlists, the play queue, shuffle and repeat, and what is remembered.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const L = await import('../src/kernel/musicLogic.vey')
+const M = await import('../src/kernel/music.vey')
+const { filesStore, importFiles, clearFiles } = await import('../src/kernel/files.vey')
+const { commands } = await import('../src/kernel/system.vey')
+
+after(() => {
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+const ids = ['a', 'b', 'c', 'd']
+const seeded = (values: number[]) => {
+  let i = 0
+  return () => values[i++ % values.length]
+}
+
+test('song names: "Artist - Title" is split, underscores and extensions are cleaned, odd names still get a title', () => {
+  assert.deepEqual(L.parseSongName('Daft Punk - Around the World.mp3'), { artist: 'Daft Punk', title: 'Around the World' })
+  assert.deepEqual(L.parseSongName('my_cool_song.wav'), { artist: null, title: 'my cool song' })
+  assert.deepEqual(L.parseSongName('A - B - C.m4a'), { artist: 'A', title: 'B - C' })
+  assert.deepEqual(L.parseSongName('.mp3'), { artist: null, title: 'Untitled' })
+  assert.equal(L.songKey('Song.MP3', 10), 'song.mp3|10')
+})
+
+test('search matches title or artist, and sort modes are stable', () => {
+  const songs = [
+    { id: '1', key: 'k1', title: 'Beta', artist: 'Zed', added: 1 },
+    { id: '2', key: 'k2', title: 'Alpha', artist: null, added: 3 },
+    { id: '3', key: 'k3', title: 'Gamma', artist: 'Abe', added: 2 },
+  ]
+  assert.deepEqual(L.searchSongs(songs, 'abe').map(s => s.id), ['3'])
+  assert.equal(L.searchSongs(songs, '  ').length, 3)
+  assert.deepEqual(L.sortSongs(songs, 'title').map(s => s.id), ['2', '1', '3'])
+  assert.deepEqual(L.sortSongs(songs, 'artist').map(s => s.id), ['3', '1', '2'])
+  assert.deepEqual(L.sortSongs(songs, 'recent').map(s => s.id), ['2', '3', '1'])
+})
+
+test('playlists: clean on load, add once, remove, rename, reorder, and skip songs that are not loaded', () => {
+  const clean = L.cleanPlaylists([{ id: 'p', name: '  Gym  ', keys: ['x', 'x', 'y', 5] }, { id: 'p', name: 'dup' }, { id: 'q', name: '' }, 'junk'])
+  assert.deepEqual(clean, [{ id: 'p', name: 'Gym', keys: ['x', 'y'] }])
+  let list = L.addToPlaylist(clean, 'p', 'z')
+  list = L.addToPlaylist(list, 'p', 'z')
+  assert.deepEqual(list[0].keys, ['x', 'y', 'z'])
+  list = L.movePlaylistSong(list, 'p', 'z', -1)
+  assert.deepEqual(list[0].keys, ['x', 'z', 'y'])
+  assert.deepEqual(L.movePlaylistSong(list, 'p', 'x', -1)[0].keys, ['x', 'z', 'y'])
+  assert.deepEqual(L.removeFromPlaylist(list, 'p', 'x')[0].keys, ['z', 'y'])
+  assert.equal(L.renamePlaylist(list, 'p', '   ')[0].name, 'Gym')
+  assert.equal(L.renamePlaylist(list, 'p', 'Run')[0].name, 'Run')
+  assert.deepEqual(L.playlistSongs(list[0], [{ key: 'y' }, { key: 'x' }]).map(s => s.key), ['x', 'y'])
+  assert.equal(L.cleanPlaylistName('x'.repeat(100)).length, L.MAX_NAME)
+})
+
+test('the queue plays in order, ends, repeats all, and repeats one only when a song ends by itself', () => {
+  const q = L.makeQueue(ids, 'b', false)
+  assert.deepEqual([q.order, q.index], [ids, 1])
+  assert.equal(L.nextIndex(q, 'off', true), 2)
+  assert.equal(L.nextIndex({ ...q, index: 3 }, 'off', true), null)
+  assert.equal(L.nextIndex({ ...q, index: 3 }, 'all', true), 0)
+  assert.equal(L.nextIndex(q, 'one', true), 1)
+  assert.equal(L.nextIndex(q, 'one', false), 2)
+  assert.equal(L.nextIndex({ ...q, index: 3 }, 'one', false), 0)
+  assert.equal(L.nextIndex(L.EMPTY_QUEUE, 'all', true), null)
+  assert.deepEqual(L.makeQueue(ids, 'nope', false), L.EMPTY_QUEUE)
+})
+
+test('previous restarts after 3 seconds, goes back before that, and wraps only on repeat all', () => {
+  const q = L.makeQueue(ids, 'c', false)
+  assert.equal(L.previousIndex(q, 'off', 10), 2)
+  assert.equal(L.previousIndex(q, 'off', 1), 1)
+  const first = L.makeQueue(ids, 'a', false)
+  assert.equal(L.previousIndex(first, 'off', 1), 0)
+  assert.equal(L.previousIndex(first, 'all', 1), 3)
+  assert.equal(L.previousIndex(first, 'all', 9), 0)
+})
+
+test('shuffle keeps the chosen song first, keeps every song once, and can be undone without moving the song', () => {
+  const q = L.makeQueue(ids, 'c', true, seeded([0.9, 0.1, 0.5]))
+  assert.equal(q.order[0], 'c')
+  assert.deepEqual([...q.order].sort(), ids)
+  assert.equal(q.index, 0)
+  const mid = { ...q, index: 1 }
+  const back = L.setShuffle(mid, false)
+  assert.deepEqual(back.order, ids)
+  assert.equal(back.order[back.index], q.order[1])
+  const again = L.setShuffle(L.makeQueue(ids, 'b', false), true, seeded([0.2, 0.7]))
+  assert.deepEqual(again.order.slice(0, 2), ['a', 'b'])
+  assert.deepEqual([...again.order].sort(), ids)
+})
+
+test('Play next and Add to queue never double a song, and Remove cannot remove the song playing', () => {
+  let q = L.makeQueue(ids, 'a', false)
+  q = L.playNext(q, 'd')
+  assert.deepEqual(q.order, ['a', 'd', 'b', 'c'])
+  assert.equal(q.order[q.index], 'a')
+  q = L.addToQueue(q, 'x')
+  q = L.addToQueue(q, 'x')
+  assert.deepEqual(q.order, ['a', 'd', 'b', 'c', 'x'])
+  assert.deepEqual(L.upNext(q), ['d', 'b', 'c', 'x'])
+  assert.deepEqual(L.removeFromQueue(q, 'a'), q)
+  const removed = L.removeFromQueue({ ...q, index: 2 }, 'd')
+  assert.equal(removed.order[removed.index], 'b')
+  assert.deepEqual(L.upNext(L.EMPTY_QUEUE), [])
+})
+
+test('songs that disappear are pruned from the queue and the playing position follows the playing song', () => {
+  const q = { ...L.makeQueue(ids, 'c', false) }
+  const pruned = L.pruneQueue(q, new Set(['b', 'c', 'd']))
+  assert.deepEqual(pruned.order, ['b', 'c', 'd'])
+  assert.equal(pruned.order[pruned.index], 'c')
+  assert.deepEqual(L.pruneQueue(q, new Set()), L.EMPTY_QUEUE)
+  assert.equal(L.pruneQueue(q, new Set(['a'])).order[0], 'a')
+})
+
+test('the library remembers favorites, playlists, shuffle and repeat, but only names and sizes', () => {
+  M.libraryControls.toggleFavorite('song.mp3|10')
+  const id = M.libraryControls.createPlaylist('  Road trip ')
+  assert.ok(id)
+  M.libraryControls.addToPlaylist(id!, 'song.mp3|10')
+  M.libraryControls.setShuffle(true)
+  M.libraryControls.cycleRepeat()
+  const raw = JSON.parse([...values.entries()].find(([k]) => k.endsWith('music.library:state'))![1])
+  assert.deepEqual(raw.favorites, ['song.mp3|10'])
+  assert.equal(raw.playlists[0].name, 'Road trip')
+  assert.deepEqual(raw.playlists[0].keys, ['song.mp3|10'])
+  assert.equal(raw.shuffle, true)
+  assert.equal(raw.repeat, 'all')
+  assert.equal(M.libraryControls.createPlaylist('   '), null)
+  M.libraryControls.toggleFavorite('song.mp3|10')
+  assert.deepEqual(M.library.get().favorites, [])
+  M.libraryControls.cycleRepeat()
+  M.libraryControls.cycleRepeat()
+  assert.equal(M.library.get().repeat, 'off')
+})
+
+test('imported audio becomes songs with artist, key and the shared id, and locking clears the queue', () => {
+  clearFiles()
+  commands.unlock()
+  M.libraryControls.setShuffle(false)
+  importFiles([new File(['x'], 'Artist - One.mp3'), new File(['xy'], 'two.wav', { type: 'audio/wav' }), new File(['n'], 'readme.txt')], { append: true })
+  const tracks = M.musicTracks(filesStore.get().files)
+  assert.deepEqual(tracks.map(t => [t.title, t.artist]), [['One', 'Artist'], ['two', null]])
+  assert.deepEqual(tracks.map(t => t.key), ['artist - one.mp3|1', 'two.wav|2'])
+  assert.ok(tracks.every(t => t.id.startsWith('music:') and t.appId == 'music'))
+  M.musicControls.playFrom(tracks.map(t => t.id), tracks[1].id)
+  assert.equal(M.queue.get().queue.order[M.queue.get().queue.index], tracks[1].id)
+  M.musicControls.addToQueue(tracks[0].id)
+  assert.deepEqual(M.queue.get().queue.order, [tracks[0].id, tracks[1].id])
+  M.musicControls.playNext(tracks[0].id)
+  assert.deepEqual(M.queue.get().queue.order, [tracks[1].id, tracks[0].id])
+  assert.equal(M.queue.get().queue.index, 0)
+  commands.lock()
+  assert.deepEqual(M.queue.get().queue.order, [])
+})

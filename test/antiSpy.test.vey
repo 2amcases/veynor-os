@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Anti-spy mode (software layer): the switch, the camera and microphone block, the attempt counter, and honesty about the host.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const A = await import('../src/kernel/antiSpy.vey')
+
+after(() => {
+  hooks.deregister()
+  delete (globalThis as { window?: unknown }).window
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+fn fakeDevices() {
+  const calls: unknown[] = []
+  return { calls, getUserMedia: async (c?: unknown) => { calls.push(c); return { fake: 'stream' } } }
+}
+
+test('it is off by default and the sensors work normally until you turn it on', async () => {
+  ;(globalThis as { window?: unknown }).window = {}
+  assert.equal(A.antiSpy.get().on, false)
+  const devices = fakeDevices()
+  assert.equal(A.guardMediaDevices(devices), true)
+  const stream = await devices.getUserMedia({ audio: true })
+  assert.deepEqual(stream, { fake: 'stream' })
+  assert.equal(A.antiSpy.get().microphone, 0)
+})
+
+test('turned on, a camera or microphone request is refused like a denied prompt and never reaches the browser', async () => {
+  const devices = fakeDevices()
+  A.guardMediaDevices(devices)
+  await A.setAntiSpy(true)
+  await assert.rejects(() => devices.getUserMedia({ video: true }), (e: Error) => e.name == 'NotAllowedError')
+  await assert.rejects(() => devices.getUserMedia({ audio: true, video: true }), (e: Error) => e.name == 'NotAllowedError')
+  assert.equal(devices.calls.length, 0)
+  assert.equal(A.antiSpy.get().camera, 2)
+  assert.equal(A.antiSpy.get().microphone, 1)
+  assert.ok(A.antiSpy.get().lastAt != null)
+})
+
+test('a request that wants nothing is not counted, and turning it off lets the sensors work again', async () => {
+  A.resetAntiSpyCounts()
+  const devices = fakeDevices()
+  A.guardMediaDevices(devices)
+  assert.deepEqual(A.sensorsWanted({}), [])
+  assert.deepEqual(A.sensorsWanted(undefined), [])
+  assert.deepEqual(A.sensorsWanted({ audio: { echoCancellation: false } }), ['microphone'])
+  await A.setAntiSpy(false)
+  assert.deepEqual(await devices.getUserMedia({ audio: true }), { fake: 'stream' })
+  assert.equal(A.antiSpy.get().microphone, 0)
+})
+
+test('guarding twice does not stack, so a request is counted once', async () => {
+  A.resetAntiSpyCounts()
+  const devices = fakeDevices()
+  assert.equal(A.guardMediaDevices(devices), true)
+  assert.equal(A.guardMediaDevices(devices), false)
+  assert.equal(A.guardMediaDevices(undefined), false)
+  await A.setAntiSpy(true)
+  await assert.rejects(() => devices.getUserMedia({ audio: true }))
+  assert.equal(A.antiSpy.get().microphone, 1)
+  await A.setAntiSpy(false)
+})
+
+test('patching the shared prototype also covers a direct call, and the old callback form is refused too', async () => {
+  class Devices { async getUserMedia(c?: unknown) { return { fake: 'proto' } } }
+  const instance = new Devices()
+  assert.equal(A.guardMediaDevices(Devices.prototype as never), true)
+  assert.equal(A.guardMediaDevices(instance as never), false)
+  A.resetAntiSpyCounts()
+  await A.setAntiSpy(true)
+  await assert.rejects(() => instance.getUserMedia({ video: true }), (e: Error) => e.name == 'NotAllowedError')
+  await assert.rejects(() => Devices.prototype.getUserMedia.call(instance, { audio: true }), (e: Error) => e.name == 'NotAllowedError')
+  assert.equal(A.antiSpy.get().camera, 1)
+  assert.equal(A.antiSpy.get().microphone, 1)
+  const reached: string[] = []
+  const nav: Record<string, unknown> = { webkitGetUserMedia: (c: unknown, ok: (s: unknown) => void) => { reached.push('reached'); ok('stream') } }
+  assert.equal(A.guardLegacy(nav), 1)
+  assert.equal(A.guardLegacy(nav), 0)
+  const errors: string[] = []
+  ;(nav.webkitGetUserMedia as (c: unknown, ok: (s: unknown) => void, fail: (e: Error) => void) => void)({ audio: true }, () => errors.push('ok'), e => errors.push(e.name))
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.deepEqual(errors, ['NotAllowedError'])
+  assert.deepEqual(reached, [])
+  await A.setAntiSpy(false)
+  ;(nav.webkitGetUserMedia as (c: unknown, ok: (s: unknown) => void, fail: (e: Error) => void) => void)({ audio: true }, s => errors.push(String(s)), () => errors.push('fail'))
+  assert.deepEqual(reached, ['reached'])
+  assert.equal(await instance.getUserMedia({ audio: true }).then(r => (r as { fake: string }).fake), 'proto')
+})
+
+test('speech recognition listens through the microphone, so it is refused too, with the not-allowed error apps already handle', async () => {
+  const started: string[] = []
+  class Fake { onerror: ((e: { error: string }) => void) | null = null; onend: (() => void) | null = null; start() { started.push('start') } }
+  const win: Record<string, unknown> = { SpeechRecognition: Fake }
+  assert.equal(A.guardSpeech(win), 1)
+  assert.equal(A.guardSpeech(win), 0)
+  A.resetAntiSpyCounts()
+  await A.setAntiSpy(true)
+  const r = new Fake()
+  const seen: string[] = []
+  r.onerror = e => seen.push(e.error)
+  r.onend = () => seen.push('end')
+  r.start()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.deepEqual(seen, ['not-allowed', 'end'])
+  assert.deepEqual(started, [])
+  assert.equal(A.antiSpy.get().microphone, 1)
+  await A.setAntiSpy(false)
+  r.start()
+  assert.deepEqual(started, ['start'])
+})
+
+test('the choice is remembered across restarts', async () => {
+  await A.setAntiSpy(true)
+  assert.equal(JSON.parse(values.get('veynor:system.antispy:on')!), true)
+  await A.setAntiSpy(false)
+  assert.equal(JSON.parse(values.get('veynor:system.antispy:on')!), false)
+})
+
+test('a browser never claims the device cut the sensors; a host that confirms does, and one that fails does not', async () => {
+  await A.setAntiSpy(true)
+  assert.equal(A.antiSpy.get().hostCut, false)
+  const calls: boolean[] = []
+  let fail = false
+  ;(globalThis as { window?: unknown }).window = { veynorHost: { name: 'linux', battery: async () => null, online: () => true, telephony: { dial: async () => undefined }, sms: null, privacy: { sensors: { get: async () => false, set: async (on: boolean) => { calls.push(on); if fail { throw new Error('no switch') } } } } } }
+  await A.setAntiSpy(true)
+  assert.equal(A.antiSpy.get().hostCut, true)
+  await A.setAntiSpy(false)
+  assert.equal(A.antiSpy.get().hostCut, false)
+  fail = true
+  await A.setAntiSpy(true)
+  assert.equal(A.antiSpy.get().on, true)
+  assert.equal(A.antiSpy.get().hostCut, false)
+  assert.deepEqual(calls, [true, false, true])
+  await A.setAntiSpy(false)
+})

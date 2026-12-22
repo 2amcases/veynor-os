@@ -1,0 +1,463 @@
+import { useEffect, useRef, useState } from 'react'
+import { FaceDetector, FilesetResolver } from '@mediapipe/tasks-vision'
+import { filesStore, importFiles, removeFile, type LocalFile } from '../kernel/files'
+import { appVolume } from '../kernel/audio'
+import { adviseFace, type FramingAdvice } from '../kernel/framingCoach'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import {
+  RESOLUTIONS, albumsContaining, cameraLibrary, clampZoom, clipFileName, createAlbum, deleteAlbum, digitalCrop, filterItems, formatDuration,
+  kindOf, latestOf, modeFromPosition, nextTimer, photoFileName, pickVideoMime, rangeOf, resolutionById, resolutionShort, supportsFocusPoint,
+  supportsTorch, timerSteps, toggleFavorite, toggleInAlbum, zoomLabel, zoomStops, type CameraMode, type NumRange, type ResolutionId, type TimerSeconds,
+} from '../kernel/cameraTools'
+import { CameraIcon, type CameraIconName } from './CameraIcons'
+
+# Layout follows the Figma file "Veynor OS Camera": header, viewfinder, VIDEO|PHOTO slider,
+# last-capture circle + shutter + flip, and a tab bar of everyday settings.
+const appId = 'camera'
+const emptyAdvice: FramingAdvice = adviseFace(null, 1, 1)
+const isMedia = (item: LocalFile) => kindOf(item.file.type) != 'other'
+type Caps = { zoom: NumRange | null; exposure: NumRange | null; torch: boolean; focus: boolean }
+const noCaps: Caps = { zoom: null, exposure: null, torch: false, focus: false }
+type Sheet = 'exposure' | 'quality' | null
+
+export default fn Camera(_props: AppProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const detectorRef = useRef<FaceDetector | null>(null)
+  const frameRef = useRef<number | null>(null)
+  const aliveRef = useRef(false)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const chunksRef = useRef<Blob[]>([])
+  const audioRef = useRef<MediaStream | null>(null)
+  const silentClips = useRef<Set<string>>(new Set())  # names of clips recorded with no microphone
+  const micProblem = useRef('')
+  const clockRef = useRef<number | null>(null)
+  const recordedRef = useRef({ base: 0, since: 0 })
+  const timerIdsRef = useRef<number[]>([])
+  const focusTimeoutRef = useRef<number | null>(null)
+  const [running, setRunning] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [advice, setAdvice] = useState<FramingAdvice>(emptyAdvice)
+  const [status, setStatus] = useState('Camera stays on this device.')
+  const [facing, setFacing] = useState<'user' | 'environment'>('user')
+  const [gridOn, setGridOn] = useState(true)
+  const [framingEnabled, setFramingEnabled] = useState(false)
+  const [sheet, setSheet] = useState<Sheet>(null)
+  const [screen, setScreen] = useState<'camera' | 'gallery'>('camera')
+  const [mode, setMode] = useState<CameraMode>('photo')
+  const [resolution, setResolution] = useState<ResolutionId>('720p')
+  const [actualSize, setActualSize] = useState('')
+  const [timer, setTimer] = useState<TimerSeconds>(0)
+  const [countdown, setCountdown] = useState<number | null>(null)
+  const [caps, setCaps] = useState<Caps>(noCaps)
+  const [zoom, setZoom] = useState(1)
+  const [torchOn, setTorchOn] = useState(false)
+  const [exposure, setExposure] = useState(0)
+  const [focusRing, setFocusRing] = useState<{ x: number; y: number } | null>(null)
+  const [recState, setRecState] = useState<'idle' | 'recording' | 'paused'>('idle')
+  const [elapsed, setElapsed] = useState(0)
+  const [filter, setFilter] = useState('all')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [albumName, setAlbumName] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const allFiles = filesStore.use(state => state.files)
+  const library = cameraLibrary.use(state => state)
+  const media = allFiles.filter(isMedia).sort((a, b) => b.file.lastModified - a.file.lastModified)
+  const latest = latestOf(allFiles)
+  const shown = filterItems(media, filter, library)
+  const selected = media.find(item => item.id == selectedId) ?? null
+  const photoCount = media.filter(item => kindOf(item.file.type) == 'photo').length
+  const videoCount = media.length - photoCount
+  const hardwareZoom = caps.zoom
+
+  const clearTimers = () => {
+    timerIdsRef.current.forEach(id => clearTimeout(id))
+    timerIdsRef.current = []
+    setCountdown(null)
+  }
+
+  const finishRecording = () => {
+    const recorder = recorderRef.current
+    if clockRef.current != null { clearInterval(clockRef.current); clockRef.current = null }
+    if recorder and recorder.state != 'inactive' { try { recorder.stop() } catch { } }
+    recorderRef.current = null
+    audioRef.current?.getTracks().forEach(track => track.stop())
+    audioRef.current = null
+    setRecState('idle')
+    setElapsed(0)
+  }
+
+  const stop = () => {
+    clearTimers()
+    finishRecording()
+    aliveRef.current = false
+    if (frameRef.current != null) cancelAnimationFrame(frameRef.current)
+    frameRef.current = null
+    streamRef.current?.getTracks().forEach(track => track.stop())
+    streamRef.current = null
+    if (videoRef.current) videoRef.current.srcObject = null
+    setRunning(false)
+    setAdvice(emptyAdvice)
+    setCaps(noCaps)
+    setTorchOn(false)
+    setZoom(1)
+    setExposure(0)
+    setActualSize('')
+  }
+
+  useEffect(() => () => {
+    timerIdsRef.current.forEach(id => clearTimeout(id))
+    if focusTimeoutRef.current != null { clearTimeout(focusTimeoutRef.current) }
+    finishRecording()
+    aliveRef.current = false
+    if (frameRef.current != null) cancelAnimationFrame(frameRef.current)
+    streamRef.current?.getTracks().forEach(track => track.stop())
+    detectorRef.current?.close()
+    detectorRef.current = null
+  }, [])
+
+  # What this camera can really do. Anything it does not report is dimmed with a note, never faked.
+  const readCapabilities = (stream: MediaStream) => {
+    const track: any = stream.getVideoTracks()[0]
+    const raw: any = track?.getCapabilities ? track.getCapabilities() : {}
+    const settings: any = track?.getSettings ? track.getSettings() : {}
+    setCaps({ zoom: rangeOf(raw, 'zoom'), exposure: rangeOf(raw, 'exposureCompensation'), torch: supportsTorch(raw), focus: supportsFocusPoint(raw, Object.keys(settings)) })
+    setActualSize(settings.width and settings.height ? `${settings.width}×${settings.height}` : '')
+  }
+
+  const applyAdvanced = async (constraint: Record<string, unknown>): Promise<boolean> => {
+    const track: any = streamRef.current?.getVideoTracks()[0]
+    if not track?.applyConstraints { return false }
+    try { await track.applyConstraints({ advanced: [constraint] }); return true } catch { return false }
+  }
+
+  const start = async (requestedFacing: 'user' | 'environment' = facing, restart = false, requestedFraming: boolean = framingEnabled, requestedResolution: ResolutionId = resolution) => {
+    if ((loading or running) and not restart) return
+    setLoading(true)
+    setStatus(requestedFraming ? 'Starting camera and loading the on-device framing model…' : 'Starting camera…')
+    try {
+      if not hasPermission(appId, 'camera') and not (await requestPermission(appId, 'camera')) {
+        setStatus('Camera access was not allowed. You can try again when ready.')
+        return
+      }
+      const devices = navigator.mediaDevices
+      if not devices?.getUserMedia {
+        setStatus('Camera preview is not supported in this browser.')
+        return
+      }
+      const size = resolutionById(requestedResolution)
+      const stream = await devices.getUserMedia({ video: { facingMode: requestedFacing, width: { ideal: size.width }, height: { ideal: size.height } }, audio: false })
+      streamRef.current = stream
+      const video = videoRef.current
+      if not video { stream.getTracks().forEach(track => track.stop()); streamRef.current = null; return }
+      video.srcObject = stream
+      video.muted = true
+      video.playsInline = true
+      await video.play()
+      readCapabilities(stream)
+      if requestedFraming {
+        const vision = await FilesetResolver.forVisionTasks(import.meta.env.BASE_URL + 'mediapipe/wasm')
+        if not detectorRef.current {
+          detectorRef.current = await FaceDetector.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: import.meta.env.BASE_URL + 'models/blaze_face_short_range.tflite', delegate: 'CPU' },
+            runningMode: 'VIDEO',
+            minDetectionConfidence: 0.55,
+          })
+        }
+      }
+      aliveRef.current = true
+      setRunning(true)
+      setStatus(requestedFraming ? 'Face positioning is analyzed on-device. Captures stay in this session.' : 'Captures stay on this device, in this session only.')
+      let lastRun = 0
+      const tick = (now: number) => {
+        if not aliveRef.current or not videoRef.current or (requestedFraming and not detectorRef.current) { return }
+        if requestedFraming and now - lastRun > 120 and videoRef.current.readyState >= 2 {
+          lastRun = now
+          try {
+            const result = detectorRef.current?.detectForVideo(videoRef.current, now)
+            const box = result?.detections?.[0]?.boundingBox
+            setAdvice(adviseFace(box ?? null, videoRef.current.videoWidth, videoRef.current.videoHeight))
+          } catch { setStatus('Framing paused. Try stopping and starting the camera again.') }
+        }
+        frameRef.current = requestAnimationFrame(tick)
+      }
+      frameRef.current = requestAnimationFrame(tick)
+    } catch (error) {
+      streamRef.current?.getTracks().forEach(track => track.stop())
+      streamRef.current = null
+      const message = error instanceof Error ? error.message : 'Camera could not start.'
+      setStatus(message.includes('NotAllowed') or message.includes('Permission') ? 'Camera access was blocked by the browser. Allow it in site settings, then try again.' : 'Camera or local model could not start. Check browser support and try again.')
+    } finally { setLoading(false) }
+  }
+
+  const restartWith = async (next: { facing?: 'user' | 'environment'; framing?: boolean; resolution?: ResolutionId }) => {
+    if running {
+      stop()
+      await start(next.facing ?? facing, true, next.framing ?? framingEnabled, next.resolution ?? resolution)
+    }
+  }
+  const flipCamera = async () => {
+    if recState != 'idle' { return }
+    const next = facing == 'user' ? 'environment' : 'user'
+    setFacing(next)
+    await restartWith({ facing: next })
+  }
+  const toggleFraming = async () => { const next = not framingEnabled; setFramingEnabled(next); await restartWith({ framing: next }) }
+  const changeResolution = async (next: ResolutionId) => { setResolution(next); await restartWith({ resolution: next }) }
+
+  const changeZoom = async (value: number) => {
+    const next = clampZoom(value, hardwareZoom)
+    setZoom(next)
+    if hardwareZoom and not (await applyAdvanced({ zoom: next })) { setStatus('This camera did not accept that zoom level.') }
+  }
+  const toggleTorch = async () => {
+    if not caps.torch { setStatus(running ? 'This camera has no light to switch on.' : 'Start the camera first.'); return }
+    const next = not torchOn
+    if await applyAdvanced({ torch: next }) { setTorchOn(next) } else { setStatus('The light could not be switched on this camera.') }
+  }
+  const changeExposure = async (value: number) => {
+    setExposure(value)
+    if not (await applyAdvanced({ exposureCompensation: value })) { setStatus('This camera did not accept that exposure setting.') }
+  }
+  const openSheet = (name: Exclude<Sheet, null>) => setSheet(sheet == name ? null : name)
+
+  const tapFocus = async (event: { clientX: number; clientY: number; currentTarget: HTMLElement }) => {
+    if sheet { setSheet(null); return }
+    if not running { return }
+    const rect = event.currentTarget.getBoundingClientRect()
+    const px = (event.clientX - rect.left) / rect.width
+    const py = (event.clientY - rect.top) / rect.height
+    if not caps.focus { return }
+    const x = facing == 'user' ? 1 - px : px
+    if await applyAdvanced({ pointsOfInterest: [{ x, y: py }] }) {
+      setFocusRing({ x: px * 100, y: py * 100 })
+      if focusTimeoutRef.current != null { clearTimeout(focusTimeoutRef.current) }
+      focusTimeoutRef.current = window.setTimeout(() => setFocusRing(null), 900)
+    } else { setStatus('This camera did not accept a focus point.') }
+  }
+
+  const takePhoto = () => {
+    const video = videoRef.current
+    if not running or not video or video.videoWidth <= 0 or video.videoHeight <= 0 { return }
+    const canvas = document.createElement('canvas')
+    const digital = not hardwareZoom and zoom > 1
+    const crop = digital ? digitalCrop(video.videoWidth, video.videoHeight, zoom) : { sx: 0, sy: 0, sw: video.videoWidth, sh: video.videoHeight }
+    canvas.width = Math.round(crop.sw)
+    canvas.height = Math.round(crop.sh)
+    const context = canvas.getContext('2d')
+    if not context { setStatus('This browser could not prepare the photo.'); return }
+    context.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(blob => {
+      if not blob { setStatus('The photo could not be captured. Please try again.'); return }
+      const file = new File([blob], photoFileName(new Date()), { type: 'image/jpeg', lastModified: Date.now() })
+      if importFiles([file], { append: true })?.length {
+        setStatus('Photo saved. Tap the circle to see it.')
+      } else { setStatus('The photo was not saved. Unlock Veynor and try again.') }
+    }, 'image/jpeg', 0.92)
+  }
+
+  const startRecording = async () => {
+    const stream = streamRef.current
+    if not running or not stream or recorderRef.current { return }
+    if typeof MediaRecorder == 'undefined' { setStatus('Video recording is not supported in this browser.'); return }
+    const tracks: MediaStreamTrack[] = [...stream.getVideoTracks()]
+    let withSound = false
+    micProblem.current = ''
+    try {
+      if hasPermission(appId, 'microphone') or (await requestPermission(appId, 'microphone')) {
+        const audio = await navigator.mediaDevices.getUserMedia({ audio: true })
+        audioRef.current = audio
+        tracks.push(...audio.getAudioTracks())
+        withSound = true
+      } else { micProblem.current = 'Microphone permission was not given to Camera.' }
+    } catch (error) { micProblem.current = (error as Error)?.name == 'NotAllowedError' ? 'The microphone is blocked (browser or anti-spy mode).' : 'No working microphone was found.' }
+    const mime = pickVideoMime(type => MediaRecorder.isTypeSupported(type))
+    let recorder: MediaRecorder
+    try { recorder = new MediaRecorder(new MediaStream(tracks), mime ? { mimeType: mime } : undefined) }
+    catch { audioRef.current?.getTracks().forEach(track => track.stop()); audioRef.current = null; setStatus('This browser could not start recording.'); return }
+    chunksRef.current = []
+    recorder.ondataavailable = event => { if event.data?.size { chunksRef.current.push(event.data) } }
+    recorder.onerror = () => { setStatus('Recording stopped because of an error.'); finishRecording() }
+    recorder.onstop = () => {
+      const type = recorder.mimeType || mime || 'video/webm'
+      const chunks = chunksRef.current
+      chunksRef.current = []
+      if not chunks.length { setStatus('The clip was empty, so nothing was saved.'); return }
+      const file = new File(chunks, clipFileName(new Date(), type), { type: type.split(';')[0], lastModified: Date.now() })
+      if not tracks.some(t => t.kind == 'audio') { silentClips.current.add(file.name) }
+      setStatus(importFiles([file], { append: true })?.length ? 'Video saved. Tap the circle to watch it.' : 'The video was not saved. Unlock Veynor and try again.')
+    }
+    recorderRef.current = recorder
+    recordedRef.current = { base: 0, since: Date.now() }
+    recorder.start(1000)
+    setRecState('recording')
+    setElapsed(0)
+    setStatus(withSound ? 'Recording with sound.' : `Recording WITHOUT sound. ${micProblem.current}`)
+    clockRef.current = window.setInterval(() => {
+      const r = recordedRef.current
+      setElapsed(r.base + (r.since ? Date.now() - r.since : 0))
+    }, 250)
+  }
+  const pauseRecording = () => {
+    const recorder = recorderRef.current
+    if not recorder or recorder.state != 'recording' { return }
+    recorder.pause()
+    recordedRef.current = { base: recordedRef.current.base + Date.now() - recordedRef.current.since, since: 0 }
+    setRecState('paused')
+  }
+  const resumeRecording = () => {
+    const recorder = recorderRef.current
+    if not recorder or recorder.state != 'paused' { return }
+    recorder.resume()
+    recordedRef.current = { base: recordedRef.current.base, since: Date.now() }
+    setRecState('recording')
+  }
+
+  # The self-timer wraps both photos and the start of a video.
+  const runAfterTimer = (action: () => void) => {
+    if timer == 0 { action(); return }
+    clearTimers()
+    const steps = timerSteps(timer)
+    steps.forEach((value, index) => { timerIdsRef.current.push(window.setTimeout(() => setCountdown(value), index * 1000)) })
+    timerIdsRef.current.push(window.setTimeout(() => { setCountdown(null); timerIdsRef.current = []; action() }, steps.length * 1000))
+  }
+  const pressShutter = () => {
+    if countdown != null { clearTimers(); return }
+    if recState != 'idle' { finishRecording(); return }
+    if not running { return }
+    setSheet(null)
+    runAfterTimer(mode == 'photo' ? takePhoto : startRecording)
+  }
+
+  const chooseMode = (next: CameraMode) => { if recState == 'idle' { setMode(next) } }
+  const dragMode = (event: { clientX: number; buttons: number; currentTarget: HTMLElement }) => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    chooseMode(modeFromPosition(event.clientX - rect.left, rect.width))
+  }
+
+  const openGallery = () => { stop(); setScreen('gallery'); setSelectedId(null); setSheet(null) }
+  const returnToCamera = () => { setScreen('camera'); setSelectedId(null); setConfirmDelete(false) }
+  const boxStyle = advice.found ? {
+    left: `${(1 - advice.x - advice.width) * 100}%`, top: `${advice.y * 100}%`, width: `${advice.width * 100}%`, height: `${advice.height * 100}%`,
+  } : undefined
+  const mirror = facing == 'user'
+  const videoStyle = { transform: `${mirror ? 'scaleX(-1) ' : ''}scale(${hardwareZoom ? 1 : zoom})` }
+  const stops = zoomStops(hardwareZoom)
+  const recording = recState != 'idle'
+
+  const shareItem = async (item: LocalFile) => {
+    const nav: any = navigator
+    try {
+      if nav.canShare?.({ files: [item.file] }) { await nav.share({ files: [item.file], title: item.file.name }); return }
+    } catch (error) { if error instanceof Error and error.name == 'AbortError' { return } }
+    const link = document.createElement('a')
+    link.href = item.url
+    link.download = item.file.name
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setStatus('Sharing is not available here, so the file was downloaded instead.')
+  }
+  const deleteItem = (item: LocalFile) => {
+    if not confirmDelete { setConfirmDelete(true); return }
+    const index = shown.findIndex(entry => entry.id == item.id)
+    const neighbour = shown[index + 1] ?? shown[index - 1] ?? null
+    removeFile(item.id)
+    setConfirmDelete(false)
+    setSelectedId(neighbour?.id ?? null)
+    setStatus(`${item.file.name} was deleted from this session.`)
+  }
+  const step = (item: LocalFile, direction: number) => {
+    const index = shown.findIndex(entry => entry.id == item.id)
+    const next = shown[index + direction]
+    if next { setSelectedId(next.id); setConfirmDelete(false) }
+  }
+  const addAlbum = () => {
+    if createAlbum(albumName) { setAlbumName('') } else { setStatus('Give the album a new name that is not empty.') }
+  }
+
+  if screen == 'gallery' {
+    const activeAlbum = filter.startsWith('album:') ? library.albums.find(a => a.id == filter.slice(6)) : null
+    return <div className="camera-workspace">
+      <div className="workspace-header"><button className="btn ghost" onClick={returnToCamera}>← Back to camera</button><div><h2>Photos and videos</h2><p className="workspace-subtitle">{photoCount} photo{photoCount == 1 ? '' : 's'}, {videoCount} video{videoCount == 1 ? '' : 's'} in this session</p></div></div>
+      {selected ? <div className="camera-gallery-view">
+        <div className="camera-viewer-nav"><button className="btn ghost" onClick={() => { setSelectedId(null); setConfirmDelete(false) }}>← Back to gallery</button><button className="btn ghost" onClick={() => step(selected, -1)} disabled={shown.findIndex(i => i.id == selected.id) <= 0} aria-label="Newer item">‹ Newer</button><button className="btn ghost" onClick={() => step(selected, 1)} disabled={shown.findIndex(i => i.id == selected.id) >= shown.length - 1} aria-label="Older item">Older ›</button></div>
+        {kindOf(selected.file.type) == 'video' ? <video className="camera-photo-large" src={selected.url} controls playsInline aria-label={selected.file.name} ref={el => { if el { el.muted = false; el.volume = Math.min(1, appVolume(appId)) } }} /> : <img className="camera-photo-large" src={selected.url} alt={selected.file.name} />}
+        <strong>{selected.file.name}</strong>
+        {kindOf(selected.file.type) == 'video' and silentClips.current.has(selected.file.name) and <p className="muted small" role="note">This clip was recorded without sound, so it will play silently. Allow the microphone and record again.</p>}
+        <div className="camera-viewer-actions">
+          <button className="btn ghost" aria-pressed={library.favorites.includes(selected.id)} onClick={() => toggleFavorite(selected.id)}>{library.favorites.includes(selected.id) ? '★ Favorite' : '☆ Favorite'}</button>
+          <button className="btn ghost" onClick={() => shareItem(selected)}>Share or save</button>
+          <button className="btn ghost camera-danger" onClick={() => deleteItem(selected)}>{confirmDelete ? 'Tap again to delete' : 'Delete'}</button>
+        </div>
+        {library.albums.length > 0 and <div className="camera-chip-row" role="group" aria-label="Albums for this item">{library.albums.map(album => <button key={album.id} className={`camera-chip ${albumsContaining(selected.id, library).some(a => a.id == album.id) ? 'active' : ''}`} aria-pressed={album.items.includes(selected.id)} onClick={() => toggleInAlbum(album.id, selected.id)}>{album.items.includes(selected.id) ? '✓ ' : '+ '}{album.name}</button>)}</div>}
+      </div> : <>
+        <div className="camera-chip-row" role="group" aria-label="Filter">
+          {[['all', 'All'], ['photo', 'Photos'], ['video', 'Videos'], ['favorites', '★ Favorites']].map(([id, label]) => <button key={id} className={`camera-chip ${filter == id ? 'active' : ''}`} aria-pressed={filter == id} onClick={() => setFilter(id)}>{label}</button>)}
+          {library.albums.map(album => <button key={album.id} className={`camera-chip ${filter == `album:${album.id}` ? 'active' : ''}`} aria-pressed={filter == `album:${album.id}`} onClick={() => setFilter(`album:${album.id}`)}>{album.name} ({album.items.length})</button>)}
+        </div>
+        <div className="camera-album-row"><input className="field" value={albumName} maxLength={40} placeholder="New album name" aria-label="New album name" onChange={event => setAlbumName(event.target.value)} onKeyDown={event => { if event.key == 'Enter' { addAlbum() } }} /><button className="btn ghost" onClick={addAlbum}>Create album</button>{activeAlbum and <button className="btn ghost camera-danger" onClick={() => { deleteAlbum(activeAlbum.id); setFilter('all') }}>Delete album “{activeAlbum.name}”</button>}</div>
+        {shown.length ? <div className="camera-gallery-grid">{shown.map(item => <button className="camera-gallery-card" key={item.id} onClick={() => setSelectedId(item.id)} aria-label={`View ${item.file.name}`}>
+          {kindOf(item.file.type) == 'video' ? <video src={item.url} muted preload="metadata" playsInline aria-hidden="true" /> : <img src={item.url} alt="" loading="lazy"/>}
+          {library.favorites.includes(item.id) and <b className="camera-badge" aria-label="Favorite">★</b>}{kindOf(item.file.type) == 'video' and <b className="camera-badge camera-badge-video">▶ Video</b>}
+          <span>{item.file.name}</span></button>)}</div> : <div className="finder-empty"><strong>{media.length ? 'Nothing here yet' : 'No photos or videos yet'}</strong><p>{media.length ? 'Try another filter.' : 'Take a photo or record a clip in Camera and it will appear here and in Photos.'}</p><button className="btn" onClick={returnToCamera}>Back to camera</button></div>}
+      </>}
+      <p className="muted small camera-status" role="status">{status}</p>
+      <p className="muted small camera-status">Photos, videos, favorites and albums are held in this unlocked session and clear when Veynor locks or reloads.</p>
+    </div>
+  }
+
+  const tab = (id: string, icon: CameraIconName, label: string, on: boolean, onClick: () => void, unavailable = false, expanded?: boolean) =>
+    <button key={id} type="button" className={`cam-tab ${on ? 'on' : ''}`} aria-pressed={expanded == undefined ? on : undefined} aria-expanded={expanded} aria-disabled={unavailable || undefined} title={unavailable ? 'Not available on this camera' : undefined} onClick={onClick}><CameraIcon name={icon} /><span>{label}</span></button>
+  const hint = recording ? null : framingEnabled and running ? advice.text : null
+
+  return <div className="cam" data-mode={mode}>
+    <div className="cam-head"><h2>Camera</h2><button type="button" className={`cam-ai ${framingEnabled ? 'on' : ''}`} aria-pressed={framingEnabled} onClick={toggleFraming}><i />AI framing {framingEnabled ? 'on' : 'off'}</button></div>
+    <div className="cam-stage" aria-label="Live camera preview" onClick={tapFocus}>
+      <video ref={videoRef} className="cam-video" style={videoStyle} aria-label="Camera preview" />
+      {gridOn and running and <div className="cam-grid" aria-hidden="true"><i className="v1"/><i className="v2"/><i className="h1"/><i className="h2"/></div>}
+      {framingEnabled and advice.found and <div className="camera-face-box" style={boxStyle} aria-hidden="true" />}
+      {focusRing and <div className="camera-focus-ring" style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }} aria-hidden="true" />}
+      {recording and <div className="camera-rec" role="status"><i className={recState == 'paused' ? 'paused' : ''} />{recState == 'paused' ? 'Paused' : 'REC'} {formatDuration(elapsed)}</div>}
+      {hint and <div className="cam-hint" aria-live="polite">{hint}</div>}
+      {countdown != null and <div className="camera-countdown" role="status" aria-live="assertive">{countdown}</div>}
+      {!running and <div className="cam-start"><p>{loading ? 'Starting camera…' : 'Your preview appears here once the camera is on.'}</p><button type="button" className="btn" onClick={e => { e.stopPropagation(); start() }} disabled={loading}>{loading ? 'Starting…' : 'Start camera'}</button></div>}
+      {running and <div className="cam-zoom" role="group" aria-label="Zoom" onClick={e => e.stopPropagation()}>{stops.map(value => { const on = Math.abs(zoom - value) < 0.05; return <button key={value} type="button" className={on ? 'on' : ''} aria-pressed={on} aria-label={`Zoom ${value}×`} onClick={() => changeZoom(value)}>{zoomLabel(value, on)}</button> })}</div>}
+      <p className="cam-status" role="status">{status}</p>
+    </div>
+    <div className="cam-mode">
+      <div className="cam-mode-track" role="radiogroup" aria-label="Capture mode" onPointerDown={dragMode} onPointerMove={event => { if event.buttons == 1 { dragMode(event) } }} onKeyDown={event => { if event.key == 'ArrowLeft' { chooseMode('video') } else if event.key == 'ArrowRight' { chooseMode('photo') } }}>
+        <span className="cam-mode-thumb" aria-hidden="true" />
+        <button type="button" role="radio" aria-checked={mode == 'video'} tabIndex={mode == 'video' ? 0 : -1} disabled={recording and mode != 'video'} onClick={() => chooseMode('video')}>VIDEO</button>
+        <button type="button" role="radio" aria-checked={mode == 'photo'} tabIndex={mode == 'photo' ? 0 : -1} disabled={recording and mode != 'photo'} onClick={() => chooseMode('photo')}>PHOTO</button>
+      </div>
+    </div>
+    <div className="cam-shutter-row">
+      <button type="button" className="cam-thumb" onClick={openGallery} aria-label={latest ? `Open gallery, latest is ${latest.file.name}` : 'Open gallery'}>
+        {latest ? (kindOf(latest.file.type) == 'video' ? <><video src={latest.url} muted preload="metadata" playsInline aria-hidden="true" /><CameraIcon name="play" size={16} /></> : <img src={latest.url} alt="" />) : <CameraIcon name="gallery" size={24} />}
+      </button>
+      <button type="button" className={`cam-shutter ${mode} ${recording ? 'rec' : ''}`} onClick={pressShutter} disabled={not running and countdown == null} aria-label={countdown != null ? 'Cancel timer' : recording ? 'Stop recording' : mode == 'photo' ? 'Capture photo' : 'Start recording'}><span /></button>
+      {recording
+        ? <button type="button" className="cam-round" onClick={recState == 'recording' ? pauseRecording : resumeRecording} aria-label={recState == 'recording' ? 'Pause recording' : 'Resume recording'}><CameraIcon name={recState == 'recording' ? 'pause' : 'play'} size={26} /></button>
+        : <button type="button" className="cam-round" onClick={flipCamera} disabled={loading} aria-label={`Switch to the ${facing == 'user' ? 'rear' : 'front'} camera`}><CameraIcon name="flip" size={26} /></button>}
+    </div>
+    {sheet == 'exposure' and <div className="cam-sheet" role="dialog" aria-label="Exposure">
+      <div className="cam-sheet-head"><strong>Exposure</strong><span>{exposure > 0 ? '+' : ''}{exposure.toFixed(1)}</span></div>
+      {caps.exposure ? <><input type="range" min={caps.exposure.min} max={caps.exposure.max} step={caps.exposure.step} value={exposure} onChange={event => changeExposure(Number(event.target.value))} aria-label="Exposure" /><div className="cam-sheet-scale"><span>{caps.exposure.min}</span><span>0</span><span>+{caps.exposure.max}</span></div></> : <p className="muted small">{running ? 'This camera does not offer exposure control.' : 'Start the camera to adjust exposure.'}</p>}
+      <p className="muted small">{caps.focus ? 'Tap the preview to focus on that spot.' : 'Tap to focus is not offered by this camera.'} HDR and night mode are not available to web apps.</p>
+    </div>}
+    {sheet == 'quality' and <div className="cam-sheet" role="dialog" aria-label="Resolution">
+      <div className="cam-sheet-head"><strong>Resolution</strong><span>{actualSize || resolutionShort(resolution)}</span></div>
+      <div className="camera-chip-row" role="radiogroup" aria-label="Resolution">{RESOLUTIONS.map(item => <button key={item.id} type="button" role="radio" aria-checked={resolution == item.id} className={`camera-chip ${resolution == item.id ? 'active' : ''}`} onClick={() => changeResolution(item.id)}>{item.label}</button>)}</div>
+      <p className="muted small">{actualSize ? `The camera is delivering ${actualSize}; it may give less than you ask for.` : 'The camera decides what it can deliver; higher settings only work if it supports them.'}</p>
+    </div>}
+    <nav className="cam-tabs" aria-label="Camera settings">
+      {tab('light', 'light', 'Light', torchOn, toggleTorch, running and not caps.torch)}
+      {tab('timer', 'timer', timer == 0 ? 'Timer' : `${timer}s`, timer != 0, () => setTimer(nextTimer(timer)))}
+      {tab('grid', 'grid', 'Grid', gridOn, () => setGridOn(not gridOn))}
+      {tab('framing', 'framing', 'AI frame', framingEnabled, toggleFraming)}
+      {tab('exposure', 'exposure', 'Exposure', sheet == 'exposure' or exposure != 0, () => openSheet('exposure'), running and not caps.exposure, sheet == 'exposure')}
+      {tab('quality', 'quality', resolutionShort(resolution), sheet == 'quality', () => openSheet('quality'), false, sheet == 'quality')}
+    </nav>
+  </div>
+}

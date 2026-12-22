@@ -1,0 +1,153 @@
+import { useEffect, useRef, useState } from 'react'
+import { hitTarget, type GestureFrame, type Point, type Pose, type Target } from '../kernel/gestures'
+import { gestureService, getTracking, getVideo, onGestureFrame, setClicks, setPalmAim, startGesture, stopGesture } from '../kernel/gestureService'
+import { toViewport } from '../kernel/gestureClick'
+import { describe } from '../kernel/handDiagnostics'
+import { dockTiles, makeGate, runShortcut, tileAt } from '../kernel/gestureShortcuts'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
+import DesktopGestures from './DesktopGestures'
+import { commands, getApps, hasPermission, requestPermission, system, type AppProps } from '../kernel/system'
+
+# Gesture Lab (roadmap item 9, step 3): try hand control safely, and count accidents.
+# Off until you press Start. Once started it keeps running when this window is minimized: a blue cursor follows your
+# index fingertip over the whole screen and a pinch clicks whatever is under it. A red bar with Stop stays on screen.
+# While on, a red light and the words "Camera on" show here, and Stop turns the camera off. The picture stays on this device.
+# The ring follows your index fingertip. Pinch (thumb to index) and hold clicks where the ring was just before you pinched. Closed fist held means Back.
+const appId = 'gesture-lab'
+
+# Four big practice buttons, in 0 to 1 coordinates across the stage.
+const TARGETS: Target[] = [
+  { x: 0.08, y: 0.1, w: 0.36, h: 0.3 }, { x: 0.56, y: 0.1, w: 0.36, h: 0.3 },
+  { x: 0.08, y: 0.55, w: 0.36, h: 0.3 }, { x: 0.56, y: 0.55, w: 0.36, h: 0.3 },
+]
+const LABELS = ['A', 'B', 'C', 'D']
+const POSE_WORDS: Record<Pose, string> = { none: 'No hand signal', palm: 'Open hand: pointing', pinch: 'Pinch: hold to click (ring locked)', fist: 'Fist: hold to go back' }
+
+export default fn GestureLab(props: AppProps) {
+  # On the Linux desktop gestures run desktop-wide from the gesture bar, never inside this window.
+  if hasLinuxDesktop {
+    return <DesktopGestures />
+  }
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const startedAt = useRef(0)
+  const lastPose = useRef<Pose>('none')
+  const phase = gestureService.use(s => s.phase)
+  const status = gestureService.use(s => s.status)
+  const clicks = gestureService.use(s => s.clicks)
+  const palmAim = gestureService.use(s => s.palmAim)
+  const on = phase == 'on'
+  const loading = phase == 'starting'
+  const [pose, setPose] = useState<Pose>('none')
+  const [hits, setHits] = useState(0)
+  const [strays, setStrays] = useState(0)
+  const [backs, setBacks] = useState(0)
+  const [flash, setFlash] = useState(-1)
+  const [seconds, setSeconds] = useState(0)
+  const [diag, setDiag] = useState('')
+  # Shortcut dock: off until switched on here. It only ever acts while this is the front window.
+  const [shortcuts, setShortcuts] = useState(false)
+  const shortcutsRef = useRef(false)
+  const gate = useRef(makeGate())
+  const [note, setNote] = useState('')
+  const tiles = dockTiles(getApps().filter(a => a.inDock and a.id != appId))
+
+  # Closing or minimizing this window does NOT turn gesture control off: that is the point. Stop is on the red bar and here.
+  # When this window opens while it is already running, show the camera picture here too (it stays in this window).
+  useEffect(() => {
+    const video = videoRef.current, source = getVideo()
+    if video and source?.srcObject { video.srcObject = source.srcObject; video.muted = true; void video.play().catch(() => {}) }
+    return () => { if video { video.srcObject = null } }
+  }, [phase])
+
+  useEffect(() => {
+    if not on { return }
+    if startedAt.current == 0 { startedAt.current = Date.now() }
+    const id = window.setInterval(() => {
+      setSeconds(Math.floor((Date.now() - startedAt.current) / 1000))
+      # Speed readout, measured on this device only: no pictures, just timings.
+      const t = getTracking()
+      if t { setDiag(describe(t.stats(), t.delegate, t.camera)) }
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [on])
+
+  useEffect(() => { if phase == 'off' { startedAt.current = 0; lastPose.current = 'none'; setPose('none'); setDiag(''); gate.current.reset() } }, [phase])
+
+  # Where is the cursor inside the practice stage, 0 to 1? Null when it is outside the stage.
+  const inStage = (cursor: Point | null): Point | null => {
+    const rect = stageRef.current?.getBoundingClientRect()
+    if not cursor or not rect or rect.width == 0 { return null }
+    const at = toViewport(cursor, window.innerWidth, window.innerHeight)
+    const x = (at.x - rect.left) / rect.width, y = (at.y - rect.top) / rect.height
+    return x >= 0 and x <= 1 and y >= 0 and y <= 1 ? { x, y, z: 0 } : null
+  }
+
+  useEffect(() => onGestureFrame((frame: GestureFrame) => {
+    if frame.pose != lastPose.current { lastPose.current = frame.pose; setPose(frame.pose) }
+    const local = inStage(frame.cursor)
+    if frame.act == 'click' and shortcutsRef.current and local {
+      const tile = tileAt(local, dockTiles(getApps().filter(a => a.inDock and a.id != appId)))
+      if tile {
+        const state = system.get()
+        if state.focused != props.windowId { setNote('Paused: bring Gesture Lab to the front to use shortcuts.') }
+        else if gate.current.allow(performance.now(), true) { setNote(runShortcut(tile, commands, state.windows, state.focused).message) }
+        return
+      }
+    }
+    if frame.act == 'click' and local {
+      const index = hitTarget(local, TARGETS)
+      if index >= 0 {
+        setHits(n => n + 1)
+        setFlash(index)
+        window.setTimeout(() => setFlash(-1), 250)
+      } else {
+        setStrays(n => n + 1)
+      }
+    }
+    if frame.act == 'back' { setBacks(n => n + 1) }
+  }), [])
+
+  const start = async () => {
+    if on or loading { return }
+    if not hasPermission(appId, 'camera') and not (await requestPermission(appId, 'camera')) {
+      stopGesture('Camera access was not allowed. Gesture control stays off.')
+      return
+    }
+    setHits(0); setStrays(0); setBacks(0); setSeconds(0)
+    startedAt.current = Date.now()
+    await startGesture()
+  }
+
+  const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+
+  return <div className="gl">
+    <div className="gl-head">
+      <h2>Gesture Lab</h2>
+      <span className={`gl-light ${on ? 'live' : ''}`} role="status" aria-live="polite">{on ? 'Camera on' : 'Camera off'}</span>
+    </div>
+    <p className="gl-note">Start it once, then minimize this window: a blue cursor follows your index fingertip over the whole screen, and pinch-and-hold clicks what is under it. The picture is analysed here and never recorded or sent. A red bar with Stop stays on screen while it runs.</p>
+    <div className="gl-stage" ref={stageRef}>
+      <video ref={videoRef} className="gl-video" aria-label="Your camera, mirrored" />
+      {on ? TARGETS.map((t, i) => <div key={i} className={`gl-target ${flash == i ? 'hit' : ''}`} style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%`, width: `${t.w * 100}%`, height: `${t.h * 100}%` }}>{LABELS[i]}</div>) : <div className="gl-off">Off</div>}
+      {on and shortcuts ? tiles.map(t => <div key={t.id} className="gl-target" aria-label={t.label} style={{ left: `${t.x * 100}%`, top: `${t.y * 100}%`, width: `${t.w * 100}%`, height: `${t.h * 100}%` }}>{t.icon}</div>) : null}
+    </div>
+    <div className="gl-bar">
+      {on ? <button className="btn" onClick={() => stopGesture()}>Stop and turn camera off</button> : <button className="btn" onClick={start} disabled={loading}>{loading ? 'Starting…' : 'Start gesture control'}</button>}
+      <span className="gl-pose">{on ? POSE_WORDS[pose] : ''}</span>
+    </div>
+    <label className="gl-note"><input type="checkbox" checked={clicks} onChange={e => setClicks(e.target.checked)} /> Pinch clicks the real screen (turn off to move the cursor only)</label>
+    <label className="gl-note"><input type="checkbox" checked={palmAim} onChange={e => setPalmAim(e.target.checked)} /> Compare: aim from the palm instead of the fingertip (off by default)</label>
+    <label className="gl-note"><input type="checkbox" checked={shortcuts} onChange={e => { setShortcuts(e.target.checked); shortcutsRef.current = e.target.checked; setNote('') }} /> Shortcut dock: point at a tile and pinch to open an app or switch windows (off by default)</label>
+    {shortcuts ? <p className="gl-note" role="status">{note || 'Dock is on. A pinch on a tile acts; one action per 1.2 seconds; only while this window is in front.'}</p> : null}
+    <p className="gl-status">{status}</p>
+    {on ? <p className="gl-note" role="status" aria-label="Speed diagnostics">Speed: {diag || 'measuring…'}</p> : null}
+    <div className="gl-score" aria-label="Practice score">
+      <span><b>{hits}</b> good clicks</span>
+      <span><b className={strays > 0 ? 'bad' : ''}>{strays}</b> stray clicks</span>
+      <span><b>{backs}</b> back</span>
+      <span><b>{clock}</b> time</span>
+    </div>
+    <p className="gl-note">Accident test: leave it on for 5 minutes while you move around and talk with your hands. Stray clicks should stay at 0. If one appears, tell Chris which motion caused it.</p>
+  </div>
+}

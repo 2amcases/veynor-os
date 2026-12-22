@@ -1,0 +1,146 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { platform } from './platform'
+
+# Anti-spy mode, the software layer. One switch blocks the camera and the microphone for every app in Veynor OS. While it is
+# on, a request for either one is refused before the browser can show a prompt, and the attempt is counted so you can see who
+# tried. The status bar and the control panel always show the state.
+#
+# What this can and cannot do, said plainly: it guards everything that runs through this OS (its own apps and the speech
+# service). Websites in the Browser and web apps run in sandboxed frames that are never granted the camera or microphone. On a
+# real device the host can also cut the sensors below the OS (platform().privacy.sensors); a plain browser cannot, so the panel
+# says "software" and not "hardware". A software block is the first layer. The camera shutters and mic power switch in the
+# hardware item are what no software bug can undo.
+const saved = storageFor('system.antispy')
+export type Sensor = 'camera' | 'microphone'
+export interface AntiSpyState {
+  on: boolean;
+  /** true only when the device itself confirmed it cut the sensors (never claimed in a browser) */
+  hostCut: boolean;
+  camera: number;
+  microphone: number;
+  lastAt: number | null;
+  lastSensor: Sensor | null;
+}
+export const antiSpy = createStore<AntiSpyState>({ on: saved.get<boolean>('on', false) == true, hostCut: false, camera: 0, microphone: 0, lastAt: null, lastSensor: null })
+
+export const isBlocking = (): boolean => antiSpy.get().on
+
+/** Which sensors a getUserMedia request wants. */
+export fn sensorsWanted(constraints: unknown): Sensor[] {
+  const c = (constraints ?? {}) as { audio?: unknown; video?: unknown }
+  const wanted: Sensor[] = []
+  if c.video { wanted.push('camera') }
+  if c.audio { wanted.push('microphone') }
+  return wanted
+}
+/** Counts an attempt. Only called when the block is on, so the numbers are "tries we stopped". */
+fn noteBlocked(sensors: Sensor[]) {
+  const s = antiSpy.get()
+  antiSpy.set({
+    camera: s.camera + (sensors.includes('camera') ? 1 : 0),
+    microphone: s.microphone + (sensors.includes('microphone') ? 1 : 0),
+    lastAt: Date.now(),
+    lastSensor: sensors[sensors.length - 1] ?? s.lastSensor,
+  })
+}
+
+/** Turns the block on or off. On a device whose host can cut the sensors it asks the host too, and says so only if it worked. */
+export async fn setAntiSpy(on: boolean): Promise<void> {
+  saved.set('on', on)
+  antiSpy.set({ on, hostCut: false })
+  const control = platform().privacy?.sensors
+  if not control { return }
+  try {
+    await control.set(on)
+    if antiSpy.get().on == on { antiSpy.set({ hostCut: on }) }
+  } catch {
+    antiSpy.set({ hostCut: false })
+  }
+}
+export const resetAntiSpyCounts = () => antiSpy.set({ camera: 0, microphone: 0, lastAt: null, lastSensor: null })
+
+const MARK = '__veynorAntiSpy'
+interface MediaLike { getUserMedia?: (constraints?: unknown) => Promise<unknown>; [key: string]: unknown }
+
+/** Wraps getUserMedia. While the block is on a request is refused the way a denied prompt is (NotAllowedError). */
+export fn guardMediaDevices(devices: MediaLike | undefined | null): boolean {
+  if not devices or typeof devices.getUserMedia != 'function' or devices[MARK] { return false }
+  const original = devices.getUserMedia
+  # A method (not an arrow function) so `this` stays the MediaDevices object the caller used.
+  const patched = { async getUserMedia(constraints?: unknown) {
+    if isBlocking() {
+      noteBlocked(sensorsWanted(constraints))
+      throw new DOMException('Anti-spy mode is on. The camera and microphone are blocked.', 'NotAllowedError')
+    }
+    return original.call(this, constraints)
+  } }
+  devices.getUserMedia = patched.getUserMedia
+  devices[MARK] = true
+  return true
+}
+
+type LegacyGet = (constraints: unknown, ok: (stream: unknown) => void, fail: (error: unknown) => void) => void
+/** The old callback form (navigator.getUserMedia and the webkit one) reaches the same camera, so it is refused the same way. */
+export fn guardLegacy(nav: Record<string, unknown>): number {
+  let guarded = 0
+  for name in ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia'] {
+    const original = nav[name] as LegacyGet | undefined
+    if typeof original != 'function' or (original as unknown as Record<string, unknown>)[MARK] { continue }
+    const patched = { get(constraints: unknown, ok: (stream: unknown) => void, fail: (error: unknown) => void) {
+      if isBlocking() {
+        noteBlocked(sensorsWanted(constraints))
+        const error = new DOMException('Anti-spy mode is on. The camera and microphone are blocked.', 'NotAllowedError')
+        setTimeout(() => fail?.(error), 0)
+        return
+      }
+      return original.call(this, constraints, ok, fail)
+    } }
+    ;(patched.get as unknown as Record<string, unknown>)[MARK] = true
+    nav[name] = patched.get
+    guarded += 1
+  }
+  return guarded
+}
+
+interface RecognizerLike { start(): void; onerror?: ((e: { error: string }) => void) | null; onend?: (() => void) | null }
+/** Speech recognition listens through the microphone, so it is refused the same way. */
+export fn guardSpeech(win: Record<string, unknown>): number {
+  let guarded = 0
+  for name in ['SpeechRecognition', 'webkitSpeechRecognition'] {
+    const Ctor = win[name] as { prototype: RecognizerLike & Record<string, unknown> } | undefined
+    if not Ctor or not Ctor.prototype or Ctor.prototype[MARK] { continue }
+    const start = Ctor.prototype.start
+    # A method (not an arrow function) so `this` is the recognizer that was started.
+    const patched = { start() {
+      if isBlocking() {
+        noteBlocked(['microphone'])
+        const self = this as unknown as RecognizerLike
+        setTimeout(() => {
+          self.onerror?.({ error: 'not-allowed' })
+          self.onend?.()
+        }, 0)
+        return
+      }
+      return start.call(this)
+    } }
+    Ctor.prototype.start = patched.start
+    Ctor.prototype[MARK] = true
+    guarded += 1
+  }
+  return guarded
+}
+
+/** Called once at boot, before any app can ask for a sensor. */
+export fn startAntiSpy(): void {
+  if typeof window == 'undefined' { return }
+  const devices = (navigator as unknown as { mediaDevices?: MediaLike }).mediaDevices
+  # Patch the shared prototype first, so calling MediaDevices.prototype.getUserMedia directly cannot sidestep the block.
+  const proto = devices ? Object.getPrototypeOf(devices) : null
+  if proto and proto != Object.prototype { guardMediaDevices(proto) }
+  guardMediaDevices(devices)
+  guardLegacy(navigator as unknown as Record<string, unknown>)
+  guardSpeech(window as unknown as Record<string, unknown>)
+  # If the block was on when the OS last ran, ask the host to cut the sensors again.
+  if antiSpy.get().on { void setAntiSpy(true) }
+}

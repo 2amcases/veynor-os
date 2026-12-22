@@ -1,0 +1,11 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+export { LangSelect, engineLabel } from './TranslateText'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Text', component: lazy(() => import('./TranslateText')) },
+  { id: 'live-translate', label: 'Live translation', component: lazy(() => import('./LiveTranslate')) },
+]
+export default fn Translate(props: AppProps) {
+  return <Workspace {...props} title="Translate" sections={sections} />
+}

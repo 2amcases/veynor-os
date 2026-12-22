@@ -1,0 +1,13 @@
+export fn add(a: number, b: number): number { return a + b }
+export fn mean(xs: number[]): number {
+  if len(xs) == 0 { return 0 }
+  return sum(xs) / len(xs)
+}
+export fn fizzbuzz(n: number): string {
+  match [n % 3, n % 5] {
+    case _ if n % 15 == 0: return "FizzBuzz"
+    case _ if n % 3 == 0: return "Fizz"
+    case _ if n % 5 == 0: return "Buzz"
+    else: return str(n)
+  }
+}

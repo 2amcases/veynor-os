@@ -1,0 +1,191 @@
+# Gesture control, step 1: the rules, with no camera in the way.
+# Roadmap item 9. A hand tracker (MediaPipe) gives 21 points per hand. This file turns
+# those points into poses (palm, pinch, fist), a smooth cursor, and "held long enough"
+# clicks. Pure functions on plain data, so every rule is tested without a webcam.
+# Study and reasons: GESTURE_CONTROL_STUDY.md (two-step actions, never act by accident).
+
+# One tracked point. x and y run 0 to 1 across the camera picture, z is depth (not used for clicks).
+export interface Point { x: number; y: number; z: number }
+
+# MediaPipe's numbering of the 21 hand points.
+const WRIST = 0
+const THUMB_TIP = 4
+const INDEX_MCP = 5
+const INDEX_TIP = 8
+const MIDDLE_MCP = 9
+const MIDDLE_PIP = 10
+const MIDDLE_TIP = 12
+const RING_PIP = 14
+const RING_TIP = 16
+const PINKY_PIP = 18
+const PINKY_TIP = 20
+const INDEX_PIP = 6
+
+export type Pose = 'none' | 'palm' | 'pinch' | 'fist'
+
+# Pinch closes below PINCH_ON and opens again above PINCH_OFF (the gap stops flicker).
+# Both are fractions of the hand's own size, so a far-away hand works like a near one.
+export const PINCH_ON = 0.3
+export const PINCH_OFF = 0.45
+# How long a pose must be held before it counts. Short for a click, longer for "back".
+export const CLICK_HOLD_MS = 150
+export const BACK_HOLD_MS = 500
+
+const gap = (a: Point, b: Point): number => Math.hypot(a.x - b.x, a.y - b.y)
+
+# Hand size = wrist to the base of the middle finger. Everything else is measured against it.
+export fn handSize(hand: Point[]): number {
+  return gap(hand[WRIST], hand[MIDDLE_MCP])
+}
+
+# 0 = fingertips touching, bigger = further apart, in hand sizes.
+export fn pinchAmount(hand: Point[]): number {
+  const size = handSize(hand)
+  return size > 0 ? gap(hand[THUMB_TIP], hand[INDEX_TIP]) / size : 99
+}
+
+# A finger is out when its tip is clearly further from the wrist than its middle joint.
+# Using the wrist (not "up") means the hand can be turned any way.
+const out = (hand: Point[], tip: number, joint: number): boolean => gap(hand[tip], hand[WRIST]) > gap(hand[joint], hand[WRIST]) * 1.15
+
+# A curled fist: middle, ring and pinky all curled, and the index fingertip no further from the wrist than its
+# middle joint (a real pinch, even an OK-sign one, still reaches the index fingertip out toward the thumb).
+const curledFist = (hand: Point[]): boolean => {
+  const curled = [[MIDDLE_TIP, MIDDLE_PIP], [RING_TIP, RING_PIP], [PINKY_TIP, PINKY_PIP]].every(([tip, joint]) => not out(hand, tip, joint))
+  return curled and gap(hand[INDEX_TIP], hand[WRIST]) <= gap(hand[INDEX_PIP], hand[WRIST])
+}
+
+# Which pose is this hand making? `wasPinching` gives the pinch its gap (see PINCH_ON).
+export fn poseOf(hand: Point[] | null, wasPinching: boolean = false): Pose {
+  if not hand or hand.length < 21 or handSize(hand) < 0.02 { return 'none' }
+  const amount = pinchAmount(hand)
+  # A pinch that is already held keeps its gap (PINCH_OFF) whatever the other fingers do. A new pinch must not
+  # look like a curled fist with the thumb resting on the index finger (see curledFist), or every fist would click.
+  if amount < (wasPinching ? PINCH_OFF : PINCH_ON) and (wasPinching or not curledFist(hand)) { return 'pinch' }
+  const fingers = [
+    out(hand, INDEX_TIP, INDEX_PIP), out(hand, MIDDLE_TIP, MIDDLE_PIP),
+    out(hand, RING_TIP, RING_PIP), out(hand, PINKY_TIP, PINKY_PIP),
+  ]
+  const count = fingers.filter(f => f).length
+  if count == 4 { return 'palm' }
+  if count == 0 { return 'fist' }
+  return 'none'
+}
+
+# Where the on-screen ring aims. 'tip' (the default) is the index fingertip, which is where the
+# pinch happens, so the click lands where you point. 'palm' is the middle of the hand (the older
+# way, kept only as a comparison). Both are mirrored so moving your hand right moves the ring right.
+# Returns 0 to 1 across the screen.
+export type Aim = 'tip' | 'palm'
+
+export fn cursorFrom(hand: Point[], aim: Aim = 'tip'): Point {
+  const spot = aim == 'palm' ? hand[MIDDLE_MCP] : hand[INDEX_TIP]
+  return { x: 1 - spot.x, y: spot.y, z: 0 }
+}
+
+# Smooths shaky tracking. alpha 1 = no smoothing, small = smooth but slow.
+export fn smooth(previous: Point | null, next: Point, alpha: number = 0.55): Point {
+  if not previous { return next }
+  return { x: previous.x + (next.x - previous.x) * alpha, y: previous.y + (next.y - previous.y) * alpha, z: 0 }
+}
+
+# Closing a pinch moves the fingertip. So the click does not land on that movement, the ring keeps
+# a short trail of where it was, and when a pinch begins the aim point is taken from about
+# ANCHOR_LAG_MS earlier, before the fingers started to close. While the pinch is held the ring
+# stays on that point. If a confirmed pinch (held CLICK_HOLD_MS) then travels more than DRAG_START
+# (a share of the screen), it becomes a drag: no click, a press at the anchor, moves that follow the hand,
+# and a release when the pinch opens or the hand is lost. A pinch that has already clicked can still turn
+# into a drag if the hand moves afterwards (click on a title bar, then carry the window).
+export const ANCHOR_LAG_MS = 100
+export const TRAIL_MS = 250
+export const DRAG_START = 0.05
+# Closing the fingers also moves the fingertip. Drag distance is measured from where the fingertip is once the pinch has settled.
+export const SETTLE_MS = 80
+
+export interface TrailPoint { t: number; p: Point }
+
+# What the system remembers between camera frames.
+# track: the smoothed aim point while the hand is open. trail: its last quarter second.
+# anchor: the point a pinch is aimed at, or null when not pinching.
+export interface GestureState {
+  pose: Pose
+  since: number
+  fired: boolean
+  cursor: Point | null
+  track: Point | null
+  trail: TrailPoint[]
+  anchor: Point | null
+  dragging: boolean
+  settle: Point | null
+}
+
+export const START: GestureState = { pose: 'none', since: 0, fired: false, cursor: null, track: null, trail: [], anchor: null, dragging: false, settle: null }
+
+# What one frame produced. `act` fires once per held pose: 'click' for a pinch, 'back' for a fist.
+# While a pinch is held, `cursor` is the anchored point, and that is where a click lands.
+# `drag`: 'start' on the frame the pinch turns into a drag (press at state.anchor), 'move' while it continues
+# (cursor follows the hand), 'end' on the frame it is let go or the hand is lost (cursor is the last place it was).
+export type DragPhase = 'start' | 'move' | 'end'
+export interface GestureFrame { state: GestureState; act: 'click' | 'back' | null; cursor: Point | null; pose: Pose; drag: DragPhase | null }
+
+# One camera frame in, one result out. `hand` is null when no hand is seen.
+# A pose only counts after it is held (the two-step rule), fires once, and must be let go
+# before it can fire again. Losing the hand resets everything, so nothing fires by accident.
+export fn stepGesture(state: GestureState, hand: Point[] | null, now: number, aim: Aim = 'tip'): GestureFrame {
+  const pose = poseOf(hand, state.pose == 'pinch')
+  const seen = hand != null and hand.length >= 21 and handSize(hand) >= 0.02
+  const raw = seen ? cursorFrom(hand as Point[], aim) : null
+  let track = state.track
+  let trail = state.trail
+  let anchor = state.anchor
+  if not raw {
+    track = null; trail = []; anchor = null
+  } else if pose != 'pinch' {
+    # Coming out of a pinch the old track is stale (the ring was held still), so start again from the fingertip.
+    track = state.pose == 'pinch' ? raw : smooth(state.track, raw)
+    trail = [...state.trail.filter(s => now - s.t <= TRAIL_MS), { t: now, p: track }]
+    anchor = null
+  }
+  const began = pose == 'pinch' and state.pose != 'pinch'
+  if began and raw {
+    const old = trail.filter(s => now - s.t >= ANCHOR_LAG_MS)
+    anchor = old.length > 0 ? old[old.length - 1].p : trail.length > 0 ? trail[0].p : (track ?? raw)
+  }
+  const wasDragging = state.dragging
+  const keepsPinching = pose == 'pinch' and state.pose == 'pinch'
+  let dragging = false
+  let drag: DragPhase | null = null
+  let fired = state.fired
+  let settle = keepsPinching ? state.settle : null
+  if keepsPinching and not settle and raw and now - state.since >= SETTLE_MS { settle = raw }
+  if wasDragging and not keepsPinching { drag = 'end' }
+  else if keepsPinching and anchor and raw and settle {
+    if wasDragging { dragging = true; drag = 'move' }
+    else if now - state.since >= CLICK_HOLD_MS and Math.hypot(raw.x - settle.x, raw.y - settle.y) > DRAG_START { dragging = true; drag = 'start'; fired = true }
+  }
+  # The dragged point starts at the anchor and then moves by exactly how far the hand has moved since it settled.
+  if dragging and raw and anchor and settle {
+    track = drag == 'start' ? anchor : smooth(track, { x: anchor.x + raw.x - settle.x, y: anchor.y + raw.y - settle.y, z: 0 })
+  }
+  const cursor = drag == 'end' ? state.cursor : dragging ? track : pose == 'pinch' ? anchor : pose != 'none' ? track : null
+  const next = { track, trail, anchor, dragging, settle }
+  if pose != state.pose {
+    return { state: { pose, since: now, fired: false, cursor, ...next }, act: null, cursor, pose, drag }
+  }
+  let act: 'click' | 'back' | null = null
+  if not fired {
+    if pose == 'pinch' and now - state.since >= CLICK_HOLD_MS { act = 'click'; fired = true }
+    if pose == 'fist' and now - state.since >= BACK_HOLD_MS { act = 'back'; fired = true }
+  }
+  return { state: { pose, since: state.since, fired, cursor, ...next }, act, cursor, pose, drag }
+}
+
+# A button on the practice screen, as a rectangle in 0 to 1 screen coordinates.
+export interface Target { x: number; y: number; w: number; h: number }
+
+# Which target is the ring over? Returns its position in the list, or -1 for none.
+# `slack` makes every target a little bigger, because a hand is shakier than a mouse.
+export fn hitTarget(cursor: Point | null, targets: Target[], slack: number = 0.02): number {
+  if not cursor { return -1 }
+  return targets.findIndex(t => cursor.x >= t.x - slack and cursor.x <= t.x + t.w + slack and cursor.y >= t.y - slack and cursor.y <= t.y + t.h + slack)
+}

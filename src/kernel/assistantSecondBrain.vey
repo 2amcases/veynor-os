@@ -1,0 +1,37 @@
+import { answerFromPassages, brainStore, retrieve, type AskBrainOptions, type BrainPassage } from './secondBrain'
+import { vaultOpen } from './vault'
+
+# How the main Assistant uses the Second Brain, kept apart from the screen so it can be tested and audited.
+#
+# Rules (test/assistantSecondBrain.test.vey checks each):
+#  - The match is decided on this device before anything else happens.
+#  - A match is answered by the on-device model only. If that fails, or is off, the cited passages are shown and there is NO
+#    online fallback. This file imports nothing that can reach the network or the backend.
+#  - Brain turns are marked, never saved into the Assistant's own history (which Home Cloud Sync carries), and removed from
+#    every online request by onlineHistory().
+export interface BrainShown { title: string; location: string; text: string }
+export interface AssistantTurn { role: 'user' | 'assistant'; text: string; brain?: boolean }
+export interface BrainRoute { passages: BrainPassage[]; answer: string | null; message: string; meta: string }
+
+/** The conversation an online request may carry: the last 12 turns, minus anything that came from the Second Brain. */
+export const onlineHistory = (msgs: AssistantTurn[]): { role: 'user' | 'assistant'; text: string }[] => msgs.filter(m => not m.brain).slice(-12).map(m => ({ role: m.role, text: m.text }))
+
+/** Passages for a question, from the unlocked Second Brain, found locally. [] when locked, empty or not relevant. */
+export const brainMatches = (question: string): BrainPassage[] => vaultOpen() ? retrieve(brainStore.get().sources, question) : []
+
+export interface RouteOptions { localOn: boolean; networkAllowed: () => Promise<boolean>; model: string; threads?: number; signal: AbortSignal; onToken: (t: string) => void; ask?: AskBrainOptions['ask']; passages?: BrainPassage[] }
+/** Returns null when the question is not about the user's notes (the Assistant then behaves exactly as before). */
+export async fn routeToBrain(question: string, o: RouteOptions): Promise<BrainRoute | null> {
+  const passages = o.passages ?? brainMatches(question)
+  if passages.length == 0 { return null }
+  if not o.localOn {
+    return { passages, answer: null, meta: 'second brain · on this device', message: 'The on-device model is off, so here are the matching passages from your Second Brain. Nothing was sent online. Turn on the on-device model in Settings → Assistant for a written answer.' }
+  }
+  let allowed = false
+  try { allowed = await o.networkAllowed() } catch { allowed = false }   // a cancelled or failed prompt counts as no
+  if not allowed {
+    return { passages, answer: null, meta: 'second brain · on this device', message: 'An AI answer is unavailable (the on-device model needs the network permission once, to download its files). Here are the matching passages. Nothing was sent online.' }
+  }
+  const r = await answerFromPassages(question, passages, { signal: o.signal, onToken: o.onToken, model: o.model, threads: o.threads, ask: o.ask })
+  return { passages, answer: r.answer, message: r.message, meta: r.answer ? 'second brain · on this device' : 'second brain · answer unavailable' }
+}

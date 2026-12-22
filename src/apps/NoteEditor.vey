@@ -1,0 +1,103 @@
+import { useState } from 'react'
+import type { AppProps } from '../kernel/system'
+import { useAppNavigation } from '../kernel/navigation'
+import { pagesStore } from '../kernel/pagesStore'
+import { applyNoteList, flatNotes } from '../kernel/pagesCompat'
+import { createStore } from '../kernel/store'
+import { AppPage, EmptyState } from './ui'
+import { Icon } from '../shell/icons'
+import NoteInk from './NoteInk'
+import type { InkStroke } from '../kernel/noteInk'
+
+# Ported from NotesStore.kt + NotesScreen.kt. The store is module-level so the
+# assistant can add notes through the same API the app uses.
+export interface Note { id: string; title: string; body: string; updated: number; pinned?: boolean; tags?: string[]; strokes?: InkStroke[] }
+
+# Stage 3 of the Notes workspace: pages are the real data (src/kernel/pagesStore.vey,
+# encrypted at rest). notesStore stays as the flat list this screen, the
+# assistant, search and Creative Suite already use. It follows the pages, and
+# any edit to it is written back to the pages.
+export const notesStore = createStore<{ notes: Note[] }>({ notes: [] })
+let syncing = false
+fn follow(run: () => void) {
+  if syncing {
+    return
+  }
+  syncing = true
+  try {
+    run()
+  } finally {
+    syncing = false
+  }
+}
+pagesStore.subscribe(() => follow(() => notesStore.set({ notes: flatNotes(pagesStore.get().pages) })))
+notesStore.subscribe(() => follow(() => {
+  const pages = pagesStore.get().pages
+  const next = applyNoteList(pages, notesStore.get().notes)
+  if next != pages {
+    pagesStore.set({ pages: next })
+  }
+}))
+follow(() => notesStore.set({ notes: flatNotes(pagesStore.get().pages) }))
+export fn saveNote(note: Note) {
+  notesStore.set(s => {
+    const rest = s.notes.filter(n => n.id != note.id)
+    return { notes: [{ ...note, updated: Date.now() }, ...rest] }
+  })
+}
+export fn addNote(title: string, body = ''): Note {
+  const note = { id: crypto.randomUUID(), title, body, updated: Date.now() }
+  saveNote(note)
+  return note
+}
+export fn deleteNote(id: string) {
+  notesStore.set(s => ({ notes: s.notes.filter(n => n.id != id) }))
+}
+export default fn Notes({ target, windowId }: AppProps) {
+  const notes = notesStore.use(s => s.notes)
+  const [editing, setEditing] = useState<Note | null>(() => target ? notesStore.get().notes.find(note => note.id == target.id) ?? null : null)
+  const [query, setQuery] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
+  useAppNavigation(windowId, ({ id }) => {
+    if editing?.id == id {
+      return
+    }
+    const note = notesStore.get().notes.find(item => item.id == id)
+    if not note {
+      return
+    }
+    # Preserve an in-progress draft when search opens a different note.
+    if editing {
+      saveNote(editing)
+    }
+    setEditing(note)
+  })
+  if editing {
+    return (<AppPage title={editing.title or 'New note'} actions={<>
+      <button className={editing.pinned ? 'btn ghost on' : 'btn ghost'} aria-label={editing.pinned ? 'Unpin note' : 'Pin note'} onClick={() => setEditing({ ...editing, pinned: not editing.pinned })}><Icon name="star" size={18} /></button>
+      <button className="btn ghost" onClick={() => {
+        deleteNote(editing.id)
+        setEditing(null)
+      }}>Delete</button>
+      <button className="btn" onClick={() => {
+        saveNote(editing)
+        setEditing(null)
+      }}>Done</button>
+    </>}>
+      <input className="field title-field" placeholder="Title" value={editing.title} onChange={e => setEditing({ ...editing, title: e.target.value })} />
+      <textarea className="field body-field" placeholder="Start writing" value={editing.body} onChange={e => setEditing({ ...editing, body: e.target.value })} />
+      <section className="note-ink-section" aria-label="Handwriting"><h2>Handwriting</h2><NoteInk key={editing.id} strokes={editing.strokes ?? []} onChange={strokes => { const next = { ...editing, strokes, updated: Date.now() }; setEditing(next); saveNote(next) }} /></section>
+      <input className="field" placeholder="Tags (comma separated)" value={(editing.tags ?? []).join(', ')} onChange={e => setEditing({ ...editing, tags: e.target.value.split(',').map(tag => tag.trim().toLowerCase()).filter(Boolean).slice(0, 8) })} />
+    </AppPage>)
+  }
+  return (<AppPage title="Notes" actions={<button className="btn" onClick={() => setEditing({ id: crypto.randomUUID(), title: '', body: '', updated: Date.now() })}>New</button>}>
+    {notes.length > 0 and <input className="field" placeholder="Search notes" value={query} onChange={e => setQuery(e.target.value)} />}
+    {[...new Set(notes.flatMap(note => note.tags ?? []))].length > 0 and <div className="note-tags"><button className={`tag-chip ${not tagFilter ? 'active' : ''}`} onClick={() => setTagFilter('')}>All</button>{[...new Set(notes.flatMap(note => note.tags ?? []))].map(tag => <button key={tag} className={`tag-chip ${tagFilter == tag ? 'active' : ''}`} onClick={() => setTagFilter(tag)}>#{tag}</button>)}</div>}
+    {notes.length == 0 and <EmptyState icon="notes" title="No notes yet">Tap New to write your first note.</EmptyState>}
+    <div className="list">{[...notes].filter(note => (not query or `${note.title} ${note.body} ${(note.tags ?? []).join(' ')}`.toLowerCase().includes(query.toLowerCase())) and (not tagFilter or note.tags?.includes(tagFilter))).sort((a, b) => Number(b.pinned) - Number(a.pinned) or b.updated - a.updated).map(n => (<button key={n.id} className="list-row note-row" onClick={() => setEditing(n)}>
+      <div className="list-title">{n.pinned ? '★ ' : ''}{n.title or 'Untitled'}</div>
+      <div className="muted small ellipsis">{n.body or 'No additional text'}</div>
+      <div className="note-meta"><span>{new Date(n.updated).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span>{(n.tags ?? []).map(tag => <span key={tag}>#{tag}</span>)}</div>
+    </button>))}</div>
+  </AppPage>)
+}

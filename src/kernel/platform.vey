@@ -1,0 +1,175 @@
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import type { DriverHost } from './drivers'
+
+# Hardware access goes through this one adapter. Today it's the browser
+# implementation. On the Veynor phone the Android host injects its own
+# (window.veynorHost), and a Linux image can do the same, so apps never
+# need to know what they're running on. The host is looked up on every call,
+# so it can attach after the OS has loaded.
+export interface BatteryInfo { level: number; charging: boolean }
+export type CallState = 'idle' | 'ringing' | 'offhook'
+export interface SmsThread { id: string; address: string; name: string; snippet: string; date: number; unread: boolean }
+export interface SmsMessage { id: string; body: string; date: number; outgoing: boolean }
+export interface Telephony {
+  /** Hands the number to the device's dialer. */
+  dial(number: string): Promise<void>;
+  /** Real call state from the modem, when the host can report it. */
+  onCallState?(cb: (state: CallState) => void): () => void;
+}
+export interface Sms {
+  threads(): Promise<SmsThread[]>;
+  messages(threadId: string): Promise<SmsMessage[]>;
+  send(to: string, body: string): Promise<boolean>;
+  onIncoming(cb: () => void): () => void;
+}
+// A VPN tunnel is opened by the host (Android's VpnService on the phone, wg-quick on the Linux image). The OS keeps the
+// profiles and hands the host one config at a time: it never opens a tunnel itself, and a browser has no way to.
+export type VpnState = 'off' | 'connecting' | 'on' | 'error'
+export interface VpnStatus { state: VpnState; profileId: string | null; since: number | null; message: string | null }
+export interface Vpn {
+  status(): Promise<VpnStatus>;
+  /** Start the tunnel described by `config` (WireGuard .conf text). The host must refuse configs that run commands. */
+  connect(profileId: string, config: string, options: { killSwitch: boolean }): Promise<void>;
+  disconnect(): Promise<void>;
+  onStatus(cb: (status: VpnStatus) => void): () => void;
+}
+// Switches a phone or Linux host can really flip. Each one is optional: a browser has none of them, and the control panel
+// then says so instead of showing a switch that does nothing.
+export interface DeviceSwitch { get(): Promise<boolean>; set(on: boolean): Promise<void> }
+export interface DeviceLevel { get(): Promise<number>; set(level: number): Promise<void> }
+export interface DeviceControls { wifi?: DeviceSwitch; bluetooth?: DeviceSwitch; brightness?: DeviceLevel; volume?: DeviceLevel }
+/** Anti-spy mode on a real device: cut the camera and microphone for every app, below the browser. */
+export interface PrivacyControls { sensors?: DeviceSwitch }
+export interface DeviceIdentity { madi(): Promise<string | null> }
+export interface Platform {
+  name: 'web' | 'android' | 'linux';
+  battery(): Promise<BatteryInfo | null>;
+  online(): boolean;
+  telephony: Telephony;
+  /** null when the device can't read or send SMS itself (e.g. a browser). */
+  sms: Sms | null;
+  /** null or missing when the device cannot open a VPN tunnel (a browser). */
+  vpn?: Vpn | null;
+  /** Wi-Fi, Bluetooth, brightness and sound controls, when the host has them. */
+  device?: DeviceControls | null;
+  /** Camera and microphone cut-off, when the host can do it below the OS (the phone build or the Linux image). */
+  privacy?: PrivacyControls | null;
+  /** The device's own MADI code, made at the factory and kept by the host (a protected file or secure element). A browser has none. */
+  identity?: DeviceIdentity | null;
+  /** #70 Hardware drivers the host can list and update. Browsers leave this out. */
+  drivers?: DriverHost;
+}
+interface NavigatorWithBattery extends Navigator {
+  getBattery?: () => Promise<{ level: number; charging: boolean }>;
+}
+const webPlatform: Platform = {
+  name: 'web',
+  async battery() {
+    const nav = navigator as NavigatorWithBattery
+    if not nav.getBattery {
+      return null
+    }
+    const b = await nav.getBattery()
+    return { level: b.level, charging: b.charging }
+  },
+  online: () => navigator.onLine,
+  telephony: { async dial(number) {
+    window.location.href = `tel:${number}`
+  } },
+  sms: null,
+}
+declare global { interface Window { veynorHost?: Platform } }
+export const platform = (): Platform => window.veynorHost ?? webPlatform
+
+/** Keeps only characters a dialer accepts. */
+export const cleanNumber = (s: string) => s.replace(/[^\d+*#]/g, '')
+export type FormFactor = 'phone' | 'tablet' | 'desktop'
+export fn formFactorFor(width: number): FormFactor {
+  if width < 640 {
+    return 'phone'
+  }
+  if width < 1100 {
+    return 'tablet'
+  }
+  return 'desktop'
+}
+export fn useFormFactor(): FormFactor {
+  const [ff, setFf] = useState(() => formFactorFor(window.innerWidth))
+  useEffect(() => {
+    const onResize = () => setFf(formFactorFor(window.innerWidth))
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  return ff
+}
+
+/** Live connectivity. Reads the host platform so the Android/Linux hosts can report their own. */
+export fn useOnline(): boolean {
+  const [online, setOnline] = useState(() => platform().online())
+  useEffect(() => {
+    const update = () => setOnline(platform().online())
+    window.addEventListener('online', update)
+    window.addEventListener('offline', update)
+    update()
+    return () => {
+      window.removeEventListener('online', update)
+      window.removeEventListener('offline', update)
+    }
+  }, [])
+  return online
+}
+
+/** Current time. 'minute' updates exactly when the minute changes (for clocks
+ *  that don't show seconds), instead of waking up every second. */
+export fn useNow(interval: number | 'minute' = 1000): Date {
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout>
+    const tick = () => {
+      setNow(new Date())
+      const delay = interval == 'minute' ? 60_000 - (Date.now() % 60_000) + 20 : interval
+      t = setTimeout(tick, delay)
+    }
+    const first = interval == 'minute' ? 60_000 - (Date.now() % 60_000) + 20 : interval
+    t = setTimeout(tick, first)
+    return () => clearTimeout(t)
+  }, [interval])
+  return now
+}
+
+# One shared battery reader for the whole OS, however many indicators are on
+# screen. It only runs while something is showing the battery, and polls less
+# often in Low Power Mode.
+let battery: BatteryInfo | null = null
+const batteryListeners = new Set<() => void>()
+let batteryTimer: ReturnType<typeof setTimeout> | undefined
+let batteryIntervalMs = 30_000
+export const setBatteryInterval = (ms: number) => {
+  batteryIntervalMs = ms
+}
+fn pollBattery() {
+  platform().battery().then(v => {
+    if v?.level != battery?.level or v?.charging != battery?.charging {
+      battery = v
+      batteryListeners.forEach(l => l())
+    }
+  }).catch(() => {
+
+  })
+  batteryTimer = setTimeout(pollBattery, batteryIntervalMs)
+}
+fn subscribeBattery(l: () => void) {
+  batteryListeners.add(l)
+  if batteryListeners.size == 1 {
+    pollBattery()
+  }
+  return () => {
+    batteryListeners.delete(l)
+    if batteryListeners.size == 0 {
+      clearTimeout(batteryTimer)
+    }
+  }
+}
+export fn useBattery(): BatteryInfo | null {
+  return useSyncExternalStore(subscribeBattery, () => battery)
+}

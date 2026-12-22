@@ -1,0 +1,151 @@
+import { useState } from 'react'
+import { AppPage, Section } from './ui'
+import { addProfile, connect, disconnect, importConf, removeProfile, updateProfile, vpn, vpnSupported } from '../kernel/vpn'
+import { DNS_CHOICES, isFullTunnel, planServer, toConf, type AutoConnect, type ServerPlan, type WgProfile } from '../kernel/wireguard'
+
+const AUTO_LABELS: Record<AutoConnect, string> = { off: 'Only when I turn it on', untrusted: 'On Wi-Fi networks I have not saved', always: 'Always' }
+const endpointHost = (profile: WgProfile) => profile.peers[0]?.endpoint.replace(/:\d+$/, '') ?? ''
+
+# Settings > VPN. You keep WireGuard profiles here (made with the guided setup for your own server, or imported). The device
+# opens the tunnel; a plain web browser cannot, and this screen says so instead of pretending.
+export default fn VpnSettings() {
+  const profiles = vpn.use(s => s.profiles)
+  const status = vpn.use(s => s.status)
+  const supported = vpnSupported()
+  const [open, setOpen] = useState<string | null>(null)
+  const [mode, setMode] = useState<'' | 'server' | 'import'>('')
+  const live = status.state != 'off'
+  return <AppPage title="VPN">
+    <Section label="Status">
+      {supported
+        ? <p role="status"><strong>{status.state == 'on' ? 'VPN is on' : status.state == 'connecting' ? 'Connecting…' : status.state == 'error' ? 'VPN problem' : 'VPN is off'}</strong>{status.state == 'on' and status.profileId ? ` · ${profiles.find(p => p.id == status.profileId)?.name ?? 'a profile'}` : ''}</p>
+        : <p className="muted small" role="status">This browser cannot open a VPN tunnel. A VPN needs the Veynor phone app or the Veynor Linux image. You can set up and keep profiles here now, and they connect when you use Veynor OS on a device that supports it.</p>}
+      {status.message and <p className={status.state == 'error' ? 'error small' : 'muted small'}>{status.message}</p>}
+      {live and supported and <button className="btn" onClick={() => disconnect()}>Turn off VPN</button>}
+    </Section>
+    <Section label="Your profiles">
+      {profiles.length == 0 and <p className="muted small">No profiles yet. Set up your own server below, or import a WireGuard config.</p>}
+      <div className="list">{profiles.map(p => <div className="vpn-card" key={p.id}>
+        <button className="list-row" onClick={() => setOpen(open == p.id ? null : p.id)} aria-expanded={open == p.id}>
+          <div className="list-title">{p.name}</div>
+          <div className="muted small">{endpointHost(p)} · {isFullTunnel(p) ? 'all traffic' : 'private network only'}{p.killSwitch ? ' · kill switch' : ''}</div>
+        </button>
+        {open == p.id and <div className="vpn-detail">
+          <div className="row gap">
+            {status.profileId == p.id and live
+              ? <button className="btn" onClick={() => disconnect()}>Turn off</button>
+              : <button className="btn" disabled={!supported or status.state == 'connecting'} onClick={() => connect(p.id)}>Turn on</button>}
+          </div>
+          <label className="md-check"><input type="checkbox" checked={p.killSwitch} onChange={e => updateProfile(p.id, { killSwitch: e.target.checked })} /> Block the internet if the VPN drops (kill switch)</label>
+          <label className="focus-field">Turn on automatically
+            <select className="field" value={p.autoConnect} onChange={e => updateProfile(p.id, { autoConnect: e.target.value as AutoConnect })}>{(Object.keys(AUTO_LABELS) as AutoConnect[]).map(key => <option key={key} value={key}>{AUTO_LABELS[key]}</option>)}</select>
+          </label>
+          {not supported and <p className="muted small">The kill switch and automatic turn-on are saved now and applied by the phone app.</p>}
+          <ExportBox profile={p} />
+          <button className="btn danger" onClick={() => {
+            setOpen(null)
+            void removeProfile(p.id)
+          }}>Delete profile</button>
+        </div>}
+      </div>)}</div>
+    </Section>
+    <Section label="Add a VPN">
+      <div className="segmented" role="tablist" aria-label="How to add a VPN">
+        <button role="tab" aria-selected={mode == 'server'} className={mode == 'server' ? 'on' : ''} onClick={() => setMode(mode == 'server' ? '' : 'server')}>My own server</button>
+        <button role="tab" aria-selected={mode == 'import'} className={mode == 'import' ? 'on' : ''} onClick={() => setMode(mode == 'import' ? '' : 'import')}>Import a config</button>
+      </div>
+      {mode == 'server' and <ServerWizard onDone={id => { setMode(''); setOpen(id) }} />}
+      {mode == 'import' and <ImportBox onDone={id => { setMode(''); setOpen(id) }} />}
+      {mode == '' and <p className="muted small">A VPN hides what you do on public Wi-Fi and keeps your traffic private from the network you are on. It is only as private as the server you trust.</p>}
+    </Section>
+    <Section label="Good to know">
+      <ul className="muted small focus-notes">
+        <li>Profiles are stored encrypted on this device. The private key never leaves it unless you export it.</li>
+        <li>Veynor refuses configs that can run commands (PostUp, PreUp and similar), because a config from someone else could take over your device.</li>
+        <li>A VPN does not make you anonymous, and it does not protect you from sites you log in to.</li>
+        <li>Running your own server costs money (a small cloud server is about $4 to $6 a month). Ask an adult before you sign up for one.</li>
+      </ul>
+    </Section>
+  </AppPage>
+}
+
+fn ExportBox({ profile }: { profile: WgProfile }) {
+  const [shown, setShown] = useState(false)
+  const [note, setNote] = useState('')
+  return <div>
+    <button className="btn ghost" onClick={() => setShown(!shown)}>{shown ? 'Hide config' : 'Export config'}</button>
+    {shown and <>
+      <p className="error small">This text contains your private key. Anyone who has it can use your VPN. Do not post or send it.</p>
+      <textarea className="field vpn-config" readOnly value={toConf(profile)} aria-label="WireGuard config" rows={9} />
+      <button className="btn ghost" onClick={async () => { try { await navigator.clipboard.writeText(toConf(profile)); setNote('Copied.') } catch { setNote('Could not copy. Select the text instead.') } }}>Copy</button>
+      {note and <span className="muted small" role="status"> {note}</span>}
+    </>}
+  </div>
+}
+
+fn ImportBox({ onDone }: { onDone: (id: string) => void }) {
+  const [name, setName] = useState('')
+  const [text, setText] = useState('')
+  const [error, setError] = useState('')
+  const submit = () => {
+    const result = importConf(text, name)
+    if result.ok { setText(''); onDone(result.id) } else { setError(result.error) }
+  }
+  return <div className="vpn-form">
+    <input className="field" aria-label="Profile name" placeholder="Name, for example Home server" maxLength={40} value={name} onChange={e => setName(e.target.value)} />
+    <textarea className="field vpn-config" aria-label="WireGuard config" placeholder="Paste the contents of a .conf file here" rows={8} value={text} onChange={e => { setText(e.target.value); setError('') }} />
+    <input type="file" aria-label="Choose a .conf file" accept=".conf,text/plain" onChange={async e => {
+      const file = e.target.files?.[0]
+      if file and file.size < 20_000 { setText(await file.text()); setName(n => n or file.name.replace(/\.conf$/i, '')) }
+      e.target.value = ''
+    }} />
+    {error and <p className="error small" role="alert">{error}</p>}
+    <button className="btn" disabled={!text.trim()} onClick={submit}>Import</button>
+  </div>
+}
+
+fn ServerWizard({ onDone }: { onDone: (id: string) => void }) {
+  const [name, setName] = useState('My VPN')
+  const [host, setHost] = useState('')
+  const [port, setPort] = useState('51820')
+  const [full, setFull] = useState(true)
+  const [dns, setDns] = useState('cloudflare')
+  const [error, setError] = useState('')
+  const [plan, setPlan] = useState<ServerPlan | null>(null)
+  const [copied, setCopied] = useState(false)
+  if plan {
+    return <div className="vpn-form">
+      <ol className="small vpn-steps">
+        <li>Rent the cheapest Linux server (Ubuntu 22.04 or 24.04) from any cloud provider. Ask an adult first: it costs about $4 to $6 a month.</li>
+        <li>Open its terminal (SSH) and run the script below as root. It installs WireGuard and starts it.</li>
+        <li>Come back and press <strong>Save to this device</strong>.</li>
+      </ol>
+      <p className="error small">The script holds your server's secret key. Veynor shows it once and does not keep it. Do not share it, and delete it from the server when it has run.</p>
+      <textarea className="field vpn-config" readOnly aria-label="Server setup script" rows={10} value={plan.script} />
+      <div className="row gap">
+        <button className="btn ghost" onClick={async () => { try { await navigator.clipboard.writeText(plan.script); setCopied(true) } catch { setCopied(false) } }}>{copied ? 'Copied' : 'Copy script'}</button>
+        <button className="btn" onClick={() => {
+          const added = addProfile(plan.profile)
+          if added.ok { setPlan(null); onDone(added.id) } else { setError(added.error) }
+        }}>Save to this device</button>
+        <button className="btn ghost" onClick={() => setPlan(null)}>Start over</button>
+      </div>
+      {error and <p className="error small" role="alert">{error}</p>}
+    </div>
+  }
+  return <div className="vpn-form">
+    <p className="muted small">I make the keys here on your device. You get one script to run on your own server.</p>
+    <input className="field" aria-label="Profile name" maxLength={40} value={name} onChange={e => setName(e.target.value)} />
+    <input className="field" aria-label="Server address" placeholder="Server IP or domain, for example 203.0.113.5" value={host} onChange={e => { setHost(e.target.value); setError('') }} />
+    <input className="field" aria-label="Port" inputMode="numeric" value={port} onChange={e => setPort(e.target.value)} />
+    <label className="md-check"><input type="checkbox" checked={full} onChange={e => setFull(e.target.checked)} /> Send all my internet traffic through the VPN</label>
+    <label className="focus-field">DNS (who looks up website names)
+      <select className="field" value={dns} onChange={e => setDns(e.target.value)}>{DNS_CHOICES.map(d => <option key={d.id} value={d.id}>{d.label}</option>)}</select>
+    </label>
+    {error and <p className="error small" role="alert">{error}</p>}
+    <button className="btn" onClick={() => {
+      const result = planServer({ name, host, port: Number(port), fullTunnel: full, dnsId: dns })
+      if result.ok { setPlan(result.plan); setError('') } else { setError(result.error) }
+    }}>Make my keys and script</button>
+  </div>
+}

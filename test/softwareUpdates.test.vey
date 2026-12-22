@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { checkSoftwareUpdate, installSoftwareUpdate, setSoftwareAutoCheck, setSoftwareCheckFrequency, softwareUpdates } from '../src/kernel/softwareUpdates'
+
+test('update cadence is configurable and automatic checks can be paused', () => {
+  const originalFrequency = softwareUpdates.get().checkFrequency
+  setSoftwareCheckFrequency('12h')
+  assert.equal(softwareUpdates.get().checkFrequency, '12h')
+  assert.match(softwareUpdates.get().message, /every 12 hours/)
+  setSoftwareAutoCheck(false)
+  assert.equal(softwareUpdates.get().autoCheck, false)
+  setSoftwareAutoCheck(true)
+  assert.equal(softwareUpdates.get().autoCheck, true)
+  setSoftwareCheckFrequency(originalFrequency)
+})
+
+test('a downloaded Veynor update waits until the user installs and restarts', async () => {
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const messages: unknown[] = []
+  const listeners: Record<string, (() => void)[]> = {}
+  let reloads = 0
+  const waiting = { postMessage(message: unknown) { messages.push(message) } }
+  const registration = {
+    waiting,
+    installing: null,
+    addEventListener() {},
+    async update() {},
+  } as unknown as ServiceWorkerRegistration
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true, serviceWorker: {
+    async getRegistration() { return registration },
+    addEventListener(name: string, callback: () => void) { (listeners[name] ??= []).push(callback) },
+  } } })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { reload() { reloads += 1 } } } })
+  try {
+    await checkSoftwareUpdate()
+    assert.equal(softwareUpdates.get().available, true)
+    assert.deepEqual(messages, [])
+    assert.match(installSoftwareUpdate(), /restart shortly/)
+    assert.deepEqual(messages, [{ type: 'SKIP_WAITING' }])
+    assert.equal(softwareUpdates.get().installing, true)
+    listeners.controllerchange?.forEach(callback => callback())
+    assert.equal(reloads, 1)
+  } finally {
+    if previousNavigator { Object.defineProperty(globalThis, 'navigator', previousNavigator) } else { Reflect.deleteProperty(globalThis, 'navigator') }
+    if previousWindow { Object.defineProperty(globalThis, 'window', previousWindow) } else { Reflect.deleteProperty(globalThis, 'window') }
+  }
+})

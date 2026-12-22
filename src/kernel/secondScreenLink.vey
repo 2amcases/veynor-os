@@ -1,0 +1,213 @@
+import { createStore } from './store'
+import { antiSpy } from './antiSpy'
+import { system } from './system'
+import {
+  codeProblem, createLimiter, isInput, packCode, readMessage, stateText, unpackCode, verificationCode, writeMessage,
+  type InputMessage, type LinkState, type Message,
+} from './secondScreen'
+import { applyInput, resetHostInput } from './secondScreenHost'
+import { createRelay, normalizeRoomCode, waitForAnswer } from './secondScreenRelay'
+
+# Second Screen, the connection. One peer-to-peer link between two Veynor devices (WebRTC): a video
+# of the host's screen going one way, small checked messages (touch, keys) going the other. No server
+# is used: the devices swap pairing codes by hand. With no outside servers configured, the two
+# devices must be on the same Wi-Fi, and the picture never leaves that network.
+export type Role = 'host' | 'screen'
+# Notes: verify holds the six numbers both devices must show; stream is the picture the screen device receives; approved means the host said the numbers match.
+export interface SecondScreenState {
+  role: Role | null;
+  state: LinkState;
+  error: string;
+  verify: string | null;
+  peerName: string;
+  picture: { width: number; height: number } | null;
+  stream: MediaStream | null;
+  approved: boolean;
+  room: string | null;
+}
+const blank: SecondScreenState = { role: null, state: 'idle', error: '', verify: null, peerName: '', picture: null, stream: null, approved: false, room: null }
+export const secondScreen = createStore<SecondScreenState>({ ...blank })
+
+let pc: RTCPeerConnection | null = null
+let channel: RTCDataChannel | null = null
+let sender: RTCRtpSender | null = null
+let offerSdp = ''
+let answerSdp = ''
+let shared: MediaStream | null = null
+let allow = createLimiter(120, 30)
+const ICE_WAIT_MS = 2500
+const relay = createRelay()
+let relayRoom: { code: string; token: string } | null = null
+let relayCancelled = false
+
+fn fail(message: string) { secondScreen.set({ state: 'failed', error: message }); closeConnection() }
+fn dropRoom() {
+  relayCancelled = true
+  const room = relayRoom
+  relayRoom = null
+  if room { void relay.cancel(room.code, room.token) }
+}
+fn closeConnection() {
+  dropRoom()
+  try { channel?.close() } catch { }
+  try { pc?.close() } catch { }
+  shared?.getTracks().forEach(track => track.stop())
+  pc = null; channel = null; sender = null; shared = null; offerSdp = ''; answerSdp = ''
+  resetHostInput()
+}
+fn waitForCandidates(peer: RTCPeerConnection): Promise<void> {
+  return new Promise(resolve => {
+    if peer.iceGatheringState == 'complete' { resolve(); return }
+    const done = () => { peer.removeEventListener('icegatheringstatechange', check); clearTimeout(timer); resolve() }
+    const check = () => { if peer.iceGatheringState == 'complete' { done() } }
+    const timer = setTimeout(done, ICE_WAIT_MS)
+    peer.addEventListener('icegatheringstatechange', check)
+  })
+}
+fn newPeer(): RTCPeerConnection {
+  # No STUN/TURN servers: only devices on the same network can connect, and nothing is told to an outside server.
+  const peer = new RTCPeerConnection({ iceServers: [] })
+  peer.onconnectionstatechange = () => {
+    const s = peer.connectionState
+    if (s == 'failed') { fail(stateText('host', 'failed')) }
+    if (s == 'disconnected' or s == 'closed') { if secondScreen.get().state == 'sharing' or secondScreen.get().state == 'verify' { secondScreen.set({ state: 'ended' }) } }
+  }
+  return peer
+}
+export fn supported(): boolean { return typeof RTCPeerConnection != 'undefined' }
+export fn canShare(): boolean { return typeof navigator != 'undefined' and !!navigator.mediaDevices?.getDisplayMedia }
+
+fn send(message: Message) { if channel?.readyState == 'open' { channel.send(writeMessage(message)) } }
+
+fn onMessage(raw: unknown) {
+  const message = readMessage(raw)
+  if not message { return }
+  const s = secondScreen.get()
+  if s.role == 'host' {
+    # Only a device the host approved can act on this screen, and only with checked input, at a limited rate.
+    if not isInput(message) or not s.approved or s.state != 'sharing' or not allow() { return }
+    applyInput(message)
+    return
+  }
+  if message.t == 'hello' or message.t == 'size' { secondScreen.set({ picture: { width: message.width, height: message.height }, ...(message.t == 'hello' ? { peerName: message.name } : {}) }) }
+  if message.t == 'bye' { secondScreen.set({ state: 'ended' }); closeConnection() }
+}
+fn wireChannel(c: RTCDataChannel) {
+  channel = c
+  c.onmessage = event => onMessage(event.data)
+  c.onclose = () => { const st = secondScreen.get().state; if st == 'sharing' or st == 'verify' or st == 'waiting' { secondScreen.set({ state: 'ended' }) } }
+}
+
+# ---- Host: make a code, accept the answer, then (after the owner agrees) share ----
+export async fn hostStart(): Promise<string | null> {
+  if not supported() { fail('This browser cannot make a Second Screen connection.'); return null }
+  if antiSpy.get().on { fail('Anti-spy mode is on, so sharing this screen is blocked. Turn it off in Settings first.'); return null }
+  stop()
+  allow = createLimiter(120, 30)
+  secondScreen.set({ ...blank, role: 'host', state: 'making' })
+  try {
+    pc = newPeer()
+    wireChannel(pc.createDataChannel('vss', { ordered: true }))
+    sender = pc.addTransceiver('video', { direction: 'sendonly' }).sender
+    await pc.setLocalDescription(await pc.createOffer())
+    await waitForCandidates(pc)
+    offerSdp = pc.localDescription?.sdp ?? ''
+    secondScreen.set({ state: 'waiting' })
+    return await packCode('offer', offerSdp, Date.now())
+  } catch { fail('Could not make a pairing code.'); return null }
+}
+export async fn hostAccept(raw: string): Promise<boolean> {
+  const code = await unpackCode(raw, Date.now())
+  if not code.ok { secondScreen.set({ error: codeProblem(code.reason) }); return false }
+  if code.kind != 'answer' { secondScreen.set({ error: 'That is the wrong kind of code. Paste the ANSWER code from the other device.' }); return false }
+  if not pc or not offerSdp { secondScreen.set({ error: 'Start again to make a new code.' }); return false }
+  try {
+    await pc.setRemoteDescription({ type: 'answer', sdp: code.sdp })
+    answerSdp = code.sdp
+    dropRoom()   # the answer is in, so the short-code room is no longer needed
+    const numbers = await verificationCode(offerSdp, answerSdp)
+    secondScreen.set({ state: 'verify', verify: numbers, error: '' })
+    return true
+  } catch { secondScreen.set({ error: 'That code did not match this connection. Start again.' }); return false }
+}
+# The owner said the numbers match. Only now does the browser ask what to share.
+export async fn hostApproveAndShare(): Promise<boolean> {
+  if not pc or not sender or secondScreen.get().state != 'verify' { return false }
+  if not canShare() { fail('This browser cannot share a screen.'); return false }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false })
+    const track = stream.getVideoTracks()[0]
+    track.contentHint = 'detail'
+    track.addEventListener('ended', () => stop())
+    shared = stream
+    await sender.replaceTrack(track)
+    secondScreen.set({ approved: true, state: 'sharing', error: '' })
+    send({ t: 'hello', name: 'Veynor', width: Math.max(1, Math.min(16_000, Math.round(window.innerWidth))), height: Math.max(1, Math.min(16_000, Math.round(window.innerHeight))) })
+    return true
+  } catch { secondScreen.set({ error: 'Sharing was cancelled. Press the button again when you are ready.' }); return false }
+}
+
+# Same as hostStart, but also puts the offer in a short-code room so the other device only types a few letters.
+# If the pairing service cannot be reached, the long code is still returned so copy and paste keeps working.
+export async fn hostStartViaRelay(): Promise<{ manual: string; room: string | null } | null> {
+  const manual = await hostStart()
+  if not manual { return null }
+  const made = await relay.create(manual)
+  if not made.ok { secondScreen.set({ error: made.message }); return { manual, room: null } }
+  relayRoom = { code: made.value.code, token: made.value.hostToken }
+  relayCancelled = false
+  secondScreen.set({ room: made.value.code })
+  const mine = relayRoom
+  void waitForAnswer(relay, mine.code, mine.token, { cancelled: () => relayCancelled or relayRoom != mine }).then(async result => {
+    if relayCancelled or relayRoom != mine { return }
+    if not result.ok { secondScreen.set({ error: result.message }); return }
+    relayRoom = null
+    await hostAccept(result.value)
+  })
+  return { manual, room: made.value.code }
+}
+
+# ---- Screen: paste the host's code, send back an answer ----
+export async fn screenJoin(raw: string): Promise<string | null> {
+  if not supported() { fail('This browser cannot make a Second Screen connection.'); return null }
+  const code = await unpackCode(raw, Date.now())
+  if not code.ok { secondScreen.set({ error: codeProblem(code.reason) }); return null }
+  if code.kind != 'offer' { secondScreen.set({ error: 'That is the wrong kind of code. Paste the code from the host device.' }); return null }
+  stop()
+  secondScreen.set({ ...blank, role: 'screen', state: 'making' })
+  try {
+    pc = newPeer()
+    pc.ondatachannel = event => { wireChannel(event.channel); event.channel.onopen = () => { if secondScreen.get().state == 'waiting' { secondScreen.set({ state: 'verify' }) } } }
+    pc.ontrack = event => { secondScreen.set({ stream: event.streams[0] ?? new MediaStream([event.track]) }); event.track.onunmute = () => secondScreen.set({ state: 'sharing' }) }
+    offerSdp = code.sdp
+    await pc.setRemoteDescription({ type: 'offer', sdp: code.sdp })
+    await pc.setLocalDescription(await pc.createAnswer())
+    await waitForCandidates(pc)
+    answerSdp = pc.localDescription?.sdp ?? ''
+    const numbers = await verificationCode(offerSdp, answerSdp)
+    secondScreen.set({ state: 'waiting', verify: numbers, error: '' })
+    return await packCode('answer', answerSdp, Date.now())
+  } catch { fail('That code could not be used. Ask the host to start again.'); return null }
+}
+# The short-code way in: type the room code, the offer is fetched, the answer is sent back by the same room.
+export async fn screenJoinViaRelay(text: string): Promise<boolean> {
+  const room = normalizeRoomCode(text)
+  if not room { secondScreen.set({ error: 'A short code is 6 letters and numbers, like K7M 2QX.' }); return false }
+  const joined = await relay.join(room)
+  if not joined.ok { secondScreen.set({ error: joined.message }); return false }
+  const answer = await screenJoin(joined.value.offer)
+  if not answer { return false }
+  const sent = await relay.answer(room, joined.value.screenToken, answer)
+  if not sent.ok { secondScreen.set({ error: sent.message }); return false }
+  return true
+}
+export fn sendInput(message: InputMessage) { if secondScreen.get().role == 'screen' { send(message) } }
+
+# Locking the device ends any share at once: a locked screen must not stay visible to another device.
+system.subscribe(() => { if system.get().locked and secondScreen.get().state != 'idle' { stop() } })
+
+export fn stop() {
+  if channel?.readyState == 'open' { send({ t: 'bye' }) }
+  closeConnection()
+  secondScreen.set({ ...blank })
+}

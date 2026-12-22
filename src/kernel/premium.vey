@@ -1,0 +1,91 @@
+/**
+ * Veynor's shared, data-driven premium catalog. Paid service benefits belong
+ * here rather than in individual app paywalls, so the same plan definition is
+ * used across every app.
+ *
+ * The Mega backend is the source of truth for prices, checkout readiness and
+ * entitlements. The client never stores a paid tier or trusts return URLs.
+ */
+export type VeynorTier = 'free' | 'plus'
+export type PremiumFeatureId = 'cloud-continuity' | 'veynor-assistant'
+export interface PremiumBenefit {
+  id: PremiumFeatureId;
+  name: string;
+  detail: string;
+  icon: string;
+}
+
+export interface PremiumPlan {
+  id: string;
+  name: string;
+  priceCents: number;
+  currency: 'USD';
+  interval: 'month';
+}
+
+export interface PremiumConfig {
+  ready: boolean;
+  sandbox: boolean;
+  policyVersion: string;
+  termsUrl: string;
+  privacyUrl: string;
+  refundUrl: string;
+  supportUrl: string;
+  plans: PremiumPlan[];
+}
+
+export interface PremiumStatus {
+  tier: VeynorTier;
+  status: 'free' | 'pending' | 'active' | 'cancel_scheduled' | 'canceled' | 'paused' | 'past_due';
+  plan: string | null;
+  currentPeriodEnd: string | null;
+  canCancel: boolean;
+}
+
+export const PREMIUM_BENEFITS: PremiumBenefit[] = [
+  { id: 'veynor-assistant', name: 'More room for Veynor Assistant', detail: 'Longer online answers while the shared daily AI budget is available.', icon: 'assistant' },
+  { id: 'cloud-continuity', name: 'More encrypted cloud sync', detail: '250 MB across Veynor devices instead of the 25 MB free Night Inc allowance.', icon: 'all' },
+]
+
+export const FREE_CORE_PROMISE = [
+  'Core Veynor apps and device settings',
+  'Local notes, tasks, files and routines',
+  'Privacy, accessibility and security controls',
+]
+
+export async fn premiumConfig(): Promise<PremiumConfig> {
+  const response = await fetchPremium('/api/veynor/premium/config')
+  const value = await response.json()
+  if not response.ok or typeof value?.ready != 'boolean' or not Array.isArray(value.plans) { throw new Error(value?.error or 'Membership plans are unavailable.') }
+  return value as PremiumConfig
+}
+
+export async fn premiumStatus(): Promise<PremiumStatus> {
+  const response = await fetchPremium('/api/veynor/premium/status')
+  const value = await response.json()
+  if not response.ok or not ['free', 'pending', 'active', 'cancel_scheduled', 'canceled', 'paused', 'past_due'].includes(value?.status) { throw new Error(value?.error or 'Membership status is unavailable.') }
+  return value as PremiumStatus
+}
+
+export async fn startPremiumCheckout(plan: string, accepted: boolean, policyVersion: string): Promise<string> {
+  if not accepted { throw new Error('Accept the recurring payment terms to continue.') }
+  const response = await fetchPremium('/api/veynor/premium/checkout', { method: 'POST', body: JSON.stringify({ plan, consent: true, policyVersion }) })
+  const value = await response.json()
+  if not response.ok or typeof value?.url != 'string' { throw new Error(value?.error or 'Checkout could not be started.') }
+  const url = new URL(value.url)
+  const validHost = url.protocol == 'https:' and (url.hostname == 'square.link' or url.hostname == 'checkout.square.site' or url.hostname == 'sandbox.square.link' or url.hostname == 'connect.squareupsandbox.com')
+  if not validHost or url.username or url.password { throw new Error('The payment provider returned an invalid checkout link.') }
+  window.location.assign(url.toString())
+  return value.id
+}
+
+export async fn cancelPremium(): Promise<void> {
+  const response = await fetchPremium('/api/veynor/premium/cancel', { method: 'POST' })
+  const value = await response.json()
+  if not response.ok { throw new Error(value?.error or 'Membership could not be canceled.') }
+}
+
+async fn fetchPremium(path: string, init: RequestInit = {}): Promise<Response> {
+  return nightFetch(path, { ...init, headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) }, cache: 'no-store' })
+}
+import { nightFetch } from './nightCloud'

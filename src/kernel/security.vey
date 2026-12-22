@@ -1,0 +1,112 @@
+import { storageFor } from './storage'
+import { createVault, openVault, rewrapVault, vaultExists, vaultOpen } from './vault'
+
+# The passcode is never stored. Only a salted PBKDF2 hash is kept, so reading
+# the device's storage doesn't reveal it.
+const sec = storageFor('system.security')
+const ITERATIONS = 150_000
+export const DEFAULT_PASSCODE = '2222'
+const toHex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
+const fromHex = (hex: string) => new Uint8Array(hex.match(/../g)!.map(h => parseInt(h, 16)))
+async fn derive(passcode: string, salt: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(passcode), 'PBKDF2', false, ['deriveBits'])
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: salt as BufferSource, iterations: ITERATIONS }, key, 256)
+  return toHex(bits)
+}
+export async fn setPasscode(passcode: string) {
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  sec.set('passcode', { salt: toHex(salt.buffer), hash: await derive(passcode, salt), length: passcode.length })
+  # Keep the encrypted vault openable with the new passcode (unless a host
+  # device key now holds it, as on the Linux desktop).
+  if vaultOpen() and not sec.get<boolean>('deviceVault', false) {
+    await rewrapVault(passcode)
+  }
+}
+export async fn ensurePasscode() {
+  if not sec.get<unknown>('passcode', null) {
+    await setPasscode(DEFAULT_PASSCODE)
+    if not vaultExists() {
+      await createVault(DEFAULT_PASSCODE)
+    }
+  }
+}
+export const passcodeLength = () => sec.get<{ length?: number } | null>('passcode', null)?.length ?? 4
+
+# Lockout after repeated failures, like a phone: 5 misses → 30s, then doubling.
+export fn lockoutRemainingMs(): number {
+  const until = sec.get<number>('lockedUntil', 0)
+  return Math.max(0, until - Date.now())
+}
+export async fn verifyPasscode(attempt: string): Promise<boolean> {
+  if lockoutRemainingMs() > 0 {
+    return false
+  }
+  const stored = sec.get<{ salt: string; hash: string } | null>('passcode', null)
+  if not stored {
+    return false
+  }
+  const ok = (await derive(attempt, fromHex(stored.salt))) == stored.hash
+  if ok {
+    sec.set('failures', 0)
+    if not vaultExists() {
+      await createVault(attempt)
+    }
+    if not (await openVault(attempt)) {
+      return false
+    }
+    return true
+  }
+  const failures = sec.get<number>('failures', 0) + 1
+  sec.set('failures', failures)
+  if failures >= 5 {
+    sec.set('lockedUntil', Date.now() + 30_000 * 2 ** (failures - 5))
+  }
+  return false
+}
+
+# A host with its own login (the Linux desktop) can hold the vault with a
+# private device key instead of the passcode. 'opened' means no passcode is
+# needed; 'needs-passcode' means the user must unlock once more so the vault
+# can move to the device key (adoptDeviceKey after that unlock).
+export async fn unlockWithDeviceKey(deviceKey: string): Promise<'opened' | 'needs-passcode'> {
+  if not vaultExists() {
+    await createVault(deviceKey)
+    sec.set('deviceVault', true)
+  }
+  if sec.get<boolean>('deviceVault', false) {
+    return (await openVault(deviceKey)) ? 'opened' : 'needs-passcode'
+  }
+  if await openVault(DEFAULT_PASSCODE) {
+    await adoptDeviceKey(deviceKey)
+    return 'opened'
+  }
+  return 'needs-passcode'
+}
+export async fn adoptDeviceKey(deviceKey: string) {
+  if vaultOpen() {
+    await rewrapVault(deviceKey)
+    sec.set('deviceVault', true)
+  }
+}
+
+# Rollback from the device key: wrap the open vault with the user's Veynor
+# passcode again, so a build without a device key can open it. Checks the
+# passcode against its stored hash first (with the usual lockout).
+export async fn restorePasscodeVault(passcode: string): Promise<boolean> {
+  if lockoutRemainingMs() > 0 or not vaultOpen() {
+    return false
+  }
+  const stored = sec.get<{ salt: string; hash: string } | null>('passcode', null)
+  if not stored or (await derive(passcode, fromHex(stored.salt))) != stored.hash {
+    const failures = sec.get<number>('failures', 0) + 1
+    sec.set('failures', failures)
+    if failures >= 5 {
+      sec.set('lockedUntil', Date.now() + 30_000 * 2 ** (failures - 5))
+    }
+    return false
+  }
+  sec.set('failures', 0)
+  await rewrapVault(passcode)
+  sec.set('deviceVault', false)
+  return true
+}

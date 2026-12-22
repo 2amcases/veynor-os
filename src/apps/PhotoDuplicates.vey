@@ -1,0 +1,5 @@
+import type { AppProps } from '../kernel/system'
+import DuplicateFinder from './DuplicateFinder'
+export default fn PhotoDuplicates(props: AppProps) {
+  return <DuplicateFinder {...props} photosOnly />
+}

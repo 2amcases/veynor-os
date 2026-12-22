@@ -1,0 +1,132 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { AppPage, Section } from './ui'
+import { filesStore, importFiles } from '../kernel/files'
+import type { AppProps } from '../kernel/system'
+import { blocksToHtml, parseMarkdown, stripImages } from './markdownDoc'
+import { buildPdf } from './pdfWriter'
+
+// A Markdown file is text; this is far more than any real document needs and keeps the phone responsive.
+const MAX_BYTES = 2 * 1024 * 1024
+const baseName = (name: string) => name.replace(/\.[^./\\]+$/, '').replace(/[^\w.-]+/g, '-').slice(0, 60) || 'document'
+const sizeLabel = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`
+
+interface Made { url: string; name: string; size: number; pages: number; bytes: Uint8Array }
+
+export default fn MarkdownToPdf({ target }: AppProps) {
+  const selectedFile = filesStore.use(state => state.files.find(item => item.id == target?.id)?.file)
+  const [text, setText] = useState('')
+  const [name, setName] = useState('document')
+  const [pageSize, setPageSize] = useState<'letter' | 'a4'>('letter')
+  const [pageNumbers, setPageNumbers] = useState(true)
+  const [status, setStatus] = useState('Choose a Markdown file, drop one here, or type below.')
+  const [error, setError] = useState('')
+  const [made, setMade] = useState<Made | null>(null)
+  const [added, setAdded] = useState(false)
+  const url = useRef('')
+  const blocks = useMemo(() => parseMarkdown(text), [text])
+  const html = useMemo(() => blocksToHtml(stripImages(blocks)), [blocks])
+  const forget = () => {
+    if url.current {
+      URL.revokeObjectURL(url.current)
+      url.current = ''
+    }
+    setMade(null)
+    setAdded(false)
+  }
+  # The PDF belongs to the exact text and settings it was made from, so any change clears it.
+  useEffect(forget, [text, pageSize, pageNumbers])
+  useEffect(() => () => {
+    if url.current {
+      URL.revokeObjectURL(url.current)
+    }
+  }, [])
+  const load = async (file: File) => {
+    setError('')
+    if file.size > MAX_BYTES {
+      setError('Choose a file smaller than 2 MB.')
+      return
+    }
+    try {
+      setText(await file.text())
+      setName(baseName(file.name))
+      setStatus(`${file.name} · ${sizeLabel(file.size)}`)
+    } catch {
+      setError('Could not read this file.')
+    }
+  }
+  useEffect(() => {
+    if selectedFile {
+      void load(selectedFile)
+    }
+  }, [selectedFile])
+  const make = () => {
+    setError('')
+    try {
+      const built = buildPdf(blocks, { pageSize, pageNumbers })
+      forget()
+      const next = URL.createObjectURL(new Blob([new Uint8Array(built.bytes)], { type: 'application/pdf' }))
+      url.current = next
+      const fileName = `${name}.pdf`
+      setMade({ url: next, name: fileName, size: built.bytes.length, pages: built.pages, bytes: built.bytes })
+      setStatus(`${fileName} · ${built.pages} ${built.pages == 1 ? 'page' : 'pages'} · ${sizeLabel(built.bytes.length)}`)
+    } catch {
+      setError('Could not make the PDF from this text.')
+    }
+  }
+  const addToFiles = () => {
+    if made {
+      importFiles([new File([new Uint8Array(made.bytes)], made.name, { type: 'application/pdf' })], { append: true })
+      setAdded(true)
+    }
+  }
+  return <AppPage title="Markdown to PDF">
+    <Section label="Markdown">
+      <label className="unzip-drop" onDragOver={event => event.preventDefault()} onDrop={event => {
+        event.preventDefault()
+        const file = event.dataTransfer.files[0]
+        if file {
+          void load(file)
+        }
+      }}>
+        <span className="unzip-glyph" aria-hidden="true">▤</span>
+        <strong>Choose a Markdown file or drop it here</strong>
+        <input type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" onChange={event => {
+          const file = event.target.files?.[0]
+          event.target.value = ''
+          if file {
+            void load(file)
+          }
+        }} />
+      </label>
+      <textarea className="field md-text" aria-label="Markdown text" placeholder="…or type or paste Markdown here" rows={7} maxLength={MAX_BYTES} value={text} onChange={event => {
+        setText(event.target.value)
+        setStatus('Typed text')
+      }} />
+      <p className="muted small" role="status">{status}</p>
+      {error and <p className="error" role="alert">{error}</p>}
+      <p className="muted small">Files stay on this device. Pictures are not loaded or included; they print as [image: description].</p>
+    </Section>
+    {text.trim() and <Section label="Preview">
+      <div className="md-preview" onClick={event => {
+        if (event.target instanceof Element and event.target.closest('a')) {
+          event.preventDefault()
+        }
+      }} dangerouslySetInnerHTML={{ __html: html }} />
+    </Section>}
+    <Section label="PDF">
+      <div className="md-options">
+        <label>Page <select className="field md-select" value={pageSize} onChange={event => setPageSize(event.target.value == 'a4' ? 'a4' : 'letter')}>
+          <option value="letter">US Letter</option>
+          <option value="a4">A4</option>
+        </select></label>
+        <label className="md-check"><input type="checkbox" checked={pageNumbers} onChange={event => setPageNumbers(event.target.checked)} /> Page numbers</label>
+      </div>
+      <div className="row gap">
+        <button className="btn" disabled={not text.trim()} onClick={make}>Make PDF</button>
+        {made and <a className="btn ghost" href={made.url} download={made.name}>Download</a>}
+        {made and <button className="btn ghost" disabled={added} onClick={addToFiles}>{added ? 'Added to Files' : 'Add to Files'}</button>}
+      </div>
+      {made and <p className="muted small" role="status">{made.name} is ready: {made.pages} {made.pages == 1 ? 'page' : 'pages'}, {sizeLabel(made.size)}.</p>}
+    </Section>
+  </AppPage>
+}

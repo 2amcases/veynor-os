@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+# Linux desktop: the vault moves from the passcode to a host device key, and keeps opening.
+const values = new Map<string, string>()
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => { values.set(key, String(value)) },
+  removeItem: (key: string) => values.delete(key),
+  clear: () => values.clear(),
+} })
+const security = await import('../src/kernel/security.vey')
+const vault = await import('../src/kernel/vault.vey')
+const KEY = 'a'.repeat(64)
+
+test('a default-passcode vault moves to the device key with no prompt', async () => {
+  values.clear()
+  await security.ensurePasscode()
+  await vault.closeVault()
+  assert.equal(await security.unlockWithDeviceKey(KEY), 'opened')
+  await vault.closeVault()
+  assert.equal(await security.unlockWithDeviceKey(KEY), 'opened')
+  await vault.closeVault()
+  assert.equal(await vault.openVault(security.DEFAULT_PASSCODE), false)
+})
+
+test('a custom-passcode vault asks once, then uses the device key', async () => {
+  values.clear()
+  await security.setPasscode('8642')
+  await vault.createVault('8642')
+  assert.equal(await security.unlockWithDeviceKey(KEY), 'needs-passcode')
+  assert.equal(await security.verifyPasscode('8642'), true)
+  await security.adoptDeviceKey(KEY)
+  await vault.closeVault()
+  assert.equal(await security.unlockWithDeviceKey(KEY), 'opened')
+})
+
+test('a new device creates its vault on the device key', async () => {
+  values.clear()
+  assert.equal(await security.unlockWithDeviceKey(KEY), 'opened')
+  assert.equal(vault.vaultOpen(), true)
+})
+
+test('rollback switches the vault back to the passcode', async () => {
+  values.clear()
+  await security.setPasscode('8642')
+  await vault.createVault('8642')
+  assert.equal(await security.verifyPasscode('8642'), true)
+  await security.adoptDeviceKey(KEY)
+  assert.equal(await security.restorePasscodeVault('0000'), false)
+  assert.equal(await security.restorePasscodeVault('8642'), true)
+  await vault.closeVault()
+  assert.equal(await vault.openVault(KEY), false)
+  assert.equal(await security.verifyPasscode('8642'), true)
+})
+
+test('rollback needs an open vault', async () => {
+  values.clear()
+  await security.ensurePasscode()
+  await vault.closeVault()
+  assert.equal(await security.restorePasscodeVault(security.DEFAULT_PASSCODE), false)
+})

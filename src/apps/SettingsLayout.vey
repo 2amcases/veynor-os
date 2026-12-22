@@ -1,0 +1,50 @@
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import type { AppTarget } from '../kernel/system'
+import { Icon } from '../shell/icons'
+import { SETTINGS_CATEGORIES, settingsCategoryFor, type SettingsCategory } from './settingsNavigation'
+const CategoryContext = createContext<SettingsCategory>('appearance')
+
+# Narrow windows (phones, split view) follow the iOS pattern from the phone
+# design: a list of categories, then one category with a Back button. Wider
+# windows keep the side list. Every group stays mounted so forms keep state.
+export const COMPACT_WIDTH = 620
+export const isCompactWidth = (width: number) => width > 0 and width <= COMPACT_WIDTH
+export fn SettingsLayout({ children, target, initialCompact = false }: { children: ReactNode; target?: AppTarget; initialCompact?: boolean }) {
+  const [selection, setSelection] = useState<{ category: SettingsCategory; target?: AppTarget }>({ category: settingsCategoryFor(target?.id ?? ''), target })
+  const [compact, setCompact] = useState(initialCompact)
+  const [detail, setDetail] = useState(!!target)
+  const root = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const node = root.current
+    if not node or typeof ResizeObserver == 'undefined' {
+      return
+    }
+    const observer = new ResizeObserver(([entry]) => setCompact(isCompactWidth(entry.contentRect.width)))
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  const fresh = target != selection.target
+  const active = fresh ? settingsCategoryFor(target?.id ?? '') : selection.category
+  if fresh and target {
+    setSelection({ category: active, target })
+    setDetail(true)
+  }
+  const current = SETTINGS_CATEGORIES.find(item => item.id == active)!
+  const showList = not compact or not detail
+  const showContent = not compact or detail
+  return <CategoryContext.Provider value={active}><div ref={root} className={`settings-layout${compact ? ' compact' : ''}`}>
+    {showList and <nav className="settings-categories" aria-label="Settings categories">{SETTINGS_CATEGORIES.map(item => <button key={item.id} aria-pressed={active == item.id} className={active == item.id ? 'selected' : ''} onClick={() => {
+      setSelection({ category: item.id, target })
+      setDetail(true)
+    }}>
+      <span className="settings-category-icon"><Icon name={item.icon} size={19} /></span><span className="settings-category-copy"><span>{item.name}</span>{compact and <small>{item.detail}</small>}</span><Icon name="chevron" size={13} />
+    </button>)}</nav>}
+    <div className="settings-content" hidden={not showContent}>
+      {compact and <button className="settings-back" onClick={() => setDetail(false)}><Icon name="back" size={16} weight={2} />Settings</button>}
+      <header className="settings-category-heading"><h2>{current.name}</h2><p>{current.detail}</p></header>{children}
+    </div>
+  </div></CategoryContext.Provider>
+}
+export fn SettingsGroup({ category, children }: { category: SettingsCategory; children: ReactNode }) {
+  return <div hidden={useContext(CategoryContext) != category} className="settings-group">{children}</div>
+}

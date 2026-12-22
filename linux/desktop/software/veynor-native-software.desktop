@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Software
+Comment=Install and manage Debian and Flatpak apps
+Exec=/usr/bin/env GIO_USE_NETWORK_MONITOR=netlink /usr/bin/gnome-software --mode=overview
+TryExec=gnome-software
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;
+StartupNotify=true

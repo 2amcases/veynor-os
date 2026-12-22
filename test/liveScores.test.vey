@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { SCORE_LEAGUES, parseScoreboard, scoreboardUrl, sortScoreGames } from '../src/kernel/liveScores.vey'
+
+test('scoreboard feed URLs target the configured league and parse live/final/scheduled games', () => {
+  const nfl = SCORE_LEAGUES.find(league => league.id == 'nfl')!
+  assert.equal(scoreboardUrl(nfl), 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard')
+  const games = parseScoreboard({ events: [
+    { id: 'live', name: 'Seattle Seahawks at Denver Broncos', shortName: 'SEA @ DEN', date: '2026-10-16T00:15:00Z', links: [{ rel: ['desktop'], href: 'https://www.espn.com/nfl/game/_/gameId/1' }], competitions: [{ competitors: [
+      { homeAway: 'home', score: '14', winner: true, team: { displayName: 'Denver Broncos', abbreviation: 'DEN' } },
+      { homeAway: 'away', score: '10', winner: false, team: { displayName: 'Seattle Seahawks', abbreviation: 'SEA' } },
+    ], status: { displayClock: '4:32', period: 3, type: { state: 'in', shortDetail: '3rd · 4:32' } } }] },
+    { id: 'final', name: 'Final game', date: '2026-10-15T22:00:00Z', competitions: [{ competitors: [
+      { homeAway: 'away', score: '21', winner: true, team: { name: 'Wolves', abbreviation: 'WOL' } },
+      { homeAway: 'home', score: '17', winner: false, team: { name: 'Bears', abbreviation: 'BEA' } },
+    ], status: { type: { state: 'post', shortDetail: 'Final' } } }] },
+    { id: 'bad', competitions: [{ competitors: [{ homeAway: 'home', team: { name: 'Only one side' } }] }] },
+  ] }, nfl)
+  assert.equal(games.length, 2, 'malformed fixtures are skipped')
+  assert.equal(games[0].state, 'live')
+  assert.equal(games[0].clock, '4:32')
+  assert.equal(games[0].period, 'Period 3')
+  assert.equal(games[0].teams.find(team => team.homeAway == 'home')?.score, '14')
+  assert.equal(games[0].link, 'https://www.espn.com/nfl/game/_/gameId/1')
+  assert.equal(games[1].state, 'final')
+  assert.equal(games[1].link, 'https://www.espn.com/football/nfl/scoreboard')
+})
+
+test('scores sort live games first and do not mutate the input list', () => {
+  const league = SCORE_LEAGUES.find(item => item.id == 'nba')!
+  const games = parseScoreboard({ events: [
+    { id: 'future', date: '2026-10-18T00:00:00Z', competitions: [{ competitors: [
+      { homeAway: 'home', team: { name: 'A' } }, { homeAway: 'away', team: { name: 'B' } },
+    ], status: { type: { state: 'pre' } } }] },
+    { id: 'live', date: '2026-10-16T00:00:00Z', competitions: [{ competitors: [
+      { homeAway: 'home', team: { name: 'C' } }, { homeAway: 'away', team: { name: 'D' } },
+    ], status: { type: { state: 'in' } } }] },
+  ] }, league)
+  const sorted = sortScoreGames(games)
+  assert.deepEqual(sorted.map(game => game.state), ['live', 'scheduled'])
+  assert.equal(games[0].state, 'scheduled')
+})

@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { formatMadi, maskMadi, normalizeMadi, deviceMadi } from '../src/kernel/deviceIdentity'
+import { allowAsk, mirrorBlock, writeSavedValues, runLoop, savedValues, sendFrame, setDeveloperMode, statusText, stopMirror, useRequest, useToken, validateDevAsk, validateDevProgram, devLink } from '../src/kernel/devLink'
+import { devProgram } from '../src/kernel/devProgram'
+import { antiSpy } from '../src/kernel/antiSpy'
+import { MAX_PHOTO_CHARS, fitPhoto } from '../src/kernel/devCamera'
+import { currentDevProgram } from '../src/kernel/devProgram'
+import { createVault, openVault, secureStorageFor, closeVault } from '../src/kernel/vault'
+
+const memory = new Map<string, string>()
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  getItem(key: string) { return memory.get(key) ?? null },
+  setItem(key: string, value: string) { memory.set(key, value) },
+  removeItem(key: string) { memory.delete(key) },
+} })
+const run = (extra = {}) => ({ type: 'run', runId: 'r1', name: 'Pep', entry: 'veyfile:main', modules: { 'veyfile:main': 'export const a = 1' }, runtime: 'export const print = console.log', ...extra })
+
+test('a MADI code is read the same way the server reads it, and shown masked until asked', () => {
+  assert.equal(normalizeMadi('MADI-0000-0000-0000-0000'), '0000000000000000')
+  assert.equal(normalizeMadi('madi oooo oooo oooo oooo'), '0000000000000000', 'O is read as 0')
+  assert.equal(normalizeMadi('MADI-IIII-LLLL-IIII-LLLL'), '1111111111111111')
+  assert.equal(formatMadi('ABCDEFGH23456789'), 'MADI-ABCD-EFGH-2345-6789')
+  assert.equal(maskMadi('ABCDEFGH23456789'), 'MADI-••••-••••-••••-6789')
+  assert.equal(maskMadi('ABCDEFGH23456789').includes('ABCD'), false)
+  for bad in ['', 'MADI', 'MADI-1234', 'MADI-UUUU-UUUU-UUUU-UUUU', 'x'.repeat(100), 5, null, undefined] { assert.equal(normalizeMadi(bad), null, String(bad)) }
+})
+test('a browser build has no code, so Developer mode cannot be turned on', async () => {
+  assert.equal(await deviceMadi(), null)
+  memory.clear()
+  const result = await setDeveloperMode(true)
+  assert.equal(result.ok, false); assert.match(result.reason!, /no MADI code/)
+  assert.equal(devLink.get().on, false); assert.equal(devLink.get().status, 'off')
+  assert.equal(currentDevProgram(), null)
+})
+test('a program from the server is accepted only in exactly the expected shape and size', () => {
+  assert.equal(validateDevProgram(run())!.name, 'Pep')
+  assert.equal(validateDevProgram(run({ name: '  Spaced  ' }))!.name, 'Spaced')
+  for bad in [null, 'x', {}, run({ type: 'evil' }), run({ runId: 5 }), run({ name: ' ' }), run({ entry: '../x' }), run({ entry: 'veyfile:missing' }), run({ runtime: 5 }), run({ modules: [] }), run({ modules: { evil: 'x', 'veyfile:main': 'x' } }), run({ modules: { 'veyfile:main': 5 } }), run({ modules: { 'veyfile:main': 'x'.repeat(700_000) } })] { assert.equal(validateDevProgram(bad), null, JSON.stringify(bad)?.slice(0, 50)) }
+})
+test('the status line says what is really going on', () => {
+  assert.match(statusText({ on: false, status: 'off', message: '' }, false), /no MADI code/)
+  assert.match(statusText({ on: false, status: 'off', message: '' }, true), /Off/)
+  assert.match(statusText({ on: true, status: 'listening', message: '' }, true), /asks you before/)
+  assert.equal(statusText({ on: true, status: 'error', message: 'Nope.' }, true), 'Nope.')
+  assert.match(statusText({ on: true, status: 'connecting', message: '' }, true), /Connecting/)
+})
+test('the loop signs in with the code, hands over every valid program, and stops when told', async () => {
+  const calls: string[] = []; const states: string[] = []; const got: string[] = []
+  let polls = 0; let current = true
+  await runLoop({
+    code: 'ABCDEFGH23456789',
+    request: async (path: string, token: string, body?: unknown) => {
+      calls.push(`${path}|${token}|${JSON.stringify(body ?? null)}`)
+      if path == '/devlink/hello' { return { token: 'T1', expiresIn: 600_000 } }
+      polls += 1
+      if polls == 1 { return { messages: [run(), { type: 'run', runId: 'bad' }, 'junk'] } }
+      current = false
+      return { messages: [] }
+    },
+    isCurrent: () => current,
+    onState: (s: string) => states.push(s),
+    onRun: (p: { runId: string }) => got.push(p.runId),
+    sleep: async () => {},
+  })
+  assert.equal(calls[0], '/devlink/hello||{"madi":"MADI-ABCD-EFGH-2345-6789"}', 'the code goes only to the sign-in call')
+  assert.ok(calls.slice(1).every(c => c.startsWith('/devlink/poll') and c.includes('|T1|')), 'every later call uses the token, not the code')
+  assert.deepEqual(got, ['r1'], 'bad messages are dropped'); assert.deepEqual(states, ['connecting', 'listening'])
+})
+test('a cancel-ask message drops only the named, well-formed question', async () => {
+  const cancelled: string[] = []; let polls = 0; let current = true
+  await runLoop({
+    code: 'ABCDEFGH23456789',
+    request: async (path: string) => {
+      if path == '/devlink/hello' { return { token: 'T3' } }
+      polls += 1
+      if polls == 1 { return { messages: [{ type: 'cancel-ask', requestId: 'aaaaaaaaaaaa' }, { type: 'cancel-ask', requestId: '../x' }, { type: 'cancel-ask' }] } }
+      current = false
+      return { messages: [] }
+    },
+    isCurrent: () => current, onState: () => {}, onRun: () => {}, onCancelAsk: (id: string) => cancelled.push(id), sleep: async () => {},
+  })
+  assert.deepEqual(cancelled, ['aaaaaaaaaaaa'])
+})
+test('a wrong or unpaired code waits a long time, other trouble waits a short time, and the loop recovers', async () => {
+  const slept: number[] = []; const states: string[] = []; const messages: string[] = []
+  let step = 0; let current = true
+  await runLoop({
+    code: 'ABCDEFGH23456789',
+    request: async (path: string) => {
+      step += 1
+      if step == 1 { throw Object.assign(new Error('x'), { status: 404 }) }
+      if step == 2 { throw new Error('offline') }
+      if path == '/devlink/hello' { return { token: 'T2' } }
+      current = false
+      return { messages: [] }
+    },
+    isCurrent: () => current,
+    onState: (s: string, m: string) => { states.push(s); messages.push(m) },
+    onRun: () => {},
+    sleep: async (ms: number) => { slept.push(ms) },
+  })
+  assert.deepEqual(slept, [30_000, 10_000]); assert.match(messages[1], /not paired/); assert.match(messages[2], /Could not reach/)
+  assert.deepEqual(states, ['connecting', 'error', 'error', 'listening'])
+})
+test('an out-of-date loop never reports anything', async () => {
+  const states: string[] = []
+  await runLoop({ code: 'ABCDEFGH23456789', request: async () => { throw new Error('x') }, isCurrent: () => false, onState: (s: string) => states.push(s), onRun: () => {}, sleep: async () => {} })
+  assert.deepEqual(states, ['connecting'])
+})
+
+test('a typed test code is allowed only on a local build, kept in the tab, and never replaces a real device code', async () => {
+  const { isLocalBuild, setTestMadi, testMadi, clearTestMadi, deviceMadi, hostMadi } = await import('../src/kernel/deviceIdentity')
+  for host in ['localhost', '127.0.0.1', '[::1]'] { assert.equal(isLocalBuild(host), true, host) }
+  for host in ['veynor.example', 'localhost.evil.com', '', undefined, null, 'mega-backend-production.up.railway.app'] { assert.equal(isLocalBuild(host), false, String(host)) }
+  const store = new Map<string, string>()
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v) }, removeItem: (k: string) => { store.delete(k) } } })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { hostname: 'veynor.example' } } })
+  assert.equal(setTestMadi('MADI-0000-0000-0000-0000'), false, 'refused on a hosted copy')
+  assert.equal(testMadi(), null); assert.equal(store.size, 0)
+  ;(globalThis as any).window.location.hostname = 'localhost'
+  assert.equal(setTestMadi('nope'), false, 'only real-looking codes')
+  assert.equal(setTestMadi('madi 0000 0000 0000 0000'), true)
+  assert.equal(testMadi(), '0000000000000000'); assert.equal(await deviceMadi(), '0000000000000000')
+  ;(globalThis as any).window.veynorHost = { identity: { madi: async () => 'MADI-1111-1111-1111-1111' } }
+  assert.equal(await hostMadi(), '1111111111111111'); assert.equal(await deviceMadi(), '1111111111111111', 'a real device code wins')
+  delete (globalThis as any).window.veynorHost
+  clearTestMadi(); assert.equal(testMadi(), null); assert.equal(await deviceMadi(), null)
+  ;(globalThis as any).window.location.hostname = 'veynor.example'
+  store.set('veynor:test-madi', '0000000000000000'); assert.equal(testMadi(), null, 'a leftover test code is ignored off a local build')
+  delete (globalThis as any).window
+})
+
+test('a demo code from the IDE is accepted only from the tab that opened this one, at the IDE address', async () => {
+  const { isDemoHandoff } = await import('../src/kernel/demoHandoff')
+  const { demoMadi, setDemoMadi, testMadi, clearTestMadi } = await import('../src/kernel/deviceIdentity')
+  const opener = { id: 'ide' }; const other = { id: 'other' }
+  const ok = { source: opener, origin: 'https://ide.example', data: { type: 'veynor-demo-code', code: 'x' } }
+  const allowed = ['https://ide.example']
+  assert.equal(isDemoHandoff(ok, opener, allowed), true)
+  assert.equal(isDemoHandoff({ ...ok, source: other }, opener, allowed), false, 'another window')
+  assert.equal(isDemoHandoff({ ...ok, origin: 'https://evil.example' }, opener, allowed), false, 'another address')
+  assert.equal(isDemoHandoff({ ...ok, origin: 'http://localhost:5174' }, opener, allowed), false, 'localhost is not trusted on a hosted copy')
+  assert.equal(isDemoHandoff({ ...ok, origin: 'http://localhost:5174' }, opener, allowed, true), true, 'but is on a local build')
+  assert.equal(isDemoHandoff({ ...ok, origin: 'http://localhost.evil.com:5174' }, opener, allowed, true), false)
+  assert.equal(isDemoHandoff(ok, null, allowed), false, 'this tab was not opened by anything')
+  for data in [null, 'x', {}, { type: 'other' }] { assert.equal(isDemoHandoff({ ...ok, data }, opener, allowed), false) }
+  const store = new Map<string, string>()
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v) }, removeItem: (k: string) => { store.delete(k) } } })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { hostname: 'veynor.example' } } })
+  assert.equal(setDemoMadi('nope'), false); assert.equal(setDemoMadi(5), false)
+  assert.equal(setDemoMadi('MADI-0000-0000-0000-0000'), true)
+  assert.equal(demoMadi(), '0000000000000000'); assert.equal(testMadi(), '0000000000000000', 'works on a hosted copy too')
+  clearTestMadi(); assert.equal(demoMadi(), null)
+  delete (globalThis as any).window
+})
+
+test('a question from the IDE is only ever the saved-data copy or one photo', () => {
+  assert.deepEqual(validateDevAsk({ type: 'ask', requestId: 'abcdef012345', kind: 'camera-photo' }), { requestId: 'abcdef012345', kind: 'camera-photo' })
+  assert.deepEqual(validateDevAsk({ type: 'ask', requestId: 'abcdef012345', kind: 'mirror-data', extra: 1 }), { requestId: 'abcdef012345', kind: 'mirror-data' })
+  for bad in [null, 'x', {}, { type: 'run', requestId: 'abcdef012345', kind: 'camera-photo' }, { type: 'ask', requestId: 'nope', kind: 'camera-photo' }, { type: 'ask', requestId: 'abcdef012345', kind: 'microphone' }, { type: 'ask', requestId: 'abcdef012345', kind: 'location' }, { type: 'ask', requestId: 5, kind: 'camera-photo' }] { assert.equal(validateDevAsk(bad), null, JSON.stringify(bad)) }
+})
+test('only short text values of the developer program are ever copied, never anything else', async () => {
+  memory.clear()
+  await createVault('2468'); assert.equal(await openVault('2468'), true)
+  const vault = secureStorageFor('dev-run')
+  assert.deepEqual(savedValues(), {})
+  vault.set('values', { score: '7', name: 'Ada', n: 5, big: 'x'.repeat(10_001), ['k'.repeat(81)]: 'v' })
+  assert.deepEqual(savedValues(), { score: '7', name: 'Ada' }, 'numbers, oversized values and long names stay behind')
+  vault.set('values', 'not an object'); assert.deepEqual(savedValues(), {})
+  secureStorageFor('notes').set('values', { secret: 'x' }); vault.set('values', {}); assert.deepEqual(savedValues(), {}, 'other apps data is never read')
+  vault.set('values', Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`k${i}`, 'v']))); assert.equal(Object.keys(savedValues()).length, 50)
+  await closeVault(); assert.deepEqual(savedValues(), {}, 'a locked device shares nothing')
+})
+test('a photo is made smaller until it fits, and gives up honestly when it never does', () => {
+  const tries: number[] = []
+  const small = fitPhoto(q => { tries.push(q); return q > 0.4 ? `data:image/jpeg;base64,${'A'.repeat(MAX_PHOTO_CHARS)}` : 'data:image/jpeg;base64,AAAA' })
+  assert.equal(small, 'data:image/jpeg;base64,AAAA'); assert.deepEqual(tries, [0.7, 0.5, 0.35])
+  assert.equal(fitPhoto(() => `data:image/jpeg;base64,${'A'.repeat(MAX_PHOTO_CHARS)}`), null)
+  assert.equal(fitPhoto(() => 'data:image/png;base64,AAAA'), null, 'only JPEG')
+  assert.equal(fitPhoto(() => 5 as any), null)
+})
+test('the loop passes questions to the owner prompt, one at a time, and still ignores anything unknown', async () => {
+  const asks: string[] = []; const runs: string[] = []
+  let polls = 0; let current = true
+  await runLoop({
+    code: 'ABCDEFGH23456789',
+    request: async (path: string) => {
+      if path == '/devlink/hello' { return { token: 'T' } }
+      polls += 1
+      if polls == 1 { return { messages: [{ type: 'ask', requestId: 'abcdef012345', kind: 'camera-photo' }, { type: 'ask', requestId: 'bad', kind: 'camera-photo' }, { type: 'ask', requestId: 'abcdef012346', kind: 'microphone' }, run()] } }
+      current = false; return { messages: [] }
+    },
+    isCurrent: () => current, onState: () => {}, onRun: (p: { runId: string }) => runs.push(p.runId), onAsk: (a: { requestId: string }) => asks.push(a.requestId), sleep: async () => {},
+  })
+  assert.deepEqual(asks, ['abcdef012345']); assert.deepEqual(runs, ['r1'])
+})
+
+test('a live view of the screen can be asked for, and the loop hears a stop from the IDE', async () => {
+  assert.deepEqual(validateDevAsk({ type: 'ask', requestId: 'abcdef012345', kind: 'mirror-screen' }), { requestId: 'abcdef012345', kind: 'mirror-screen' })
+  let stops = 0; let polls = 0; let current = true
+  await runLoop({
+    code: 'ABCDEFGH23456789',
+    request: async (path: string) => { if path == '/devlink/hello' { return { token: 'T' } }; polls += 1; if polls == 1 { return { messages: [{ type: 'stop-mirror' }, { type: 'stop-mirror', extra: 1 }] } }; current = false; return { messages: [] } },
+    isCurrent: () => current, onState: () => {}, onRun: () => {}, onStopMirror: () => { stops += 1 }, sleep: async () => {},
+  })
+  assert.equal(stops, 2)
+})
+test('the screen is shared only while a developer program runs and anti-spy mode is off, and only the owner starts it', async () => {
+  const sent: any[] = []
+  useRequest(async (path: string, _t: string, body?: any) => { sent.push([path, body]); if path == '/devlink/hello' { return { token: 'T', expiresIn: 600_000 } }; return { ok: true } })
+  devLink.set({ mirror: null, ask: null }); devProgram.set({ program: null }); antiSpy.set({ on: false })
+  assert.match(mirrorBlock() ?? '', /No developer program/, 'nothing to share')
+  devProgram.set({ program: { runId: 'r9', name: 'Pep', entry: 'veyfile:main', modules: {}, runtime: '' } })
+  assert.equal(mirrorBlock(), null)
+  antiSpy.set({ on: true })
+  assert.match(mirrorBlock() ?? '', /Anti-spy/, 'anti-spy blocks it')
+  antiSpy.set({ on: false }); devProgram.set({ program: null })
+})
+test('a frame is sent only while the owner is sharing, and being told "nobody is looking" ends the sharing', async () => {
+  const calls: string[] = []
+  let refuse = false
+  useRequest(async (path: string, _t: string, body?: any) => { calls.push(path + (body?.stop ? ':stop' : '')); if path == '/devlink/frame' and refuse { const e = new Error('no') as Error & { status: number }; e.status = 409; throw e }; return { token: 'T', expiresIn: 600_000, ok: true } })
+  useToken('T'); devLink.set({ mirror: null })
+  await sendFrame('data:image/jpeg;base64,AAAA')
+  assert.deepEqual(calls.filter(c => c.startsWith('/devlink/frame')), [], 'not sharing: nothing is sent')
+  devLink.set({ mirror: { runId: 'r9' } })
+  stopMirror(false)
+  assert.equal(devLink.get().mirror, null, 'the owner can stop it')
+  devLink.set({ mirror: { runId: 'r9' } }); stopMirror(true)
+  await new Promise(r => setTimeout(r, 5))
+  assert.ok(calls.includes('/devlink/frame:stop'), 'and the IDE is told')
+  devLink.set({ mirror: { runId: 'r9' } }); refuse = true
+  await sendFrame('data:image/jpeg;base64,AAAA')
+  assert.equal(devLink.get().mirror, null, 'Mega said stop, so the device stops')
+})
+
+test('a write question carries well-formed saved values, and nothing else can carry them', () => {
+  assert.deepEqual(validateDevAsk({ type: 'ask', requestId: 'abcdef012345', kind: 'write-data', values: { score: '99' } }), { requestId: 'abcdef012345', kind: 'write-data', values: { score: '99' } })
+  for bad in [{}, { values: {} }, { values: [] }, { values: { k: 5 } }, { values: { '': 'x' } }, { values: { k: 'v'.repeat(10_001) } }, { values: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, 'x'])) }] { assert.equal(validateDevAsk({ type: 'ask', requestId: 'abcdef012345', kind: 'write-data', ...bad }), null, JSON.stringify(bad).slice(0, 50)) }
+  assert.deepEqual(validateDevAsk({ type: 'ask', requestId: 'abcdef012345', kind: 'mirror-data', values: { sneaky: '1' } }), { requestId: 'abcdef012345', kind: 'mirror-data' }, 'values on a copy question are dropped')
+})
+test('writing saved values changes only the named ones, in the vault, and refuses when the device is locked', async () => {
+  memory.clear()
+  await createVault('2468'); assert.equal(await openVault('2468'), true)
+  secureStorageFor('dev-run').set('values', { keep: 'me', score: '7' })
+  assert.deepEqual(writeSavedValues({ score: '99', name: 'Ada' }), { ok: true, count: 2 })
+  assert.deepEqual(savedValues(), { keep: 'me', score: '99', name: 'Ada' }, 'the others stay')
+  assert.equal(writeSavedValues({ k: 5 } as any).ok, false)
+  secureStorageFor('dev-run').set('values', Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i}`, 'v'])))
+  assert.match((writeSavedValues({ extra: '1' }) as any).reason, /50/, 'never more than 50')
+  await closeVault()
+  const locked = writeSavedValues({ score: '1' })
+  assert.equal(locked.ok, false, 'a locked device keeps nothing and says so')
+})

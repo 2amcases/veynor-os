@@ -1,0 +1,263 @@
+import { commands, getApps, getAppOwner, system } from './system'
+import { platform } from './platform'
+import { storageReport } from './optimize'
+
+# #69 Bottleneck check. Measures what the device is actually doing right now
+# (frame pacing, a short CPU benchmark, memory, storage, network, battery and
+# how the OS is configured), then names the things most likely to be slowing
+# it down, in order, each with a one-tap fix that goes through the command bus.
+# analyze() is pure so it can be tested without a browser.
+export interface BottleneckSample {
+  fps: number | null;              // measured frames per second over the sample window
+  longFrames: number;              // frames over 50 ms during the sample
+  cpuScore: number | null;         // iterations per ms of a fixed loop; higher is faster
+  cores: number | null;
+  memoryGb: number | null;         // navigator.deviceMemory (coarse, Chrome only)
+  heapUsedMb: number | null;       // performance.memory, Chrome only
+  heapLimitMb: number | null;
+  storageUsed: number | null;      // bytes, from navigator.storage.estimate
+  storageQuota: number | null;
+  veynorBytes: number;             // what Veynor OS itself stores
+  online: boolean;
+  effectiveType: string | null;    // 'slow-2g' | '2g' | '3g' | '4g'
+  rttMs: number | null;
+  saveData: boolean;
+  battery: { level: number; charging: boolean } | null;
+  openWindows: number;
+  backgroundWindows: number;
+  startupApps: number;
+  lowPower: boolean;
+  reduceTransparency: boolean;
+  reduceMotion: boolean;
+  eink: boolean;
+  profile: string;
+  formFactor: 'phone' | 'tablet' | 'desktop';
+}
+export type FixAction = 'closeBackground' | 'lowPower' | 'reduceTransparency' | 'reduceMotion' | 'openStorage' | 'profileBattery' | 'profilePerformance' | 'trimStartup' | 'openPerformance'
+export type Severity = 'high' | 'medium' | 'low'
+export interface Bottleneck { id: string; severity: Severity; title: string; detail: string; fix?: { label: string; action: FixAction } }
+const order: Record<Severity, number> = { high: 0, medium: 1, low: 2 }
+export fn analyzeBottlenecks(s: BottleneckSample): Bottleneck[] {
+  const out: Bottleneck[] = []
+  const add = (b: Bottleneck) => out.push(b)
+  if s.fps != null and s.fps < 30 {
+    add({
+      id: 'fps',
+      severity: 'high',
+      title: `Frames are dropping (${Math.round(s.fps)} fps)`,
+      detail: s.reduceTransparency ? 'The screen is redrawing slowly even without blur. Closing apps and lowering the limits will help most.' : 'Blur is the most expensive effect on this screen. Solid surfaces free the graphics chip.',
+      fix: s.reduceTransparency ? { label: 'Close background apps', action: 'closeBackground' } : { label: 'Reduce Transparency', action: 'reduceTransparency' },
+    })
+  } elif s.longFrames >= 5 and not s.reduceMotion {
+    add({
+      id: 'jank',
+      severity: 'medium',
+      title: `${s.longFrames} slow frames during the check`,
+      detail: 'Animations are stuttering. Turning motion off keeps the interface responsive.',
+      fix: { label: 'Reduce Motion', action: 'reduceMotion' },
+    })
+  }
+  if s.backgroundWindows >= 4 {
+    add({
+      id: 'windows',
+      severity: s.backgroundWindows >= 8 ? 'high' : 'medium',
+      title: `${s.backgroundWindows} apps running in the background`,
+      detail: 'Each open app keeps its state in memory and keeps timers running. Optimize closes the ones you are not looking at.',
+      fix: { label: 'Close background apps', action: 'closeBackground' },
+    })
+  }
+  if s.heapUsedMb != null and s.heapLimitMb != null and s.heapUsedMb / s.heapLimitMb > 0.8 {
+    add({
+      id: 'heap',
+      severity: 'high',
+      title: `Memory nearly full (${Math.round(s.heapUsedMb)} of ${Math.round(s.heapLimitMb)} MB)`,
+      detail: 'The browser is close to its memory limit for Veynor. Closing apps frees it immediately.',
+      fix: { label: 'Close background apps', action: 'closeBackground' },
+    })
+  } elif s.memoryGb != null and s.memoryGb <= 4 and not s.reduceTransparency and not s.lowPower {
+    add({
+      id: 'ram',
+      severity: 'medium',
+      title: `Low-memory device (${s.memoryGb} GB)`,
+      detail: 'Blur and large animations cost the most on devices with little memory.',
+      fix: { label: 'Reduce Transparency', action: 'reduceTransparency' },
+    })
+  }
+  if s.cpuScore != null and s.cpuScore < 40 {
+    add({
+      id: 'cpu',
+      severity: s.cpuScore < 20 ? 'high' : 'medium',
+      title: 'The processor is slow or busy right now',
+      detail: s.battery and not s.battery.charging ? 'On battery, many laptops throttle the processor. The Battery saver profile keeps Veynor light so other work still feels quick.' : 'Something is keeping the processor busy. Fewer open apps and no motion give it room.',
+      fix: s.battery and not s.battery.charging ? { label: 'Battery saver profile', action: 'profileBattery' } : { label: 'Close background apps', action: 'closeBackground' },
+    })
+  }
+  if s.storageQuota != null and s.storageUsed != null and s.storageUsed / s.storageQuota > 0.9 {
+    add({
+      id: 'storage',
+      severity: 'high',
+      title: 'Storage is almost full',
+      detail: 'With less than 10% free, saving notes or downloading a model can fail. Clear app data you no longer need.',
+      fix: { label: 'Open Storage', action: 'openStorage' },
+    })
+  } elif s.veynorBytes > 3 * 1024 * 1024 {
+    add({
+      id: 'veynor-storage',
+      severity: 'low',
+      title: 'Veynor is holding a lot of saved data',
+      detail: 'Large saved data takes longer to decrypt at unlock. Review what each app keeps.',
+      fix: { label: 'Open Storage', action: 'openStorage' },
+    })
+  }
+  if not s.online {
+    add({ id: 'offline', severity: 'low', title: 'Offline', detail: 'Translate, Podcasts, Maps and Home Cloud Sync wait until the network is back. Everything else works.' })
+  } elif s.effectiveType == 'slow-2g' or s.effectiveType == '2g' or (s.rttMs != null and s.rttMs > 800) {
+    add({
+      id: 'network',
+      severity: 'medium',
+      title: 'Slow network',
+      detail: `Pages and feeds will load slowly${s.rttMs ? ` (${s.rttMs} ms round trip)` : ''}. Nothing on this device is waiting on it, so the interface stays quick.`,
+    })
+  }
+  if s.saveData {
+    add({ id: 'save-data', severity: 'low', title: 'Data Saver is on', detail: 'The browser asked apps to use less data. Podcasts and Maps load lighter versions where they can.' })
+  }
+  if s.battery and not s.battery.charging and s.battery.level < 0.2 and not s.lowPower {
+    add({
+      id: 'battery',
+      severity: 'medium',
+      title: `Battery at ${Math.round(s.battery.level * 100)}%`,
+      detail: 'Low Power Mode turns off motion and blur and checks the battery less often.',
+      fix: { label: 'Low Power Mode', action: 'lowPower' },
+    })
+  }
+  if s.startupApps >= 4 {
+    add({
+      id: 'startup',
+      severity: 'low',
+      title: `${s.startupApps} apps open at unlock`,
+      detail: 'Every startup app loads its code the moment you unlock. Fewer of them makes unlock quicker.',
+      fix: { label: 'Review startup apps', action: 'trimStartup' },
+    })
+  }
+  if s.formFactor == 'desktop' and s.profile == 'battery' and s.battery?.charging {
+    add({
+      id: 'profile',
+      severity: 'low',
+      title: 'Battery saver profile while plugged in',
+      detail: 'The charger is connected, so the limits from the Battery saver profile are only slowing you down.',
+      fix: { label: 'Performance profile', action: 'profilePerformance' },
+    })
+  }
+  return out.sort((a, b) => order[a.severity] - order[b.severity])
+}
+export fn applyFix(action: FixAction) {
+  switch action {
+    case 'closeBackground':
+      {
+        const { windows, focused } = system.get()
+        windows.filter(w => w.id != focused).forEach(w => commands.closeWindow(w.id))
+        break
+      }
+    case 'lowPower':
+      commands.setPerf({ lowPower: true })
+      break
+    case 'reduceTransparency':
+      commands.setPerf({ reduceTransparency: true })
+      break
+    case 'reduceMotion':
+      commands.setPerf({ reduceMotion: true })
+      break
+    case 'openStorage':
+      commands.openApp('settings', { id: 'Storage' })
+      break
+    case 'trimStartup':
+      commands.openApp('settings', { id: 'Startup apps' })
+      break
+    case 'openPerformance':
+      commands.openApp('settings', { id: 'Performance limits' })
+      break
+    case 'profileBattery':
+      commands.setTuningProfile('battery')
+      break
+    case 'profilePerformance':
+      commands.setTuningProfile('performance')
+      break
+  }
+}
+
+# ── Measurement (browser only) ──────────────────────────────────────────────
+interface PerfWithMemory extends Performance { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }
+interface NavigatorExtras extends Navigator { deviceMemory?: number; connection?: { effectiveType?: string; rtt?: number; saveData?: boolean } }
+fn measureFrames(ms: number): Promise<{ fps: number | null; longFrames: number }> {
+  return new Promise(resolve => {
+    if typeof requestAnimationFrame != 'function' or document.hidden {
+      return resolve({ fps: null, longFrames: 0 })
+    }
+    const start = performance.now()
+    let last = start, frames = 0, longFrames = 0
+    const tick = (now: number) => {
+      frames++
+      if now - last > 50 {
+        longFrames++
+      }
+      last = now
+      if now - start < ms {
+        requestAnimationFrame(tick)
+      } else {
+        resolve({ fps: frames / ((now - start) / 1000), longFrames })
+      }
+    }
+    requestAnimationFrame(tick)
+  })
+}
+
+/** A fixed amount of integer work, scored as iterations per millisecond. ~80 on a 2023 laptop, ~15 on a budget phone. */
+fn cpuBenchmark(): number {
+  const start = performance.now()
+  let x = 0x9e3779b9, n = 0
+  while performance.now() - start < 120 {
+    for (let i = 0; i < 1000; i++) {
+      x ^= x << 13
+      x ^= x >>> 17
+      x ^= x << 5
+      x >>>= 0
+    }
+    n += 1000
+  }
+  return n / (performance.now() - start) / 1000
+}
+export async fn collectSample(formFactor: BottleneckSample['formFactor']): Promise<BottleneckSample> {
+  const nav = navigator as NavigatorExtras
+  const perf = performance as PerfWithMemory
+  const [frames, battery, estimate] = await Promise.all([measureFrames(1200), platform().battery().catch(() => null), navigator.storage?.estimate?.().catch(() => undefined) ?? Promise.resolve(undefined)])
+  const cpuScore = cpuBenchmark()
+  const { windows, focused, startupApps, perf: p, eink, tuning } = system.get()
+  return {
+    fps: frames.fps,
+    longFrames: frames.longFrames,
+    cpuScore,
+    cores: nav.hardwareConcurrency ?? null,
+    memoryGb: typeof nav.deviceMemory == 'number' ? nav.deviceMemory : null,
+    heapUsedMb: perf.memory ? perf.memory.usedJSHeapSize / 1048576 : null,
+    heapLimitMb: perf.memory ? perf.memory.jsHeapSizeLimit / 1048576 : null,
+    storageUsed: estimate?.usage ?? null,
+    storageQuota: estimate?.quota ?? null,
+    veynorBytes: storageReport().total,
+    online: platform().online(),
+    effectiveType: nav.connection?.effectiveType ?? null,
+    rttMs: typeof nav.connection?.rtt == 'number' ? nav.connection.rtt : null,
+    saveData: nav.connection?.saveData == true,
+    battery,
+    openWindows: windows.length,
+    backgroundWindows: windows.filter(w => w.id != focused).length,
+    startupApps: new Set(startupApps.map(getAppOwner).filter(id => getApps().some(a => a.id == id))).size,
+    lowPower: p.lowPower,
+    reduceTransparency: p.reduceTransparency or p.lowPower,
+    reduceMotion: p.reduceMotion or p.lowPower,
+    eink,
+    profile: tuning.profile,
+    formFactor,
+  }
+}
+export const describeSample = (s: BottleneckSample) => [s.fps != null ? `${Math.round(s.fps)} fps` : null, s.cpuScore != null ? `CPU ${Math.round(s.cpuScore)}` : null, s.cores ? `${s.cores} cores` : null, s.memoryGb ? `${s.memoryGb} GB` : null, s.heapUsedMb != null ? `${Math.round(s.heapUsedMb)} MB used` : null, `${s.openWindows} open`].filter(Boolean).join(' · ')

@@ -1,0 +1,68 @@
+import { useMemo, useState } from 'react'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { createStore } from '../kernel/store'
+import { clock } from '../kernel/clock'
+import { commands, type AppProps } from '../kernel/system'
+import { AppPage, Section } from './ui'
+interface TodoItem { id: string; title: string; due: string; minutes: number; done: boolean }
+const store = secureStorageFor('todo')
+const todoStore = createStore<{ items: TodoItem[] }>({ items: [] })
+onVaultOpen(() => {
+  const value = store.get<unknown>('items', [])
+  todoStore.set({ items: Array.isArray(value) ? value.filter((item): item is TodoItem => !!item and typeof item.id == 'string' and typeof item.title == 'string') : [] })
+})
+onVaultClose(() => todoStore.set({ items: [] }))
+onAppDataCleared('todo', () => todoStore.set({ items: [] }))
+const icsDate = (value: string) => value ? new Date(value).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '') : ''
+const makeCalendar = (items: TodoItem[]) => `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//VeynorOS//Todo//EN
+${items.filter(item => item.due and not item.done).map(item => `BEGIN:VEVENT
+UID:${item.id}@veynor
+DTSTAMP:${icsDate(new Date().toISOString())}
+DTSTART:${icsDate(item.due)}
+DTEND:${icsDate(new Date(new Date(item.due).getTime() + item.minutes * 60000).toISOString())}
+SUMMARY:${item.title.replace(/[\r\n]/g, ' ')}
+END:VEVENT`).join('\n')}
+END:VCALENDAR`
+export default fn Todo({ target }: AppProps) {
+  const items = todoStore.use(state => state.items)
+  const [title, setTitle] = useState('')
+  const [due, setDue] = useState('')
+  const [minutes, setMinutes] = useState('25')
+  const pending = useMemo(() => [...items].filter(item => not item.done).sort((a, b) => (a.due or '9999').localeCompare(b.due or '9999')), [items])
+  const update = (next: TodoItem[]) => {
+    todoStore.set({ items: next })
+    store.set('items', next)
+  }
+  const add = () => {
+    if not title.trim() {
+      return
+    }
+    update([{ id: crypto.randomUUID(), title: title.trim(), due, minutes: Math.max(1, Number(minutes) or 25), done: false }, ...items])
+    setTitle('')
+    setDue('')
+  }
+  const exportCalendar = () => {
+    const blob = new Blob([makeCalendar(items)], { type: 'text/calendar' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'veynor-work-blocks.ics'
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+  const startBlock = (item: TodoItem) => {
+    clock.startTimer(item.minutes * 60000)
+    commands.openApp('clock')
+  }
+  return <AppPage title="To‑Do & Blocks" reveal={target} actions={<button className="btn ghost" onClick={exportCalendar}>Export calendar</button>}>
+    <Section label="Add work block"><input className="field" placeholder="What needs doing?" value={title} onChange={event => setTitle(event.target.value)} /><div className="todo-form"><label>When<input className="field" type="datetime-local" value={due} onChange={event => setDue(event.target.value)} /></label><label>Minutes<input className="field" type="number" min="1" max="1440" value={minutes} onChange={event => setMinutes(event.target.value)} /></label></div><button className="btn" onClick={add}>Add task</button><p className="muted small todo-note">Tasks are saved locally. Export an .ics calendar file to sync scheduled blocks with your calendar app.</p></Section>
+    <Section label={`${pending.length} upcoming block${pending.length == 1 ? '' : 's'}`}>
+      {not pending.length and <p className="muted small">No work blocks yet.</p>}
+      <div className="list">{pending.map(item => <div className="list-row todo-row" key={item.id} data-search-id={item.id} tabIndex={-1}><div className="list-title">{item.title}</div><div className="muted small">{item.due ? new Date(item.due).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'No time set'}· {item.minutes}min</div><div className="row gap"><button className="btn" onClick={() => startBlock(item)}>Start block</button><button className="btn ghost" onClick={() => update(items.map(entry => entry.id == item.id ? { ...entry, done: true } : entry))}>Done</button><button className="btn danger" onClick={() => update(items.filter(entry => entry.id != item.id))}>Delete</button></div></div>)}</div>
+    </Section>
+    {items.some(item => item.done) and <Section label="Completed"><div className="list">{items.filter(item => item.done).map(item => <div className="row between todo-completed" key={item.id} data-search-id={item.id} tabIndex={-1}><span>✓ {item.title}</span><button className="btn ghost" onClick={() => update(items.filter(entry => entry.id != item.id))}>Remove</button></div>)}</div></Section>}
+    <p className="muted small todo-note">Clock enforces the active duration while VeynorOS is running. Browser background suspension can delay alerts; native notification/calendar enforcement needs a device host.</p>
+  </AppPage>
+}

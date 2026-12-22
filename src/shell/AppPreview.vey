@@ -1,0 +1,36 @@
+import { getAppOwner, getRegisteredApps, system, type AppDef } from '../kernel/system'
+import { AppGlyph, Icon } from './icons'
+
+const DESCRIPTIONS: Record<string, string> = {
+  'app-shop': 'Free apps made by Veynor developers, checked and approved before they are listed.',
+  browser: 'Your tabs and the web, in one place.',
+  phone: 'Make a call and keep your contacts close.',
+  messages: 'Conversations, without the clutter.',
+  assistant: 'Help with your device and what comes next.',
+  notes: 'Notes, journal entries, and ideas worth keeping.',
+  todo: 'Your tasks, routines, alarms, and time to focus.',
+  fitness: 'Movement, training, and progress at your pace.',
+  media: 'Music, podcasts, and audiobooks together.',
+  photos: 'Your photos, with tools to organize and edit.',
+  files: 'Find, organize, and clean up your files.',
+  translate: 'Translate text and follow a conversation.',
+  maps: 'Explore places and find your way.',
+  news: 'Headlines and stories from your chosen feeds.',
+  'live-scores': 'Follow the score, from kickoff to the final whistle.',
+  chess: 'A quiet place to play and learn chess.',
+  wallet: 'Keep your passes and wallet tools together.',
+  settings: 'Make Veynor feel like your own.',
+}
+
+export default fn AppPreview({ app, onOpen, onTool }: { app: AppDef; onOpen: () => void; onTool: (id: string) => void }) {
+  const windows = system.use(s => s.windows)
+  const running = windows.some(window => window.appId == getAppOwner(app.id))
+  const tools = getRegisteredApps().filter(tool => tool.id != app.id and getAppOwner(tool.id) == app.id)
+  return <>
+    <div className="expand-app-art" style={{ background: `linear-gradient(145deg, ${app.tint[0]}, ${app.tint[1]})` }}><AppGlyph app={app} size={56} /></div>
+    <p className="expand-description">{DESCRIPTIONS[app.id] ?? `Open ${app.name} in your Veynor workspace.`}</p>
+    <span className={`expand-status${running ? ' running' : ''}`}><span />{running ? 'Open in your workspace' : 'Ready when you are'}</span>
+    {tools.length > 0 and <div className="expand-tools"><h3>Inside {app.name}</h3>{tools.map(tool => <button key={tool.id} onClick={() => onTool(tool.id)}><AppGlyph app={tool} size={19} /><span>{tool.name}</span><Icon name="arrow-up-right" size={15} /></button>)}</div>}
+    <button className="expand-primary" onClick={onOpen}>Open {app.name}<Icon name="arrow-up-right" size={18} /></button>
+  </>
+}

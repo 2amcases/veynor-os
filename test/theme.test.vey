@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Resolve the app's bundler-style extensionless imports for Node's type
+# stripping runner, with an isolated in-memory browser storage stub.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() {
+      return values.size
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { ACCENT_PRESETS, DEFAULT_ACCENT, accentTokens, contrastRatio, isHexColor, resolveScheme } = await import('../src/kernel/theme.vey')
+const { commands, system } = await import('../src/kernel/system.vey')
+const { SYNCED_PREFS } = await import('../src/kernel/homeCloud.vey')
+after(() => {
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+test('every accent preset keeps white button text and accent text readable in both schemes', () => {
+  for preset in ACCENT_PRESETS {
+    const light = accentTokens(preset.color, 'light')
+    const dark = accentTokens(preset.color, 'dark')
+    assert.ok(contrastRatio(light.fill, '#ffffff') >= 4.5, `${preset.name} button fill on light`)
+    assert.ok(contrastRatio(dark.fill, '#ffffff') >= 4.5, `${preset.name} button fill on dark`)
+    assert.ok(contrastRatio(light.accent, '#ffffff') >= 4.5, `${preset.name} accent text on white`)
+    assert.ok(contrastRatio(dark.accent, '#1c1c1e') >= 4.5, `${preset.name} accent text on dark surface`)
+  }
+})
+test('any custom color is made readable, including extreme ones', () => {
+  for color in ['#ffffff', '#000000', '#ffff00', '#00ff00', '#123456', '#fefefe'] {
+    assert.ok(contrastRatio(accentTokens(color, 'light').fill, '#ffffff') >= 4.5, color)
+    assert.ok(contrastRatio(accentTokens(color, 'dark').accent, '#1c1c1e') >= 4.5, color)
+  }
+})
+test('a missing or invalid accent falls back to the default violet', () => {
+  assert.deepEqual(accentTokens(null, 'dark'), accentTokens(DEFAULT_ACCENT, 'dark'))
+  assert.deepEqual(accentTokens('not a color', 'light'), accentTokens(DEFAULT_ACCENT, 'light'))
+  assert.equal(isHexColor('#a1B2c3'), true)
+  assert.equal(isHexColor('#abc'), false)
+  assert.equal(isHexColor(42), false)
+})
+test('automatic appearance follows the device, light and dark are fixed', () => {
+  assert.equal(resolveScheme('auto', true), 'dark')
+  assert.equal(resolveScheme('auto', false), 'light')
+  assert.equal(resolveScheme('light', true), 'light')
+  assert.equal(resolveScheme('dark', false), 'dark')
+})
+test('appearance and accent are validated, saved, and sync across devices', () => {
+  assert.equal(system.get().appearance, 'light', 'new installs use the low-effects Veynor Classic light appearance')
+  assert.equal(system.get().accent, null)
+  commands.setAppearance('light')
+  assert.equal(system.get().appearance, 'light')
+  commands.setAppearance('sepia' as 'light')
+  assert.equal(system.get().appearance, 'light')
+  assert.equal(values.get('veynor:system.prefs:appearance'), '"light"')
+  commands.setAccent('#e2263a')
+  assert.equal(system.get().accent, '#e2263a')
+  commands.setAccent('red')
+  assert.equal(system.get().accent, '#e2263a')
+  commands.setAccent(null)
+  assert.equal(system.get().accent, null)
+  commands.setAppearance('auto')
+  assert.ok(SYNCED_PREFS.includes('appearance') and SYNCED_PREFS.includes('accent'))
+})

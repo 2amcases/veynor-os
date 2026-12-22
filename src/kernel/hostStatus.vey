@@ -1,0 +1,94 @@
+# The computer Veynor runs on, as the Linux desktop host reports it (today: the Mac running the VM).
+# In the VM it is read-only (the Mac's state). On a real PC (mode 'local') Settings can join
+# Wi-Fi networks and pair Bluetooth devices through the launcher's fixed list of actions.
+
+export interface WifiNetwork { ssid: string; signal: number; secure: boolean }
+export interface HostWifi { on: boolean; connected: boolean; name: string | null; networks: WifiNetwork[]; saved: string[]; adapter: boolean; wired: boolean }
+export interface BtDevice { mac: string; name: string; paired: boolean; connected: boolean }
+export interface HostBluetooth { on: boolean; connected: string[]; paired: number; devices: BtDevice[] }
+export interface HostBattery { percent: number | null; charging: boolean; source: string | null }
+export interface HostSound { volume: number | null; muted: boolean; output: string | null }
+export interface HostReply { ok: boolean; message: string }
+export interface HostStatus { local: boolean; reply: HostReply | null; wifi: HostWifi | null; bluetooth: HostBluetooth | null; battery: HostBattery | null; sound: HostSound | null }
+
+fn rec(v: unknown): Record<string, unknown> | null {
+  return v and typeof v == 'object' and not Array.isArray(v) ? v as Record<string, unknown> : null
+}
+fn text(v: unknown, max = 60): string | null {
+  return typeof v == 'string' and v.trim() ? v.trim().slice(0, max) : null
+}
+fn pct(v: unknown): number | null {
+  return typeof v == 'number' and Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : null
+}
+
+# null means the Mac is not sharing (offline, unsigned or broken data).
+export fn parseHostStatus(raw: unknown): HostStatus | null {
+  const r = rec(raw)
+  if not r or r.offline == true { return null }
+  const w = rec(r.wifi)
+  const b = rec(r.bluetooth)
+  const bat = rec(r.battery)
+  const s = rec(r.sound)
+  const reply = rec(r.reply)
+  const list = (v: unknown) => Array.isArray(v) ? v.slice(0, 50).map(rec).filter((x): x is Record<string, unknown> => x != null) : []
+  return {
+    local: r.mode == 'local',
+    reply: reply ? { ok: reply.ok == true, message: text(reply.message, 200) ?? '' } : null,
+    wifi: w ? {
+      on: w.on == true, connected: w.connected == true, name: text(w.name, 64),
+      networks: list(w.networks).flatMap(n => { const ssid = text(n.ssid, 64); return ssid ? [{ ssid, signal: pct(n.signal) ?? 0, secure: n.secure == true }] : [] }),
+      saved: Array.isArray(w.saved) ? w.saved.map(n => text(n, 64)).filter((n): n is string => n != null) : [],
+      adapter: w.adapter != false, wired: w.wired == true,
+    } : null,
+    bluetooth: b ? {
+      on: b.on == true,
+      connected: Array.isArray(b.connected) ? b.connected.map(n => text(n)).filter((n): n is string => n != null).slice(0, 12) : [],
+      paired: typeof b.paired == 'number' and b.paired >= 0 ? Math.floor(b.paired) : 0,
+      devices: list(b.devices).flatMap(d => {
+        const mac = typeof d.mac == 'string' and /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(d.mac) ? d.mac : null
+        return mac ? [{ mac, name: text(d.name) ?? mac, paired: d.paired == true, connected: d.connected == true }] : []
+      }),
+    } : null,
+    battery: bat ? { percent: pct(bat.percent), charging: bat.charging == true, source: text(bat.source, 30) } : null,
+    sound: s ? { volume: pct(s.volume), muted: s.muted == true, output: text(s.output) } : null,
+  }
+}
+
+export fn wifiLine(w: HostWifi | null): string {
+  if not w { return 'Unknown' }
+  if not w.on { return 'Off' }
+  if not w.connected { return 'On, not connected' }
+  return w.name ? `Connected to ${w.name}` : 'Connected (macOS keeps the network name private)'
+}
+
+# What Settings sends the launcher: one action from a fixed list (the launcher checks it again).
+export type HostAction =
+  | { do: 'wifi-on' | 'wifi-off' | 'wifi-scan' | 'wifi-disconnect' | 'bt-on' | 'bt-off' | 'bt-scan' }
+  | { do: 'wifi-connect'; ssid: string; password?: string }
+  | { do: 'wifi-forget'; ssid: string }
+  | { do: 'bt-pair' | 'bt-connect' | 'bt-disconnect' | 'bt-remove'; mac: string }
+export fn hostActionMessage(a: HostAction): string {
+  return 'host-action:' + JSON.stringify(a)
+}
+export fn signalBars(signal: number): string {
+  return signal >= 75 ? '▂▄▆█' : signal >= 50 ? '▂▄▆' : signal >= 25 ? '▂▄' : '▂'
+}
+
+export fn bluetoothLine(b: HostBluetooth | null): string {
+  if not b { return 'Unknown' }
+  if not b.on { return 'Off' }
+  const others = b.paired - b.connected.length
+  const connected = b.connected.length ? `Connected: ${b.connected.join(', ')}` : 'Nothing connected'
+  return others > 0 ? `${connected} · ${others} more paired` : connected
+}
+
+export fn batteryLine(b: HostBattery | null): string {
+  if not b or b.percent == null { return b?.source == 'power adapter' ? 'On power adapter' : 'No battery' }
+  return `${b.percent}%${b.charging ? ' · charging' : b.source == 'battery' ? ' · on battery' : ''}`
+}
+
+export fn soundLine(s: HostSound | null): string {
+  if not s { return 'Unknown' }
+  const level = s.muted ? 'Muted' : s.volume == null ? 'Volume unknown' : `Volume ${s.volume}%`
+  return s.output ? `${level} · ${s.output}` : level
+}

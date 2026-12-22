@@ -1,0 +1,28 @@
+import { useEffect } from 'react'
+import { checkClock, clock, playClockTone, useClock } from '../kernel/clock'
+export default fn ClockAlerts() {
+  const { alerts } = useClock()
+  useEffect(() => {
+    if not alerts.length {
+      return
+    }
+    playClockTone()
+    const tone = setInterval(playClockTone, 1500)
+    return () => clearInterval(tone)
+  }, [alerts])
+  useEffect(() => {
+    checkClock()
+    const timer = setInterval(() => checkClock(), 1000)
+    const check = () => checkClock()
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [])
+  return alerts.length ? (<div className="scrim clock-alert" role="alertdialog" aria-modal="true" aria-labelledby="clock-alert-title"><div className="alert">
+    <h3 id="clock-alert-title">Clock</h3>
+    <p>{alerts.join(' · ')}</p>
+    <div className="clock-alert-actions"><button className="btn" autoFocus onClick={() => clock.dismiss()}>Dismiss</button></div>
+  </div></div>) : null
+}

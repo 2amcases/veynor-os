@@ -1,0 +1,141 @@
+#!/bin/sh
+# Veynor dock: the bottom dock shows open windows and lets you pin apps (XFCE Docklike plugin).
+#   veynor-dock          install Docklike if needed (asks for your password in a system window),
+#                        put it in the dock with today's launchers pinned, back up the old dock
+#   veynor-dock --undo   put back the dock from before the last change
+# Pin or unpin later: right-click an app in the dock, then "Pin to dock" / "Unpin".
+# Releases without Docklike (Ubuntu 24.04) get Xfce's window buttons (icons only) instead.
+set -eu
+BACKUPS="$HOME/veynor-backups"
+PANEL=panel-2
+PANELDIR="$HOME/.config/xfce4/panel"
+
+ids() { xfconf-query -c xfce4-panel -p "/panels/$PANEL/plugin-ids" 2>/dev/null | tail -n +3 | tr -d ' ' | grep -E '^[0-9]+$'; }
+set_ids() {
+  set -- $*
+  args=""
+  for id in "$@"; do args="$args -t int -s $id"; done
+  # shellcheck disable=SC2086
+  xfconf-query -c xfce4-panel -p "/panels/$PANEL/plugin-ids" --force-array $args
+}
+
+if [ "${1:-}" = "--undo" ]; then
+  LAST=$(ls -d "$BACKUPS"/dock-* 2>/dev/null | sort | tail -1)
+  [ -n "$LAST" ] && [ -f "$LAST/plugin-ids" ] || { echo "No dock backup to restore."; exit 1; }
+  set_ids "$(cat "$LAST/plugin-ids")"
+  xfce4-panel -r >/dev/null 2>&1 &
+  echo "Dock restored from $LAST. (Docklike stays installed but is no longer in the dock.)"
+  exit 0
+fi
+
+command -v xfconf-query >/dev/null || { echo "xfconf-query not found; nothing changed."; exit 1; }
+OLD=$(ids | tr '\n' ' ')
+[ -n "$OLD" ] || { echo "No dock panel ($PANEL) found; nothing changed."; exit 1; }
+for id in $OLD; do
+  if [ "$(xfconf-query -c xfce4-panel -p "/plugins/plugin-$id" 2>/dev/null)" = docklike ]; then
+    echo "The dock already shows open windows and pins."; exit 0
+  fi
+done
+
+MODE=docklike
+if ! dpkg -s xfce4-docklike-plugin >/dev/null 2>&1; then
+  if apt-cache policy xfce4-docklike-plugin 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    pgrep -u "$(id -u)" -f 'lxpolkit|xfce-polkit|polkit-gnome|polkit-mate' >/dev/null || { [ -x /usr/bin/lxpolkit ] && (setsid /usr/bin/lxpolkit >/dev/null 2>&1 &) && sleep 2; }
+    echo "Installing the Docklike dock. Enter your password in the system window."
+    pkexec apt-get install -y xfce4-docklike-plugin || { echo "Docklike was not installed; nothing changed."; exit 1; }
+  else
+    # Older releases (Ubuntu 24.04) have no Docklike: use Xfce's own window buttons, icons only,
+    # next to launcher pins. No password needed.
+    MODE=tasklist
+    for id in $OLD; do
+      if [ "$(xfconf-query -c xfce4-panel -p "/plugins/plugin-$id" 2>/dev/null)" = tasklist ]; then
+        echo "The dock already shows open windows."; exit 0
+      fi
+    done
+  fi
+fi
+
+BK="$BACKUPS/dock-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BK"
+echo "$OLD" > "$BK/plugin-ids"
+[ -d "$PANELDIR" ] && cp -a "$PANELDIR" "$BK/panel-config"
+xfconf-query -c xfce4-panel -l -v > "$BK/xfce4-panel.txt" 2>/dev/null || true
+
+NEW=90
+while xfconf-query -c xfce4-panel -p "/plugins/plugin-$NEW" >/dev/null 2>&1; do NEW=$((NEW + 1)); done
+
+# Pins: the apps the old launchers opened, using the system's own desktop files so open
+# windows line up with their pins.
+PINS=""
+# A fresh install has no Veynor V launcher (plugin 81), so Smart Search and Settings become pins.
+case " $OLD " in *" 81 "*) VEY="";; *) VEY="$HOME/.local/share/applications/veynor-app-search.desktop $HOME/.local/share/applications/veynor-app-settings.desktop";; esac
+for f in $VEY /usr/share/applications/xfce4-terminal-emulator.desktop /usr/share/applications/xfce4-terminal.desktop \
+         /usr/share/applications/thunar.desktop /usr/share/applications/firefox-esr.desktop \
+         /usr/share/applications/firefox.desktop /var/lib/snapd/desktop/applications/firefox_firefox.desktop \
+         /usr/share/applications/xfce4-appfinder.desktop \
+         "$HOME/.local/share/applications/veynor-native-software.desktop" /usr/share/applications/org.gnome.Software.desktop; do
+  case "$f" in */xfce4-terminal.desktop) case "$PINS" in *terminal*) continue;; esac;; esac
+  case "$f" in */firefox.desktop|*/firefox_firefox.desktop) case "$PINS" in *firefox*) continue;; esac;; esac
+  case "$f" in */org.gnome.Software.desktop) case "$PINS" in *[Ss]oftware*) continue;; esac;; esac
+  [ -f "$f" ] && PINS="$PINS$f;"
+done
+mkdir -p "$PANELDIR"
+if [ "$MODE" = tasklist ]; then
+  # Veynor pins (Smart Search, Settings) become launchers in front of the existing ones; the
+  # window buttons go after the last launcher.
+  FIRST_LAUNCHER=""; LAST_LAUNCHER=""
+  for id in $OLD; do
+    [ "$(xfconf-query -c xfce4-panel -p "/plugins/plugin-$id" 2>/dev/null)" = launcher ] || continue
+    [ -n "$FIRST_LAUNCHER" ] || FIRST_LAUNCHER=$id
+    LAST_LAUNCHER=$id
+  done
+  NEWL=""
+  for f in $VEY; do
+    [ -f "$f" ] || continue
+    xfconf-query -c xfce4-panel -p "/plugins/plugin-$NEW" -n -t string -s launcher
+    mkdir -p "$PANELDIR/launcher-$NEW"
+    cp "$f" "$PANELDIR/launcher-$NEW/"
+    xfconf-query -c xfce4-panel -p "/plugins/plugin-$NEW/items" -n --force-array -t string -s "$(basename "$f")"
+    NEWL="$NEWL $NEW"
+    NEW=$((NEW + 1))
+    while xfconf-query -c xfce4-panel -p "/plugins/plugin-$NEW" >/dev/null 2>&1; do NEW=$((NEW + 1)); done
+  done
+  TASK=$NEW
+  xfconf-query -c xfce4-panel -p "/plugins/plugin-$TASK" -n -t string -s tasklist
+  xfconf-query -c xfce4-panel -p "/plugins/plugin-$TASK/show-labels" -n -t bool -s false
+  xfconf-query -c xfce4-panel -p "/plugins/plugin-$TASK/flat-buttons" -n -t bool -s true
+  ORDER=""
+  for id in $OLD; do
+    [ "$id" = "$FIRST_LAUNCHER" ] && ORDER="$ORDER$NEWL"
+    ORDER="$ORDER $id"
+    [ "$id" = "$LAST_LAUNCHER" ] && ORDER="$ORDER $TASK"
+  done
+  [ -n "$LAST_LAUNCHER" ] || ORDER="$ORDER$NEWL $TASK"
+  set_ids "$ORDER"
+  xfce4-panel -r >/dev/null 2>&1 &
+  echo "Dock updated: open windows show as icons in the dock (this release has no Docklike)."
+  echo "Pin an app: right-click it in the app menu, then \"Add to panel\"."
+  echo "Undo: sh $HOME/.local/share/veynor-linux/veynor-dock --undo"
+  exit 0
+fi
+printf '[user]\npinned=%s\n' "$PINS" > "$PANELDIR/docklike-$NEW.rc"
+xfconf-query -c xfce4-panel -p "/plugins/plugin-$NEW" -n -t string -s docklike
+
+# New dock order: every old plugin except plain app launchers (now pins); Docklike goes where
+# the first launcher was. The Veynor V (Smart Search, plugin 81) stays a launcher.
+ORDER=""
+PLACED=no
+for id in $OLD; do
+  kind=$(xfconf-query -c xfce4-panel -p "/plugins/plugin-$id" 2>/dev/null || echo "")
+  if [ "$kind" = launcher ] && [ "$id" != 81 ]; then
+    [ "$PLACED" = yes ] || { ORDER="$ORDER $NEW"; PLACED=yes; }
+  else
+    ORDER="$ORDER $id"
+  fi
+done
+[ "$PLACED" = yes ] || ORDER="$ORDER $NEW"
+set_ids "$ORDER"
+xfce4-panel -r >/dev/null 2>&1 &
+echo "Dock updated: open windows show in the dock, and right-click any app to pin or unpin it."
+echo "Pinned: $(echo "$PINS" | tr ';' '\n' | sed 's#.*/##; s#\.desktop##' | tr '\n' ' ')"
+echo "Undo: sh $HOME/.local/share/veynor-linux/veynor-dock --undo"

@@ -1,0 +1,56 @@
+import { filesStore, importFiles, type LocalFile } from '../kernel/files'
+import { parseMarkdown } from './markdownDoc'
+import { buildPdf, type PdfOptions } from './pdfWriter'
+
+/** What the Assistant (and any other app) uses to turn text into a PDF that lands in Files. */
+export interface PdfNote { title: string; body: string }
+export interface PdfMade { name: string; pages: number; file: LocalFile }
+
+const MAX_CHARS = 2 * 1024 * 1024
+
+/** Notes as one Markdown document: each note is a heading, then its text; notes are separated by a rule. */
+export fn notesToMarkdown(notes: PdfNote[]): string {
+  return notes.map((note: PdfNote) => {
+    const title = (note.title.trim() or 'Untitled').replace(/\s+/g, ' ')
+    return `# ${title}\n\n${note.body.trim()}`.trim()
+  }).join('\n\n---\n\n')
+}
+
+# Drop the old extension, keep only letters, numbers, dots and dashes, and never start with a dot.
+const safeName = (name: string) => name.replace(/\.(pdf|md|markdown|txt)$/i, '').replace(/[^\w.-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^[.-]+|[.-]+$/g, '').slice(0, 60) || 'document'
+
+/** Markdown to a PDF file added to Files. Returns undefined when there is nothing to convert or Files is locked. */
+export fn markdownToPdfFile(markdown: string, name: string, options: PdfOptions = {}): PdfMade | undefined {
+  if not markdown.trim() or markdown.length > MAX_CHARS {
+    return undefined
+  }
+  const built = buildPdf(parseMarkdown(markdown), options)
+  const fileName = `${safeName(name)}.pdf`
+  const added = importFiles([new File([new Uint8Array(built.bytes)], fileName, { type: 'application/pdf' })], { append: true })
+  if not added or not added[0] {
+    return undefined
+  }
+  return { name: fileName, pages: built.pages, file: added[0] }
+}
+
+export fn notesToPdfFile(notes: PdfNote[], name: string): PdfMade | undefined {
+  return notes.length ? markdownToPdfFile(notesToMarkdown(notes), name, { title: name }) : undefined
+}
+
+/** A file already in Files, found by name (ignores case). */
+export fn findFileByName(name: string): LocalFile | undefined {
+  const wanted = name.trim().toLowerCase()
+  return filesStore.get().files.find((item: LocalFile) => item.file.name.toLowerCase() == wanted)
+}
+
+/** Read a Markdown/text file from Files and add the PDF. Resolves to undefined when it can't be converted. */
+export async fn fileToPdfFile(item: LocalFile): Promise<PdfMade | undefined> {
+  if item.file.size > MAX_CHARS {
+    return undefined
+  }
+  try {
+    return markdownToPdfFile(await item.file.text(), item.file.name)
+  } catch {
+    return undefined
+  }
+}

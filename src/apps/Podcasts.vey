@@ -1,0 +1,185 @@
+import { useState } from 'react'
+import { createStore } from '../kernel/store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { formatTime, media, onProgress, player } from '../kernel/media'
+import PlayerBar from './PlayerBar'
+import { AppPage, Section } from './ui'
+import { Icon } from '../shell/icons'
+
+# Podcasts: search Apple's free podcast directory, subscribe, and play
+# episodes straight from each show's RSS feed. No account, no tracking.
+interface Show { feed: string; title: string; author: string; art?: string }
+interface Episode { id: string; title: string; date: number; src: string; seconds: number; summary: string }
+interface Progress { time: number; duration: number; done: boolean }
+const store = secureStorageFor('podcasts')
+const pods = createStore<{ shows: Show[]; progress: Record<string, Progress> }>({ shows: [], progress: {} })
+onVaultOpen(() => {
+  const s = store.get<unknown>('shows', [])
+  pods.set({ shows: Array.isArray(s) ? s as Show[] : [], progress: store.get('progress', {}) })
+})
+onVaultClose(() => pods.set({ shows: [], progress: {} }))
+onAppDataCleared('podcasts', () => pods.set({ shows: [], progress: {} }))
+const setShows = (shows: Show[]) => {
+  pods.set({ shows })
+  store.set('shows', shows)
+}
+const setProgress = (id: string, p: Progress) => {
+  const progress = { ...pods.get().progress, [id]: p }
+  # Keep the newest 500 so the record can't grow forever.
+  const trimmed = Object.fromEntries(Object.entries(progress).slice(-500))
+  pods.set({ progress: trimmed })
+  store.set('progress', trimmed)
+}
+onProgress('podcasts', (track, time, duration) => setProgress(track.id, { time, duration, done: duration > 0 and duration - time < 30 }))
+const parseDuration = (s: string | null | undefined) => {
+  if not s {
+    return 0
+  }
+  return s.includes(':') ? s.split(':').map(Number).reduce((a, n) => a * 60 + n, 0) : Number(s) or 0
+}
+const textOf = (html: string) => new DOMParser().parseFromString(html, 'text/html').body.textContent?.trim() ?? ''
+async fn loadFeed(feed: string): Promise<{ show: Partial<Show>; episodes: Episode[] }> {
+  let res: Response
+  try {
+    res = await fetch(feed)
+  } catch {
+    throw new Error('This show\'s server doesn\'t allow apps like Veynor to read its feed directly (or you\'re offline). Try another show.')
+  }
+  if not res.ok {
+    throw new Error(`The feed returned an error (${res.status}).`)
+  }
+  const xml = new DOMParser().parseFromString(await res.text(), 'text/xml')
+  if xml.querySelector('parsererror') {
+    throw new Error('That feed isn\'t valid RSS.')
+  }
+  const ch = xml.querySelector('channel')
+  const itunes = (el: Element | null, name: string) => el?.getElementsByTagNameNS('http://www.itunes.com/dtds/podcast-1.0.dtd', name)[0]
+  const episodes = [...xml.querySelectorAll('item')].map(item => {
+    const enc = item.querySelector('enclosure')
+    const src = enc?.getAttribute('url') ?? ''
+    return {
+      id: item.querySelector('guid')?.textContent?.trim() or src,
+      title: item.querySelector('title')?.textContent?.trim() ?? 'Untitled',
+      date: Date.parse(item.querySelector('pubDate')?.textContent ?? '') or 0,
+      src: src.replace(/^http:/, 'https:'),
+      seconds: parseDuration(itunes(item, 'duration')?.textContent),
+      summary: textOf(item.querySelector('description')?.textContent ?? itunes(item, 'summary')?.textContent ?? '').slice(0, 300),
+    }
+  }).filter(e => e.src)
+  return {
+    show: { title: ch?.querySelector('title')?.textContent?.trim(), author: itunes(ch, 'author')?.textContent?.trim(), art: itunes(ch, 'image')?.getAttribute('href') ?? undefined },
+    episodes,
+  }
+}
+export default fn Podcasts({ appId }: AppProps) {
+  const shows = pods.use(s => s.shows)
+  const progress = pods.use(s => s.progress)
+  const current = player.use(s => s.track)
+  const playing = player.use(s => s.playing)
+  const [tab, setTab] = useState<'shows' | 'search'>('shows')
+  const [query, setQuery] = useState('')
+  const [results, setResults] = useState<Show[]>([])
+  const [open, setOpen] = useState<Show | null>(null)
+  const [episodes, setEpisodes] = useState<Episode[]>([])
+  const [status, setStatus] = useState('')
+  const online = async () => hasPermission(appId, 'network') or (await requestPermission(appId, 'network'))
+  const search = async () => {
+    if not query.trim() {
+      return
+    }
+    if not (await online()) {
+      setStatus('Internet access is needed to find podcasts.')
+      return
+    }
+    setStatus('Searching…')
+    try {
+      const data = await (await fetch(`https://itunes.apple.com/search?media=podcast&limit=25&term=${encodeURIComponent(query.trim())}`)).json() as { results: { feedUrl?: string; collectionName: string; artistName: string; artworkUrl600?: string }[] }
+      const found = data.results.filter(r => r.feedUrl).map(r => ({ feed: r.feedUrl!, title: r.collectionName, author: r.artistName, art: r.artworkUrl600 }))
+      setResults(found)
+      setStatus(found.length ? '' : 'No podcasts found.')
+    } catch {
+      setStatus('Couldn\'t reach the podcast directory.')
+    }
+  }
+  const openShow = async (s: Show) => {
+    if not (await online()) {
+      return
+    }
+    setOpen(s)
+    setEpisodes([])
+    setStatus('Loading episodes…')
+    try {
+      const { show, episodes } = await loadFeed(s.feed)
+      setEpisodes(episodes)
+      setStatus(episodes.length ? '' : 'This show has no episodes yet.')
+      if shows.some(x => x.feed == s.feed) and show.art and not s.art {
+        setShows(shows.map(x => x.feed == s.feed ? { ...x, art: show.art } : x))
+      }
+    } catch (e) {
+      setStatus((e as Error).message)
+    }
+  }
+  const play = (s: Show, e: Episode) => {
+    const p = progress[e.id]
+    void media.play({ id: e.id, appId: 'podcasts', title: e.title, subtitle: s.title, src: e.src, artwork: s.art, startAt: p and not p.done ? p.time : 0 })
+  }
+  if open {
+    const subscribed = shows.some(s => s.feed == open.feed)
+    return (<AppPage title="Podcasts" actions={<button className="btn ghost" onClick={() => {
+      setOpen(null)
+      setStatus('')
+    }}>‹ Back</button>}>
+      <div className="book-head">
+        {open.art and <img className="book-cover" src={open.art} alt="" />}
+        <div>
+          <h2>{open.title}</h2>
+          <p className="muted">{open.author}</p>
+          <div className="row gap">{subscribed ? <button className="btn ghost" onClick={() => setShows(shows.filter(s => s.feed != open.feed))}>Unsubscribe</button> : <button className="btn" onClick={() => setShows([...shows, open])}>Subscribe</button>}</div>
+        </div>
+      </div>
+      <PlayerBar appId="podcasts" />
+      {status and <p className="muted small" role="status">{status}</p>}
+      <div className="list">{episodes.slice(0, 100).map(e => {
+        const p = progress[e.id]
+        const isOn = current?.id == e.id
+        return (<div key={e.id} className={`list-row episode ${isOn ? 'playing' : ''} ${p?.done ? 'done' : ''}`}>
+          <div className="muted small">{e.date ? new Date(e.date).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : ''}{e.seconds ? ` · ${formatTime(e.seconds)}` : ''}{p?.done ? ' · Played' : p ? ` · ${formatTime(Math.max(0, (p.duration or e.seconds) - p.time))} left` : ''}</div>
+          <div className="list-title">{e.title}</div>
+          {e.summary and <div className="small muted episode-summary">{e.summary}</div>}
+          <div className="row gap">
+            <button className="btn" onClick={() => isOn ? media.toggle() : play(open, e)}>{isOn and playing ? <><Icon name="pause" size={15} /> Pause</> : <><Icon name="play" size={15} /> {p and not p.done ? 'Resume' : 'Play'}</>}</button>
+            {p and <button className="btn ghost" onClick={() => setProgress(e.id, { ...p, done: not p.done, time: p.done ? 0 : p.time })}>{p.done ? 'Mark unplayed' : 'Mark played'}</button>}
+          </div>
+        </div>)
+      })}</div>
+    </AppPage>)
+  }
+  return (<AppPage title="Podcasts">
+    <div className="segmented">
+      <button className={tab == 'shows' ? 'on' : ''} onClick={() => setTab('shows')}>My shows</button>
+      <button className={tab == 'search' ? 'on' : ''} onClick={() => setTab('search')}>Search</button>
+    </div>
+    <PlayerBar appId="podcasts" />
+    {tab == 'shows' ? (<Section label={`${shows.length} subscription${shows.length == 1 ? '' : 's'}`}>
+      {not shows.length and <p className="muted small">No subscriptions yet. Search for a show you like.</p>}
+      <div className="book-grid">{shows.map(s => (<button key={s.feed} className="book-tile" onClick={() => openShow(s)}>
+        {s.art ? <img src={s.art} alt="" /> : <span className="book-fallback"><Icon name="podcasts" size={34} weight={1.5} /></span>}
+        <span className="small list-title">{s.title}</span>
+      </button>))}</div>
+    </Section>) : (<Section label="Find a podcast">
+      <form className="row gap-sm" onSubmit={e => {
+        e.preventDefault()
+        void search()
+      }}>
+        <input className="field" type="search" placeholder="Show name or topic" value={query} onChange={e => setQuery(e.target.value)} />
+        <button className="btn">Search</button>
+      </form>
+      {status and <p className="muted small" role="status">{status}</p>}
+      <div className="list">{results.map(r => (<button key={r.feed} className="list-row book-hit" onClick={() => openShow(r)}>
+        {r.art and <img src={r.art} alt="" loading="lazy" />}
+        <span><span className="list-title">{r.title}</span><br /><span className="muted small">{r.author}</span></span>
+      </button>))}</div>
+    </Section>)}
+  </AppPage>)
+}

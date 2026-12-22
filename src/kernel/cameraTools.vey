@@ -1,0 +1,194 @@
+import { createStore } from './store'
+import { filesStore } from './files'
+
+# Pure helpers and a small session library for the Camera app. Nothing here touches the
+# camera, the network or storage: capability checks take the plain object a browser gives
+# back from track.getCapabilities(), so every rule can be tested without a device.
+
+export type CameraMode = 'photo' | 'video'
+export type TimerSeconds = 0 | 3 | 10
+export type ResolutionId = '720p' | '1080p' | '4k'
+export type NumRange = { min: number; max: number; step: number }
+export type MediaKind = 'photo' | 'video' | 'other'
+
+export const RESOLUTIONS: { id: ResolutionId; label: string; width: number; height: number }[] = [
+  { id: '720p', label: '720p (HD)', width: 1280, height: 720 },
+  { id: '1080p', label: '1080p (Full HD)', width: 1920, height: 1080 },
+  { id: '4k', label: '4K (Ultra HD)', width: 3840, height: 2160 },
+]
+export const TIMER_CHOICES: TimerSeconds[] = [0, 3, 10]
+export const DIGITAL_ZOOM_MAX = 4
+
+export fn resolutionById(id: string) {
+  return RESOLUTIONS.find(item => item.id == id) ?? RESOLUTIONS[0]
+}
+
+export fn clamp(value: number, min: number, max: number): number {
+  if not Number.isFinite(value) { return min }
+  return Math.min(max, Math.max(min, value))
+}
+
+# A usable numeric range from a capability entry, or null when the camera does not offer it.
+export fn rangeOf(caps: any, key: string): NumRange | null {
+  const entry = caps?.[key]
+  if not entry or typeof entry.min != 'number' or typeof entry.max != 'number' { return null }
+  if not (entry.max > entry.min) { return null }
+  const step = typeof entry.step == 'number' and entry.step > 0 ? entry.step : (entry.max - entry.min) / 100
+  return { min: entry.min, max: entry.max, step }
+}
+
+export fn supportsTorch(caps: any): boolean { return caps?.torch == true }
+
+export fn supportsFocusPoint(caps: any, settingsKeys: string[]): boolean {
+  return settingsKeys.includes('pointsOfInterest') or (Array.isArray(caps?.focusMode) and caps.focusMode.includes('single-shot'))
+}
+
+# Hardware zoom uses the camera's own range; without one, digital zoom is limited to 1x to DIGITAL_ZOOM_MAX.
+export fn clampZoom(value: number, hardware: NumRange | null): number {
+  return hardware ? clamp(value, hardware.min, hardware.max) : clamp(value, 1, DIGITAL_ZOOM_MAX)
+}
+
+# The centred source rectangle for a digital zoom, so a photo matches what the preview shows.
+export fn digitalCrop(width: number, height: number, zoom: number) {
+  const z = clamp(zoom, 1, DIGITAL_ZOOM_MAX)
+  const sw = width / z
+  const sh = height / z
+  return { sx: (width - sw) / 2, sy: (height - sh) / 2, sw, sh }
+}
+
+# Countdown numbers shown before a timed capture: 3 -> [3, 2, 1].
+export fn timerSteps(seconds: number): number[] {
+  const whole = Math.max(0, Math.floor(seconds))
+  return Array.from({ length: whole }, (_, i) => whole - i)
+}
+
+export fn formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`
+}
+
+const VIDEO_MIME_CANDIDATES = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+# First recording format this browser can produce; '' lets the browser choose.
+export fn pickVideoMime(isSupported: (type: string) => boolean): string {
+  for candidate in VIDEO_MIME_CANDIDATES {
+    try { if isSupported(candidate) { return candidate } } catch { }
+  }
+  return ''
+}
+
+export fn extensionForMime(mime: string): string {
+  const base = (mime || '').split(';')[0].trim().toLowerCase()
+  if base == 'video/mp4' { return 'mp4' }
+  if base == 'image/jpeg' { return 'jpg' }
+  return 'webm'
+}
+
+const stamp = (date: Date): string => date.toISOString().replace(/[:.]/g, '-')
+export fn photoFileName(date: Date): string { return `Veynor-Camera-${stamp(date)}.jpg` }
+export fn clipFileName(date: Date, mime: string): string { return `Veynor-Video-${stamp(date)}.${extensionForMime(mime)}` }
+
+export fn kindOf(type: string): MediaKind {
+  if (type || '').startsWith('image/') { return 'photo' }
+  if (type || '').startsWith('video/') { return 'video' }
+  return 'other'
+}
+
+# Preset zoom buttons for the viewfinder pill: the camera's own range when it has one, else 1x/2x/4x digital.
+export fn zoomStops(hardware: NumRange | null): number[] {
+  const wanted = hardware ? [hardware.min, 1, 2, 3, 5, hardware.max] : [1, 2, DIGITAL_ZOOM_MAX]
+  const lo = hardware ? hardware.min : 1
+  const hi = hardware ? hardware.max : DIGITAL_ZOOM_MAX
+  const unique = [...new Set(wanted.filter(v => v >= lo and v <= hi).map(v => Math.round(v * 10) / 10))].sort((a, b) => a - b)
+  if unique.length <= 4 { return unique }
+  return [0, 1, 2, 3].map(i => unique[Math.round(i * (unique.length - 1) / 3)])
+}
+export fn zoomLabel(value: number, active: boolean): string {
+  const text = Number.isInteger(value) ? String(value) : value.toFixed(1)
+  return active ? `${text}×` : text
+}
+
+export fn nextTimer(current: TimerSeconds): TimerSeconds {
+  const at = TIMER_CHOICES.indexOf(current)
+  return TIMER_CHOICES[(at + 1) % TIMER_CHOICES.length]
+}
+
+# The mode slider is two halves: pressing or dragging on the left half picks video, the right half photo.
+export fn modeFromPosition(x: number, width: number): CameraMode {
+  return width > 0 and x / width < 0.5 ? 'video' : 'photo'
+}
+
+# The newest photo or video, for the small circle beside the shutter.
+export fn latestOf<T extends { file: { type: string; lastModified: number } }>(items: T[]): T | null {
+  let best: T | null = null
+  for item in items {
+    if kindOf(item.file.type) == 'other' { continue }
+    if not best or item.file.lastModified > best.file.lastModified { best = item }
+  }
+  return best
+}
+
+export fn resolutionShort(id: ResolutionId): string {
+  return id == '4k' ? '4K' : id
+}
+
+# ---- Session library: favorites and albums for this unlocked session only. They follow the
+# files, which clear when Veynor locks or reloads, so nothing about them is saved to disk.
+export type Album = { id: string; name: string; items: string[] }
+export type Library = { favorites: string[]; albums: Album[] }
+export const cameraLibrary = createStore<Library>({ favorites: [], albums: [] })
+
+export fn toggleFavorite(id: string) {
+  cameraLibrary.set(state => ({ ...state, favorites: state.favorites.includes(id) ? state.favorites.filter(f => f != id) : [...state.favorites, id] }))
+}
+
+# Returns the new album's id, or null when the name is empty or already used.
+export fn createAlbum(name: string): string | null {
+  const clean = (name || '').trim().slice(0, 40)
+  if not clean { return null }
+  if cameraLibrary.get().albums.some(a => a.name.toLowerCase() == clean.toLowerCase()) { return null }
+  const id = crypto.randomUUID()
+  cameraLibrary.set(state => ({ ...state, albums: [...state.albums, { id, name: clean, items: [] }] }))
+  return id
+}
+
+export fn deleteAlbum(id: string) {
+  cameraLibrary.set(state => ({ ...state, albums: state.albums.filter(a => a.id != id) }))
+}
+
+export fn toggleInAlbum(albumId: string, fileId: string) {
+  cameraLibrary.set(state => ({
+    ...state,
+    albums: state.albums.map(a => a.id != albumId ? a : { ...a, items: a.items.includes(fileId) ? a.items.filter(i => i != fileId) : [...a.items, fileId] }),
+  }))
+}
+
+export fn albumsContaining(fileId: string, library: Library): Album[] {
+  return library.albums.filter(a => a.items.includes(fileId))
+}
+
+# Drops favorites and album entries for files that no longer exist.
+export fn pruneLibrary(existingIds: string[]) {
+  const live = new Set(existingIds)
+  const state = cameraLibrary.get()
+  const favorites = state.favorites.filter(id => live.has(id))
+  const albums = state.albums.map(a => ({ ...a, items: a.items.filter(id => live.has(id)) }))
+  const changed = favorites.length != state.favorites.length or albums.some((a, i) => a.items.length != state.albums[i].items.length)
+  if changed { cameraLibrary.set({ favorites, albums }) }
+}
+
+export type GalleryItem = { id: string; file: { type: string } }
+# filter: 'all' | 'photo' | 'video' | 'favorites' | 'album:<id>'
+export fn filterItems<T extends GalleryItem>(items: T[], filter: string, library: Library): T[] {
+  if filter == 'photo' { return items.filter(i => kindOf(i.file.type) == 'photo') }
+  if filter == 'video' { return items.filter(i => kindOf(i.file.type) == 'video') }
+  if filter == 'favorites' { return items.filter(i => library.favorites.includes(i.id)) }
+  if filter.startsWith('album:') {
+    const album = library.albums.find(a => a.id == filter.slice(6))
+    return album ? items.filter(i => album.items.includes(i.id)) : []
+  }
+  return items
+}
+
+filesStore.subscribe(() => pruneLibrary(filesStore.get().files.map(f => f.id)))

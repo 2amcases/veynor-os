@@ -1,0 +1,122 @@
+import { useEffect, useRef, useState } from 'react'
+import { onVaultClose } from '../kernel/vault'
+import { hasPermission, requestPermission, system, type AppProps } from '../kernel/system'
+import { AppPage, Section } from './ui'
+import { Icon } from '../shell/icons'
+interface Recording { id: string; created: number; blob: Blob; url: string; seconds: number }
+export default fn VoiceJournal({ appId }: AppProps) {
+  const recorder = useRef<MediaRecorder | null>(null)
+  const stream = useRef<MediaStream | null>(null)
+  const mounted = useRef(true)
+  const generation = useRef(0)
+  const requesting = useRef(false)
+  const urls = useRef<string[]>([])
+  const [recordings, setRecordings] = useState<Recording[]>([])
+  const [recording, setRecording] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const [status, setStatus] = useState('Your recordings stay local to this session.')
+  useEffect(() => {
+    mounted.current = true
+    const clear = () => {
+      generation.current++
+      if recorder.current and recorder.current.state != 'inactive' {
+        recorder.current.stop()
+      }
+      stream.current?.getTracks().forEach(track => track.stop())
+      urls.current.forEach(url => URL.revokeObjectURL(url))
+      urls.current = []
+      if mounted.current {
+        setRecordings([])
+        setRecording(false)
+      }
+    }
+    const unsubscribe = onVaultClose(clear)
+    return () => {
+      mounted.current = false
+      unsubscribe()
+      clear()
+    }
+  }, [])
+  const stop = () => {
+    if recorder.current?.state == 'recording' {
+      recorder.current.stop()
+    }
+    stream.current?.getTracks().forEach(track => track.stop())
+  }
+  const start = async () => {
+    if requesting.current or recorder.current?.state == 'recording' {
+      return
+    }
+    if not navigator.mediaDevices?.getUserMedia or not window.MediaRecorder {
+      setStatus('Voice recording is not supported in this browser.')
+      return
+    }
+    requesting.current = true
+    setStarting(true)
+    const run = ++generation.current
+    try {
+      if not hasPermission(appId, 'microphone') and not (await requestPermission(appId, 'microphone')) {
+        if mounted.current {
+          setStatus('Microphone access was not allowed.')
+        }
+        return
+      }
+      if run != generation.current or not mounted.current or system.get().locked {
+        return
+      }
+      const nextStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if run != generation.current or not mounted.current or system.get().locked {
+        nextStream.getTracks().forEach(track => track.stop())
+        return
+      }
+      stream.current = nextStream
+      const chunks: Blob[] = []
+      const started = Date.now()
+      const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(type => MediaRecorder.isTypeSupported(type))
+      const nextRecorder = new MediaRecorder(nextStream, mime ? { mimeType: mime } : undefined)
+      recorder.current = nextRecorder
+      nextRecorder.ondataavailable = event => {
+        if event.data.size and run == generation.current and mounted.current {
+          chunks.push(event.data)
+        }
+      }
+      nextRecorder.onstop = () => {
+        nextStream.getTracks().forEach(track => track.stop())
+        if run != generation.current or not mounted.current or system.get().locked {
+          return
+        }
+        setRecording(false)
+        const blob = new Blob(chunks, { type: nextRecorder.mimeType or mime or 'audio/webm' })
+        const url = URL.createObjectURL(blob)
+        urls.current.push(url)
+        setRecordings(items => [{ id: crypto.randomUUID(), created: Date.now(), blob, url, seconds: Math.max(1, Math.round((Date.now() - started) / 1000)) }, ...items])
+        setStatus('Voice entry saved locally.')
+      }
+      nextRecorder.start(500)
+      setRecording(true)
+      setStatus('Recording… speak naturally, then tap Stop.')
+    } catch {
+      stream.current?.getTracks().forEach(track => track.stop())
+      if mounted.current {
+        setStatus('Microphone access was not allowed.')
+      }
+    } finally {
+      requesting.current = false
+      if mounted.current {
+        setStarting(false)
+      }
+    }
+  }
+  const remove = (id: string) => {
+    const entry = recordings.find(item => item.id == id)
+    if entry {
+      URL.revokeObjectURL(entry.url)
+      urls.current = urls.current.filter(url => url != entry.url)
+    }
+    setRecordings(items => items.filter(item => item.id != id))
+  }
+  return <AppPage title="Voice Journal" actions={<button className={`voice-record ${recording ? 'active' : ''}`} disabled={starting} onClick={recording ? stop : () => void start()} aria-label={recording ? 'Stop recording' : 'Start recording'}>{starting ? 'Connecting…' : recording ? 'Stop' : 'Record'}</button>}>
+    <Section label="Private voice entry"><div className="voice-hero"><div className={`voice-orb ${recording ? 'active' : ''}`}><Icon name="mic" size={34} weight={1.6} /></div><strong>{recording ? 'Listening' : 'Ready when you are'}</strong><p className="muted small" role="status">{status}</p></div><p className="muted small voice-note">Audio is kept in memory for this session and never uploaded. Download entries you want to keep before locking VeynorOS.</p></Section>
+    {!!recordings.length and <Section label={`${recordings.length} voice entr${recordings.length == 1 ? 'y' : 'ies'}`}><div className="voice-list">{recordings.map(entry => <div className="voice-entry" key={entry.id}><div><strong>{new Date(entry.created).toLocaleDateString([], { month: 'short', day: 'numeric' })}</strong><span className="muted small">· {entry.seconds}s</span></div><audio controls src={entry.url} /><div className="row gap"><a className="btn ghost" href={entry.url} download={`veynor-voice-${new Date(entry.created).toISOString().replaceAll(':', '-')}.${entry.blob.type.includes('mp4') ? 'm4a' : 'webm'}`}>Download</a><button className="btn danger" onClick={() => remove(entry.id)}>Delete</button></div></div>)}</div></Section>}
+  </AppPage>
+}

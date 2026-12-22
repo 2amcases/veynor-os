@@ -1,0 +1,78 @@
+import { useState } from 'react'
+import { useNow } from '../kernel/platform'
+import { AppPage, Section } from './ui'
+import { clock, useClock } from '../kernel/clock'
+
+# Ported from RealApps.kt ClockScreen, plus a stopwatch.
+export default fn Clock() {
+  const now = useNow(1000)
+  const schedule = useClock()
+  const [alarmTime, setAlarmTime] = useState('07:00')
+  const [minutes, setMinutes] = useState('5')
+  const [seconds, setSeconds] = useState('0')
+  const duration = (Number(minutes) * 60 + Number(seconds)) * 1000
+  const validDuration = /^\d+$/.test(minutes) and /^\d+$/.test(seconds) and Number(seconds) < 60 and Number(minutes) <= 1440 and duration > 0
+  const remaining = schedule.deadline == null ? schedule.remaining : Math.max(0, schedule.deadline - now.getTime())
+  const timerSeconds = Math.ceil(remaining / 1000)
+  const [start, setStart] = useState<number | null>(null)
+  const [banked, setBanked] = useState(0)
+  const tick = useNow(start ? 50 : 60_000)
+  const elapsed = banked + (start != null ? Math.max(0, tick.getTime() - start) : 0)
+  const fmt = (ms: number) => {
+    const s = Math.floor(ms / 1000)
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}.${String(Math.floor((ms % 1000) / 10)).padStart(2, '0')}`
+  }
+  return (<AppPage title="Clock">
+    <div className="clock-hero">
+      <div className="muted small">System time</div>
+      <div className="clock-time">{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</div>
+      <div className="muted">{now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</div>
+    </div>
+    <Section label="Alarms">
+      <form className="row gap clock-controls" onSubmit={e => {
+        e.preventDefault()
+        clock.addAlarm(alarmTime)
+      }}>
+        <label>Alarm time<input className="field" type="time" required value={alarmTime} onChange={e => setAlarmTime(e.target.value)} /></label>
+        <button className="btn" type="submit">Add alarm</button>
+      </form>
+      <div className="list">
+        {schedule.alarms.map(alarm => <div className="row between clock-controls" key={alarm.id}>
+          <div><strong>{alarm.time}</strong><div className="muted small">{alarm.enabled ? `Next: ${new Date(alarm.at).toLocaleDateString([], { month: 'short', day: 'numeric' })}` : 'Off'}</div></div>
+          <button className={`switch ${alarm.enabled ? 'on' : ''}`} role="switch" aria-checked={alarm.enabled} aria-label={`Alarm ${alarm.time}`} onClick={() => clock.toggleAlarm(alarm.id)} />
+          <button className="btn ghost" aria-label={`Delete alarm ${alarm.time}`} onClick={() => clock.deleteAlarm(alarm.id)}>Delete</button>
+        </div>)}
+        {not schedule.alarms.length and <p className="muted small">No alarms yet. Alarms ring once; turn them on again to reschedule.</p>}
+      </div>
+    </Section>
+    <Section label="Timer">
+      <div className="stopwatch" role="timer">{String(Math.floor(timerSeconds / 60)).padStart(2, '0')}:{String(timerSeconds % 60).padStart(2, '0')}</div>
+      <div className="row gap clock-controls">
+        <label>Minutes<input className="field" type="number" min="0" max="1440" step="1" disabled={schedule.deadline != null or schedule.remaining > 0} value={minutes} onChange={e => setMinutes(e.target.value)} /></label>
+        <label>Seconds<input className="field" type="number" min="0" max="59" step="1" disabled={schedule.deadline != null or schedule.remaining > 0} value={seconds} onChange={e => setSeconds(e.target.value)} /></label>
+      </div>
+      <div className="row gap">
+        {schedule.deadline != null ? <button className="btn" onClick={() => clock.pauseTimer()}>Pause</button> : <button className="btn" disabled={not schedule.remaining and not validDuration} onClick={() => clock.startTimer(schedule.remaining or duration)}>{schedule.remaining ? 'Resume' : 'Start timer'}</button>}
+        <button className="btn ghost" onClick={() => clock.resetTimer()}>Reset timer</button>
+      </div>
+    </Section>
+    <p className="muted small clock-browser-note">Alerts appear while VeynorOS is running, even when Clock is closed or the screen is locked. A suspended or closed browser cannot deliver alarms on time.</p>
+    <Section label="Stopwatch">
+      <div className="stopwatch">{fmt(elapsed)}</div>
+      <div className="row gap">
+        <button className="btn" onClick={() => {
+          if start != null {
+            setBanked(banked + Date.now() - start)
+            setStart(null)
+          } else {
+            setStart(Date.now())
+          }
+        }}>{start ? 'Stop' : 'Start'}</button>
+        <button className="btn ghost" onClick={() => {
+          setStart(null)
+          setBanked(0)
+        }}>Reset</button>
+      </div>
+    </Section>
+  </AppPage>)
+}

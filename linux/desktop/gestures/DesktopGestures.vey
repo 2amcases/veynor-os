@@ -1,0 +1,77 @@
+import { createRoot } from 'react-dom/client'
+import { useRef, useState } from 'react'
+import { toViewport } from '../../../src/kernel/gestureClick'
+import type { GestureFrame } from '../../../src/kernel/gestures'
+import { startHandTracking, type Tracking } from '../../../src/kernel/handTracker'
+import './gestures.css'
+
+interface GestureHost {
+  webkit?: { messageHandlers: { gesture: { postMessage: (message: string) => void } } }
+}
+
+const host = (window as unknown as GestureHost).webkit?.messageHandlers.gesture
+const send = (message: object) => host?.postMessage(JSON.stringify(message))
+
+fn DesktopGestures() {
+  const [phase, setPhase] = useState<'off' | 'starting' | 'on'>('off')
+  const [clicks, setClicks] = useState(false)
+  const [status, setStatus] = useState(host ? 'Camera off' : 'Open Gesture Control from the Veynor menu.')
+  const video = useRef<HTMLVideoElement>(null)
+  const allowClicks = useRef(false)
+  const tracking = useRef<Tracking | null>(null)
+
+  const stop = () => {
+    tracking.current?.stop()
+    tracking.current = null
+    send({ kind: 'stop' })
+  }
+
+  const start = async () => {
+    const camera = video.current
+    if not camera or not host or phase != 'off' { return }
+    setPhase('starting')
+    setStatus('Starting camera and loading the hand model…')
+    send({ kind: 'start' })
+    let lastPicture = -1
+    const report = (frame: GestureFrame) => {
+      # A stale camera frame cannot move the pointer or keep the native session alive.
+      if camera.currentTime == lastPicture { return }
+      lastPicture = camera.currentTime
+      const point = frame.cursor and (frame.pose == 'palm' or frame.pose == 'pinch') ? toViewport(frame.cursor, 2, 2) : null
+      send({ kind: 'frame', point, click: allowClicks.current and frame.act == 'click' })
+    }
+    const failed = (reason: string) => {
+      tracking.current?.stop()
+      tracking.current = null
+      send({ kind: 'failed' })
+      setPhase('off')
+      allowClicks.current = false
+      setClicks(false)
+      setStatus(reason)
+    }
+    try {
+      tracking.current = await startHandTracking(camera, report, failed)
+      setPhase('on')
+      setStatus('Camera on')
+    } catch (error) {
+      failed(error instanceof Error ? error.message : 'Gesture control could not start.')
+    }
+  }
+
+  return <main>
+    <h1>Gesture Control</h1>
+    <p className="status" role="status"><span className={phase} />{status}</p>
+    <p>Point with an open hand to move the Linux pointer. With clicks enabled, touch your thumb to your index finger and hold briefly.</p>
+    <div className="controls">
+      {phase == 'off' ? <button type="button" onClick={start} disabled={not host}>Start camera</button> : <button type="button" onClick={stop}>Stop</button>}
+      <label><input type="checkbox" disabled={phase != 'on'} checked={clicks} onChange={event => {
+        allowClicks.current = event.target.checked
+        setClicks(event.target.checked)
+      }} /> Enable pinch clicks</label>
+    </div>
+    <video ref={video} muted playsInline aria-hidden="true" />
+    <p className="privacy">Video stays on this device. Closing or minimizing this window stops tracking.</p>
+  </main>
+}
+
+createRoot(document.getElementById('gestures')!).render(<DesktopGestures />)

@@ -1,0 +1,11 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+# Second Brain: the user's own knowledge (Markdown/text), kept in the encrypted vault, answered from by the on-device model only.
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Library', component: lazy(() => import('./SecondBrainLibrary')) },
+  { id: 'second-brain-ask', label: 'Ask', component: lazy(() => import('./SecondBrainAsk')) },
+]
+export default fn SecondBrain(props: AppProps) {
+  return <Workspace {...props} title="Second Brain" sections={sections} />
+}

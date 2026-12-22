@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() { return values.size },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { antiTheft, setAntiTheftEnabled, setAntiTheftIdleLock, setLostMode, setRecoveryDetails } = await import('../src/kernel/antiTheft.vey')
+
+test('anti-theft settings persist, bound recovery details and toggle local lost mode', () => {
+  setAntiTheftEnabled(true)
+  setAntiTheftIdleLock(1)
+  setRecoveryDetails(`  ${'x'.repeat(120)}  `, '  owner@example.com  ')
+  setLostMode(true)
+  assert.deepEqual(antiTheft.get(), {
+    enabled: true,
+    idleLockMinutes: 1,
+    lostMode: true,
+    recoveryMessage: 'x'.repeat(100),
+    recoveryContact: 'owner@example.com',
+  })
+  assert.equal(JSON.parse(values.get('veynor:system.antiTheft:settings')!).lostMode, true)
+  setLostMode(false)
+  assert.equal(antiTheft.get().lostMode, false)
+})
+
+test('invalid idle lock values use a safe default', () => {
+  setAntiTheftIdleLock(99 as 1 | 5 | 15)
+  assert.equal(antiTheft.get().idleLockMinutes, 5)
+})
+
+after(() => {
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})

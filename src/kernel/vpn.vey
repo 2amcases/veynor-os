@@ -1,0 +1,98 @@
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+import { platform, type VpnStatus } from './platform'
+import { cleanName, parseConf, toConf, type AutoConnect, type WgProfile } from './wireguard'
+
+# VPN profiles. They live in the encrypted vault (a profile holds a private key), and the host opens the tunnel.
+# The OS never shows or logs a config unless the person asks to export it.
+export const MAX_PROFILES = 10
+const store = secureStorageFor('vpn')
+const IDLE: VpnStatus = { state: 'off', profileId: null, since: null, message: null }
+export const vpn = createStore<{ profiles: WgProfile[]; status: VpnStatus }>({ profiles: [], status: IDLE })
+# Every status change bumps this, so an old answer from the host can never overwrite a newer one.
+let statusVersion = 0
+fn setStatus(status: VpnStatus) {
+  statusVersion += 1
+  vpn.set({ status })
+}
+
+const AUTO: AutoConnect[] = ['off', 'untrusted', 'always']
+/** Keep only profiles that still pass every check; a damaged entry is dropped instead of breaking the screen. */
+export fn cleanProfiles(raw: unknown): WgProfile[] {
+  const out: WgProfile[] = []
+  for item in Array.isArray(raw) ? raw : [] {
+    const p = (item && typeof item == 'object' ? item : {}) as Partial<WgProfile>
+    const again = typeof p.id == 'string' and p.id.length < 60 ? parseConf(toConfSafe(p), String(p.name ?? ''), () => p.id as string) : null
+    if not again or not again.ok or out.some(x => x.id == again.profile.id) { continue }
+    out.push({ ...again.profile, killSwitch: p.killSwitch == true, autoConnect: AUTO.includes(p.autoConnect as AutoConnect) ? p.autoConnect as AutoConnect : 'off' })
+  }
+  return out.slice(0, MAX_PROFILES)
+}
+fn toConfSafe(p: Partial<WgProfile>): string {
+  try { return toConf(p as WgProfile) } catch { return '' }
+}
+onVaultOpen(() => vpn.set({ profiles: cleanProfiles(store.get<unknown[]>('profiles', [])) }))
+// Lock closes the vault but the tunnel keeps running (that is the point of a VPN), so only the stored list is cleared.
+onVaultClose(() => vpn.set({ profiles: [] }))
+onAppDataCleared('vpn', () => vpn.set({ profiles: [] }))
+fn save(profiles: WgProfile[]) {
+  vpn.set({ profiles })
+  store.set('profiles', profiles)
+}
+
+/** True only on a device whose host can open a tunnel. */
+export const vpnSupported = (): boolean => Boolean(platform().vpn)
+
+export fn addProfile(profile: WgProfile): { ok: true; id: string } | { ok: false; error: string } {
+  const list = vpn.get().profiles
+  if list.length >= MAX_PROFILES { return { ok: false, error: `You can keep at most ${MAX_PROFILES} VPN profiles.` } }
+  const clean = cleanProfiles([profile])[0]
+  if not clean { return { ok: false, error: 'That VPN profile is not valid.' } }
+  const id = list.some(p => p.id == clean.id) ? `${clean.id}-${list.length}` : clean.id
+  save([...list, { ...clean, id }])
+  return { ok: true, id }
+}
+export fn importConf(text: string, name: string): { ok: true; id: string } | { ok: false; error: string } {
+  const parsed = parseConf(text, name)
+  return parsed.ok ? addProfile(parsed.profile) : parsed
+}
+export fn updateProfile(id: string, change: { name?: string; killSwitch?: boolean; autoConnect?: AutoConnect }) {
+  save(vpn.get().profiles.map(p => p.id == id ? {
+    ...p,
+    name: change.name != undefined ? cleanName(change.name) or p.name : p.name,
+    killSwitch: change.killSwitch ?? p.killSwitch,
+    autoConnect: change.autoConnect != undefined and AUTO.includes(change.autoConnect) ? change.autoConnect : p.autoConnect,
+  } : p))
+}
+export async fn removeProfile(id: string) {
+  if vpn.get().status.profileId == id and vpn.get().status.state != 'off' { await disconnect() }
+  save(vpn.get().profiles.filter(p => p.id != id))
+}
+
+export async fn connect(id: string): Promise<void> {
+  const host = platform().vpn
+  const profile = vpn.get().profiles.find(p => p.id == id)
+  if not host or not profile { return }
+  setStatus({ state: 'connecting', profileId: id, since: null, message: null })
+  try {
+    await host.connect(id, toConf(profile), { killSwitch: profile.killSwitch })
+  } catch {
+    // The reason may mention the config, so only a fixed sentence is kept.
+    setStatus({ state: 'error', profileId: id, since: null, message: 'The VPN could not start. Check the server address and that the server is running.' })
+  }
+}
+export async fn disconnect(): Promise<void> {
+  const host = platform().vpn
+  if not host { return }
+  try { await host.disconnect() } catch { setStatus({ ...vpn.get().status, state: 'error', message: 'The VPN could not be turned off. Try again.' }) }
+}
+/** Ask the host where the tunnel is, and keep listening. Returns a function that stops listening. */
+export fn watchVpn(): () => void {
+  const host = platform().vpn
+  if not host { return () => undefined }
+  const asked = statusVersion
+  host.status().then(s => {
+    if statusVersion == asked { setStatus(s) }
+  }).catch(() => undefined)
+  return host.onStatus(setStatus)
+}

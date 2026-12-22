@@ -1,0 +1,285 @@
+import { storageFor } from './storage'
+import { NIGHT_BACKEND_URL } from './nightBackend'
+import { device } from './device'
+
+# The Veynor app shop: free apps that developers wrote in Vey, checked for leaked keys and data, and approved by hand. Tapping Get
+# downloads the app's code onto this device (so it works offline); it runs in a locked frame with no network of its own and reaches
+# the camera, internet and storage only through the device's usual allow prompt. An update is downloaded as a new version, which
+# the server only offers after it passed the same check and approval again.
+export const SHOP_API = `${NIGHT_BACKEND_URL}/api/probro`
+export const MAX_INSTALLED = 8
+export const MAX_CODE_BYTES = 1_500_000
+export const MAX_STORE_KEYS = 50
+export const MAX_STORE_VALUE = 10_000
+export const MAX_FETCH_BYTES = 200_000
+export const RUNTIME = 'vey/runtime'
+export type ShopPermission = 'camera' | 'network' | 'storage'
+export const SHOP_PERMISSIONS: ShopPermission[] = ['camera', 'network', 'storage']
+export const SHOP_PERMISSION_TEXT: Record<ShopPermission, string> = { camera: 'use the camera', network: 'connect to the internet', storage: 'store data' }
+const SKU = /^VEY-[0-9A-HJKMNP-TV-Z]{10}$/
+const disk = storageFor('system.shop-apps')
+
+export interface ShopListing { sku: string; name: string; description: string; icon: string; version: number; uses: ShopPermission[]; developer: string; developerHandle: string | null; website: string | null; installs: number; up: number; down: number; shots: number }
+export const MAX_SHOTS = 3
+export const MAX_SHOT_CHARS = 60_000
+const HANDLE = /^[0-9a-hjkmnp-tv-z]{8}$/
+// An app's website is always a Probro-hosted address (name.probro.cc), never an address the developer typed.
+const WEBSITE = /^https:\/\/[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])\.probro\.cc\/?$/
+export interface ShopCode { sku: string; version: number; entry: string; modules: Record<string, string>; runtime: string }
+export interface InstalledShopApp extends ShopListing { entry: string; modules: Record<string, string>; runtime: string }
+
+export fn isSku(value: unknown): value is string { return typeof value == 'string' and SKU.test(value) }
+export fn shopAppId(sku: string): string { return `shop-${sku}` }
+export fn skuOfAppId(id: string): string | null { return id.startsWith('shop-') and isSku(id.slice(5)) ? id.slice(5) : null }
+fn text(value: unknown, max: number): string { return typeof value == 'string' ? value.trim().slice(0, max) : '' }
+
+/** A listing from the server, trimmed and checked, or null. Anything odd is dropped rather than shown. */
+export fn validateListing(value: unknown): ShopListing | null {
+  if not value or typeof value != 'object' { return null }
+  const v = value as Record<string, unknown>
+  const name = text(v.name, 40)
+  const description = text(v.description, 180)
+  if not isSku(v.sku) or not name or not description or not Number.isSafeInteger(v.version) or (v.version as number) < 1 { return null }
+  const uses = Array.isArray(v.uses) ? SHOP_PERMISSIONS.filter(p => (v.uses as unknown[]).includes(p)) : []
+  const count = (n: unknown) => Number.isSafeInteger(n) and (n as number) >= 0 ? n as number : 0
+  const handle = typeof v.developer_handle == 'string' and HANDLE.test(v.developer_handle) ? v.developer_handle : null
+  return { sku: v.sku, name, description, icon: text(v.icon, 8) or '◉', version: v.version as number, uses, developer: text(v.developer, 60) or 'A Veynor developer', developerHandle: handle, website: typeof v.website == 'string' and WEBSITE.test(v.website) ? v.website : null, installs: count(v.installs), up: count(v.up), down: count(v.down), shots: Math.min(count(v.shots), MAX_SHOTS) }
+}
+/** Downloaded code, or null. Every module must be named veyfile:something and be text; the runtime must be text; the size is capped. */
+export fn validateCode(value: unknown, sku: string): ShopCode | null {
+  if not value or typeof value != 'object' { return null }
+  const v = value as Record<string, unknown>
+  if v.sku != sku or not Number.isSafeInteger(v.version) or typeof v.entry != 'string' or typeof v.runtime != 'string' or not v.modules or typeof v.modules != 'object' { return null }
+  const modules: Record<string, string> = {}
+  let bytes = v.runtime.length
+  for [name, code] in Object.entries(v.modules as Record<string, unknown>) {
+    if not /^veyfile:[A-Za-z0-9_-]{1,36}$/.test(name) or typeof code != 'string' { return null }
+    bytes += code.length
+    modules[name] = code
+  }
+  if bytes > MAX_CODE_BYTES or not Object.hasOwn(modules, v.entry) { return null }
+  return { sku, version: v.version as number, entry: v.entry, modules, runtime: v.runtime }
+}
+
+async fn getJson(path: string, fresh = false): Promise<any> {
+  // The shop lets a list be reused for a minute. After you install or vote, ask again so the counts you see are current.
+  const response = await fetch(`${SHOP_API}${path}`, { signal: AbortSignal.timeout(20_000), credentials: 'omit', referrerPolicy: 'no-referrer', cache: fresh ? 'reload' : 'default' })
+  if not response.ok { throw new Error(response.status == 404 ? 'That app is not in the shop any more.' : 'The shop is not reachable right now. Try again later.') }
+  return response.json()
+}
+export async fn fetchShop(fresh = false): Promise<ShopListing[]> {
+  const body = await getJson('/shop', fresh)
+  return Array.isArray(body?.apps) ? body.apps.map(validateListing).filter((a: ShopListing | null): a is ShopListing => !!a) : []
+}
+/** Up to three small JPEG pictures from the server, and nothing else: anything that is not exactly that is dropped. */
+export fn validShots(value: unknown): string[] {
+  if not Array.isArray(value) { return [] }
+  return value.filter((s): s is string => typeof s == 'string' and s.startsWith('data:image/jpeg;base64,') and s.length <= MAX_SHOT_CHARS and /^[A-Za-z0-9+/]+={0,2}$/.test(s.slice(23))).slice(0, MAX_SHOTS)
+}
+export interface ShopDetail { listing: ShopListing; shots: string[] }
+export async fn fetchDetail(sku: string): Promise<ShopDetail> {
+  const body = await getJson(`/shop/${sku}`)
+  const listing = validateListing(body?.app)
+  if not listing { throw new Error('That app is not in the shop any more.') }
+  return { listing, shots: validShots(body.app.screenshots) }
+}
+export interface DeveloperPage { name: string; bio: string; apps: ShopListing[] }
+export async fn fetchDeveloper(handle: string): Promise<DeveloperPage> {
+  if not HANDLE.test(handle) { throw new Error('That developer was not found.') }
+  const body = await getJson(`/shop/developers/${handle}`)
+  return { name: text(body?.developer?.name, 40) or 'A Veynor developer', bio: text(body?.developer?.bio, 200), apps: Array.isArray(body?.apps) ? body.apps.map(validateListing).filter((a: ShopListing | null): a is ShopListing => !!a) : [] }
+}
+/** The apps whose name or description contains every word typed. Empty search: everything, in the shop's own order. */
+export fn searchListings<T extends { name: string; description: string }>(list: T[], query: string): T[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if words.length == 0 { return list }
+  return list.filter(item => { const hay = `${item.name} ${item.description}`.toLowerCase(); return words.every(w => hay.includes(w)) })
+}
+async fn postJson(path: string, body: unknown): Promise<any> {
+  const response = await fetch(`${SHOP_API}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000), credentials: 'omit', referrerPolicy: 'no-referrer' })
+  const value = await response.json().catch(() => ({}))
+  if not response.ok { throw new Error(typeof value.error == 'string' ? value.error : 'That did not work. Try again later.') }
+  return value
+}
+/** Tells the shop this device installed the app (counted once; only a hash of the device id is kept). Best effort. */
+export async fn reportInstall(sku: string): Promise<void> { try { await postJson(`/shop/${sku}/install`, { device: device.get().id }) } catch {} }
+export type Thumb = -1 | 0 | 1
+export type ReportReason = 'harmful' | 'scam' | 'broken' | 'copy' | 'other'
+export const REPORT_REASONS: { id: ReportReason; label: string }[] = [
+  { id: 'harmful', label: 'It is harmful or not safe for kids' },
+  { id: 'scam', label: 'It is a scam or asks for money' },
+  { id: 'broken', label: 'It does not work' },
+  { id: 'copy', label: 'It copies someone else’s app' },
+  { id: 'other', label: 'Something else' },
+]
+/** Tells the shop's reviewer about a problem with an app you installed. One report per app and device, a reason from the list, no writing. */
+export async fn sendReport(sku: string, reason: ReportReason): Promise<boolean> {
+  if not REPORT_REASONS.some(r => r.id == reason) { return false }
+  try { await postJson(`/shop/${sku}/report`, { device: device.get().id, reason }); return true } catch { return false }
+}
+const prefs = storageFor('system.shop-apps')
+export fn myThumbs(): Record<string, Thumb> {
+  const raw = prefs.get<unknown>('thumbs', {})
+  const out: Record<string, Thumb> = {}
+  if raw and typeof raw == 'object' and not Array.isArray(raw) { for [sku, vote] in Object.entries(raw as Record<string, unknown>) { if isSku(sku) and (vote == 1 or vote == -1) { out[sku] = vote as Thumb } } }
+  return out
+}
+/** One thumb per app and device. Pressing the same thumb again takes it back. Returns the thumb now in force, or null if the shop refused. */
+export async fn sendThumb(sku: string, vote: Thumb): Promise<Thumb | null> {
+  const now = myThumbs()
+  const next: Thumb = now[sku] == vote ? 0 : vote
+  try {
+    await postJson(`/shop/${sku}/vote`, { device: device.get().id, vote: next })
+    const stored = { ...now }
+    if next == 0 { delete stored[sku] } else { stored[sku] = next }
+    prefs.set('thumbs', stored)
+    return next
+  } catch { return null }
+}
+// ── Apps taken down from the shop. A device asks the shop which of its installed apps are still listed, and stops running the ones that
+// are gone. A failed or offline check changes nothing, so no app is ever stopped by a network problem.
+const CHECK_EVERY_MS = 6 * 60 * 60 * 1000
+export fn goneSkus(): string[] {
+  const raw = prefs.get<unknown>('gone', [])
+  return Array.isArray(raw) ? raw.filter((s): s is string => isSku(s)) : []
+}
+export fn isGone(sku: string): boolean { return goneSkus().includes(sku) }
+export fn shouldCheckStatus(now: number, last: unknown): boolean { return typeof last != 'number' or not Number.isFinite(last) or last > now or now - last >= CHECK_EVERY_MS }
+/** The new list of gone apps, from what the shop said. Only 'gone' adds an app, only 'live' clears it, anything else leaves it alone. */
+export fn applyStatus(gone: string[], status: unknown): string[] {
+  if not status or typeof status != 'object' { return gone }
+  const next = new Set(gone)
+  for [sku, state] in Object.entries(status as Record<string, unknown>) {
+    if not isSku(sku) { continue }
+    if state == 'gone' { next.add(sku) } else if state == 'live' { next.delete(sku) }
+  }
+  return [...next]
+}
+/** Asks the shop about the apps on this device. Returns the apps that are newly gone (so the caller can say so). */
+export async fn checkShopStatus(force = false): Promise<string[]> {
+  const installed = readInstalled().map(a => a.sku)
+  if installed.length == 0 or (typeof navigator != 'undefined' and navigator.onLine == false) { return [] }
+  if not force and not shouldCheckStatus(Date.now(), prefs.get<unknown>('checked', null)) { return [] }
+  try {
+    const body = await getJson(`/shop/status?skus=${installed.join(',')}`, true)
+    const before = goneSkus()
+    const after = applyStatus(before, body?.status).filter(s => installed.includes(s))
+    prefs.set('gone', after); prefs.set('checked', Date.now())
+    return after.filter(s => not before.includes(s))
+  } catch { return [] }
+}
+export async fn fetchCode(sku: string): Promise<ShopCode> {
+  const code = validateCode(await getJson(`/shop/${sku}/code`), sku)
+  if not code { throw new Error('The download was not a valid app, so nothing was installed.') }
+  return code
+}
+
+fn readInstalled(): InstalledShopApp[] {
+  const raw = disk.get<unknown>('apps', [])
+  if not Array.isArray(raw) { return [] }
+  const out: InstalledShopApp[] = []
+  for item in raw {
+    const listing = validateListing(item)
+    const code = listing ? validateCode({ ...(item as object), sku: listing.sku }, listing.sku) : null
+    if listing and code { out.push({ ...listing, entry: code.entry, modules: code.modules, runtime: code.runtime }) }
+  }
+  return out.slice(0, MAX_INSTALLED)
+}
+export fn installedShopApps(): InstalledShopApp[] { return readInstalled() }
+export fn installedShopApp(sku: string): InstalledShopApp | undefined { return readInstalled().find(a => a.sku == sku) }
+/** Stores the app. Fails honestly when the device has no room, instead of pretending it worked. */
+export fn installShopApp(listing: ShopListing, code: ShopCode): { ok: boolean; reason?: string } {
+  const current = readInstalled().filter(a => a.sku != listing.sku)
+  const known = readInstalled().some(a => a.sku == listing.sku)
+  if not known and current.length >= MAX_INSTALLED { return { ok: false, reason: `You can keep up to ${MAX_INSTALLED} shop apps. Remove one first.` } }
+  const entry: InstalledShopApp = { ...listing, version: code.version, entry: code.entry, modules: code.modules, runtime: code.runtime }
+  disk.set('apps', [...current, entry])
+  const saved = readInstalled().find(a => a.sku == listing.sku)
+  if not saved or saved.version != code.version { return { ok: false, reason: 'This device does not have room to keep the app. Free some space and try again.' } }
+  return { ok: true }
+}
+export fn uninstallShopApp(sku: string): boolean {
+  const current = readInstalled()
+  if not current.some(a => a.sku == sku) { return false }
+  disk.set('apps', current.filter(a => a.sku != sku))
+  return true
+}
+/** Which installed apps have a newer approved version in the shop. */
+export fn updatesFor(installed: { sku: string; version: number }[], shop: { sku: string; version: number }[]): string[] {
+  return installed.filter(a => shop.some(s => s.sku == a.sku and s.version > a.version)).map(a => a.sku)
+}
+/** Tint for an app's tile, from its SKU, so every app keeps the same colour. */
+export fn tintFor(sku: string): [string, string] {
+  let h = 0
+  for ch in sku { h = (h * 31 + ch.charCodeAt(0)) % 360 }
+  const hex = (hue: number, light: number) => {
+    const a = 0.55 * Math.min(light, 1 - light)
+    const f = (n: number) => { const k = (n + hue / 30) % 12; return Math.round(255 * (light - a * Math.max(Math.min(k - 3, 9 - k, 1), -1))).toString(16).padStart(2, '0') }
+    return `#${f(0)}${f(8)}${f(4)}`
+  }
+  return [hex(h, 0.62), hex((h + 40) % 360, 0.42)]
+}
+
+# ── Running an app: the rules between its locked frame and the device. ──
+export type BridgeMessage =
+  | { type: 'ready' }
+  | { type: 'log'; level: 'log' | 'warn' | 'error'; text: string }
+  | { type: 'error'; text: string }
+  | { type: 'call'; id: number; kind: string; arg: unknown }
+  | { type: 'screenshot'; image?: string; error?: string }
+export const MAX_FRAME_CHARS = 80_000
+export const CALLS: Record<string, ShopPermission> = { 'camera.snapshot': 'camera', 'network.fetch': 'network', 'storage.get': 'storage', 'storage.set': 'storage' }
+export fn permissionFor(kind: unknown): ShopPermission | null { return typeof kind == 'string' and Object.hasOwn(CALLS, kind) ? CALLS[kind] : null }
+export fn readBridgeMessage(data: unknown): BridgeMessage | null {
+  const m = data as Record<string, unknown> | null
+  if not m or typeof m != 'object' { return null }
+  if m.type == 'ready' { return { type: 'ready' } }
+  if (m.type == 'log' or m.type == 'error') and typeof m.text == 'string' {
+    const t = m.text.slice(0, 2000)
+    return m.type == 'error' ? { type: 'error', text: t } : { type: 'log', level: m.level == 'warn' or m.level == 'error' ? m.level : 'log', text: t }
+  }
+  // A picture of what the app drew, taken inside the frame when the device asked for it. Only a small JPEG gets through.
+  if m.type == 'screenshot' {
+    const image = m.image
+    if typeof image == 'string' and image.startsWith('data:image/jpeg;base64,') and image.length <= MAX_FRAME_CHARS and /^[A-Za-z0-9+/]+={0,2}$/.test(image.slice(23)) { return { type: 'screenshot', image } }
+    return { type: 'screenshot', error: 'No picture.' }
+  }
+  if m.type == 'call' and Number.isSafeInteger(m.id) and typeof m.kind == 'string' and m.kind.length <= 40 { return { type: 'call', id: m.id as number, kind: m.kind, arg: m.arg } }
+  return null
+}
+fn base64(textValue: string): string {
+  const bytes = new TextEncoder().encode(textValue)
+  let binary = ''
+  for i in 0..bytes.length { binary += String.fromCharCode(bytes[i]) }
+  return btoa(binary)
+}
+/** The module map the frame loads: data addresses, so the frame needs no network to start. */
+export fn importMap(code: { modules: Record<string, string>; runtime: string }): Record<string, string> {
+  const map: Record<string, string> = { [RUNTIME]: `data:text/javascript;base64,${base64(code.runtime)}` }
+  for [name, source] in Object.entries(code.modules) { map[name] = `data:text/javascript;base64,${base64(source)}` }
+  return map
+}
+/** An address a shop app may fetch through the device: public https only, no logins, no localhost or home-network addresses. */
+export fn safeFetchUrl(value: unknown): string | null {
+  if typeof value != 'string' or value.length > 2048 { return null }
+  try {
+    const url = new URL(value.trim())
+    if url.protocol != 'https:' or url.username or url.password { return null }
+    const host = url.hostname.toLowerCase()
+    if not host or host.startsWith('[') or host.indexOf('.') < 0 or host == 'localhost' { return null }
+    for suffix in ['.localhost', '.local', '.internal', '.test', '.invalid', '.example'] { if host.endsWith(suffix) { return null } }
+    const parts = host.split('.').map(Number)
+    if parts.length == 4 and parts.every(p => Number.isInteger(p) and p >= 0 and p <= 255) {
+      const [a, b] = parts
+      if a == 10 or a == 127 or a == 0 or a >= 224 or (a == 169 and b == 254) or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168) or (a == 100 and b >= 64 and b <= 127) { return null }
+    }
+    return url.toString()
+  } catch { return null }
+}
+export fn storageArgs(kind: string, arg: unknown): { key: string; value?: string } | null {
+  const pair = kind == 'storage.set' ? arg : [arg]
+  if not Array.isArray(pair) or typeof pair[0] != 'string' or pair[0].length < 1 or pair[0].length > 80 { return null }
+  if kind == 'storage.get' { return { key: pair[0] } }
+  const value = typeof pair[1] == 'string' ? pair[1] : JSON.stringify(pair[1] ?? null)
+  return typeof value == 'string' and value.length <= MAX_STORE_VALUE ? { key: pair[0], value } : null
+}

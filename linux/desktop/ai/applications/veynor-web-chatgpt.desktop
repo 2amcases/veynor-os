@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ChatGPT (Web)
+Comment=Open the official ChatGPT site in its own Chrome window
+Exec=/usr/local/bin/veynor-web-app chatgpt
+TryExec=google-chrome-stable
+Icon=web-browser
+Terminal=false
+Categories=Network;
+Keywords=AI;Chat;

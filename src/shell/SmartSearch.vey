@@ -1,0 +1,128 @@
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { getNativeSearchDocuments, openNative } from '../kernel/linuxApps'
+import { commands, getRegisteredApps, system } from '../kernel/system'
+import { secureStorageFor, vaultOpen } from '../kernel/vault'
+import { filesStore } from '../kernel/files'
+import { hasLinuxDesktop } from './LinuxWorkspace'
+import { pagesStore } from '../kernel/pagesStore'
+import { flatNotes } from '../kernel/pagesCompat'
+import { buildSearchCatalog } from '../kernel/searchCatalog'
+import { Icon, hasIcon } from './icons'
+import { SEARCH_FILTERS, searchDocuments, type SearchFilter, type SearchResult } from '../kernel/search'
+fn readCatalog() {
+  const unlocked = not system.get().locked
+  const privateContentAvailable = unlocked and vaultOpen()
+  return [...buildSearchCatalog({
+    unlocked,
+    apps: getRegisteredApps().map(app => hasLinuxDesktop and app.id == 'gesture-lab' ? { ...app, name: 'Gesture Control', desktopSetting: true } : app),
+    notes: privateContentAvailable ? flatNotes(pagesStore.get().pages) : [],
+    entries: privateContentAvailable ? secureStorageFor('journal').get('entries', []) : [],
+    tasks: privateContentAvailable ? secureStorageFor('todo').get('items', []) : [],
+    reminders: privateContentAvailable ? secureStorageFor('reminders').get('items', []) : [],
+    files: privateContentAvailable ? filesStore.get().files.map(({ id, file }) => ({ id, name: file.name, type: file.type, size: file.size, modified: file.lastModified, path: file.webkitRelativePath })) : [],
+  }), ...(unlocked ? getNativeSearchDocuments() : [])]
+}
+export default fn SmartSearch() {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<SearchFilter>('all')
+  const [catalog, setCatalog] = useState(readCatalog)
+  const [selected, setSelected] = useState(0)
+  const deferredQuery = useDeferredValue(query)
+  const results = useMemo(() => searchDocuments(catalog, deferredQuery, filter), [catalog, deferredQuery, filter])
+  const active = Math.min(selected, results.length - 1)
+  const close = () => commands.toggleSearch(false)
+  const open = (result: SearchResult) => {
+    if system.get().locked {
+      return
+    }
+    close()
+    if openNative(result.appId) {
+      return
+    }
+    commands.openApp(result.appId, result.targetId or result.targetTool ? { id: result.targetId ?? '', tool: result.targetTool } : undefined)
+  }
+  useEffect(() => {
+    const element = dialog.current!
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    element.showModal()
+    input.current?.focus()
+    let nextFrame = 0
+    const firstFrame = requestAnimationFrame(() => {
+      nextFrame = requestAnimationFrame(() => {
+        if element.isConnected and element.open { window.dispatchEvent(new Event('veynor-search-visible')) }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(firstFrame)
+      cancelAnimationFrame(nextFrame)
+      element.close()
+      if previous?.isConnected {
+        previous.focus()
+      }
+    }
+  }, [])
+  useEffect(() => {
+    # Read the current vault cache while open, including edits made in a
+    # desktop window. The index disappears when this dialog unmounts.
+    const timer = setInterval(() => setCatalog(readCatalog()), 1500)
+    const refresh = () => setCatalog(readCatalog())
+    const unsubscribeFiles = filesStore.subscribe(refresh)
+    const unsubscribePages = pagesStore.subscribe(refresh)
+    return () => {
+      clearInterval(timer)
+      unsubscribeFiles()
+      unsubscribePages()
+    }
+  }, [])
+  useEffect(() => {
+    dialog.current?.querySelector(`[data-result-index="${active}"]`)?.scrollIntoView({ block: 'nearest' })
+  }, [active])
+  return <dialog ref={dialog} className="smart-search" aria-labelledby="smart-search-title" onCancel={event => {
+    event.preventDefault()
+    close()
+  }} onClick={event => {
+    if event.target == event.currentTarget {
+      close()
+    }
+  }}><div className="search-surface">
+    <div className="search-heading"><div><h2 id="smart-search-title">Smart Search</h2><p>Find it. Open it. Keep moving.</p></div><button className="search-close" aria-label="Close search" onClick={close}><Icon name="close" size={16} weight={2.25} /></button></div>
+    <div className="search-input-wrap">
+      <span aria-hidden="true"><Icon name="search" size={20} weight={2} /></span>
+      <input ref={input} className="search-input" type="search" placeholder="Apps, settings, or something you wrote…" aria-label="Search VeynorOS" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="smart-search-results" aria-activedescendant={active >= 0 ? `search-result-${active}` : undefined} autoComplete="off" spellCheck={false} maxLength={160} value={query} onChange={event => {
+        setQuery(event.target.value)
+        setSelected(0)
+      }} onKeyDown={event => {
+        if event.nativeEvent.isComposing {
+          return
+        }
+        if event.key == 'ArrowDown' or event.key == 'ArrowUp' {
+          event.preventDefault()
+          setSelected(Math.max(0, Math.min(results.length - 1, active + (event.key == 'ArrowDown' ? 1 : -1))))
+        } elif event.key == 'Enter' and results[active] {
+          event.preventDefault()
+          open(results[active])
+        }
+      }} />
+    </div>
+    <div className="search-filters" aria-label="Search categories">{SEARCH_FILTERS.map(item => <button key={item.id} className={filter == item.id ? 'search-filter active' : 'search-filter'} aria-pressed={filter == item.id} onClick={() => {
+      setFilter(item.id)
+      setSelected(0)
+    }}>{item.label}</button>)}</div>
+    <div className="search-result-heading"><span aria-live="polite">{not query.trim() and filter == 'all' ? 'Quick launch' : results.length == 40 ? 'Top 40 matches' : `${results.length} result${results.length == 1 ? '' : 's'}`}</span><span>Local &amp; private</span></div>
+    <div className="search-results" id="smart-search-results" role="listbox" aria-label="Search results">{results.map((result, index) => <button key={result.id} id={`search-result-${index}`} data-result-index={index} role="option" aria-selected={index == active} tabIndex={index == active ? 0 : -1} className={`search-result${index == active ? ' selected' : ''}`} onFocus={() => setSelected(index)} onClick={() => open(result)}>
+      <span className={`search-result-icon search-icon-${result.category}`} aria-hidden="true">{resultIcon(result)}</span>
+      <span className="search-result-copy"><strong>{result.title}</strong><span>{result.subtitle}</span>{result.preview and <span className="search-preview">{result.preview}</span>}</span>
+      <span className="search-result-arrow" aria-hidden="true"><Icon name="arrow-up-right" size={16} /></span>
+    </button>)}</div>
+    {not results.length and <div className="search-empty"><span aria-hidden="true"><Icon name="search" size={40} weight={1.5} /></span><strong>{query.trim() ? 'Nothing found yet' : `No ${SEARCH_FILTERS.find(item => item.id == filter)?.label.toLowerCase()} yet`}</strong><p>Try a shorter word or a different category.{filter == 'files' and ' Import files in Files to search their names.'}</p></div>}
+    <footer className="search-footer"><span>↑ ↓ to select · Enter to open · Esc to close</span><kbd>⌘ / Ctrl K</kbd></footer>
+  </div></dialog>
+}
+
+# Apps show their own icon, everything else the icon of what it is.
+fn resultIcon(result: SearchResult) {
+  const name = result.category == 'apps' ? result.appId : result.category == 'tasks' ? 'todo' : result.category == 'files' ? (result.icon == '▧' ? 'photo' : result.icon == '▷' ? 'video' : 'file') : result.category
+  return hasIcon(name) ? <Icon name={name} size={20} /> : result.icon
+}

@@ -1,0 +1,137 @@
+import { hasPermission, requestPermission } from './system'
+
+# Translation for every app. On-device first (Chrome's built-in Translator,
+# free and private), then the free MyMemory service as a fallback. The
+# fallback sends text over the internet, so the calling app must hold the
+# 'network' permission, which the user grants once.
+export interface Lang { code: string; name: string; locale: string }
+export const LANGUAGES: Lang[] = [{ code: 'en', name: 'English', locale: 'en-US' }, { code: 'es', name: 'Spanish', locale: 'es-ES' }, { code: 'fr', name: 'French', locale: 'fr-FR' }, { code: 'de', name: 'German', locale: 'de-DE' }, { code: 'it', name: 'Italian', locale: 'it-IT' }, { code: 'pt', name: 'Portuguese', locale: 'pt-BR' }, { code: 'nl', name: 'Dutch', locale: 'nl-NL' }, { code: 'ru', name: 'Russian', locale: 'ru-RU' }, { code: 'uk', name: 'Ukrainian', locale: 'uk-UA' }, { code: 'pl', name: 'Polish', locale: 'pl-PL' }, { code: 'tr', name: 'Turkish', locale: 'tr-TR' }, { code: 'ar', name: 'Arabic', locale: 'ar-SA' }, { code: 'hi', name: 'Hindi', locale: 'hi-IN' }, { code: 'zh', name: 'Chinese', locale: 'zh-CN' }, { code: 'ja', name: 'Japanese', locale: 'ja-JP' }, { code: 'ko', name: 'Korean', locale: 'ko-KR' }, { code: 'vi', name: 'Vietnamese', locale: 'vi-VN' }, { code: 'tl', name: 'Filipino', locale: 'fil-PH' }, { code: 'id', name: 'Indonesian', locale: 'id-ID' }, { code: 'sw', name: 'Swahili', locale: 'sw-KE' }]
+export const langName = (code: string) => LANGUAGES.find(l => l.code == code)?.name ?? code
+export const langLocale = (code: string) => LANGUAGES.find(l => l.code == code)?.locale ?? code
+export type Engine = 'device' | 'online' | 'none'
+export interface Translation { text: string; engine: Engine; detected?: string }
+interface TranslatorLike { translate(text: string): Promise<string> }
+interface TranslatorApi {
+  availability(o: { sourceLanguage: string; targetLanguage: string }): Promise<string>;
+  create(o: { sourceLanguage: string; targetLanguage: string }): Promise<TranslatorLike>;
+}
+interface DetectorApi { create(): Promise<{ detect(text: string): Promise<{ detectedLanguage: string; confidence: number }[]> }> }
+const g = globalThis as unknown as { Translator?: TranslatorApi; LanguageDetector?: DetectorApi }
+const deviceCache = new Map<string, Promise<TranslatorLike | null>>()
+fn deviceTranslator(from: string, to: string): Promise<TranslatorLike | null> {
+  const key = `${from}>${to}`
+  if not deviceCache.has(key) {
+    deviceCache.set(key, (async () => {
+      if not g.Translator {
+        return null
+      }
+      try {
+        if (await g.Translator.availability({ sourceLanguage: from, targetLanguage: to })) == 'unavailable' {
+          return null
+        }
+        return await g.Translator.create({ sourceLanguage: from, targetLanguage: to })
+      } catch {
+        deviceCache.delete(key)  # e.g. a model download needs a tap first; try again next time
+        return null
+      }
+    })())
+  }
+  return deviceCache.get(key)!
+}
+let detector: Promise<Awaited<ReturnType<DetectorApi['create']>> | null> | null = null
+/** On-device language detection, or null when the browser can't do it. */
+export async fn detectLanguage(text: string): Promise<string | null> {
+  if not g.LanguageDetector {
+    return null
+  }
+  detector ??= g.LanguageDetector.create().catch(() => null)
+  const d = await detector
+  const top = d ? (await d.detect(text))[0] : undefined
+  return top and top.confidence > 0.5 ? top.detectedLanguage.split('-')[0] : null
+}
+export const onDeviceAvailable = () => !!g.Translator
+const decodeEntities = (s: string) => new DOMParser().parseFromString(s, 'text/html').documentElement.textContent ?? s
+
+# MyMemory takes up to 500 bytes per request, so long text goes in sentence-sized pieces.
+fn chunks(text: string, max = 450): string[] {
+  const parts = text.match(/[^.!?。！？\n]+[.!?。！？]*\s*|\n+/g) ?? [text]
+  const out: string[] = []
+  let cur = ''
+  for p in parts {
+    if (cur + p).length > max and cur {
+      out.push(cur)
+      cur = ''
+    }
+    if p.length > max {
+      for (let i = 0; i < p.length; i += max) {
+        out.push(p.slice(i, i + max))
+      }
+      continue
+    }
+    cur += p
+  }
+  if cur {
+    out.push(cur)
+  }
+  return out
+}
+async fn onlineTranslate(text: string, from: string, to: string): Promise<Translation> {
+  let detected: string | undefined
+  const out: string[] = []
+  for piece in chunks(text) {
+    if not piece.trim() {
+      out.push(piece)
+      continue
+    }
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(piece)}&langpair=${from == 'auto' ? 'autodetect' : from}|${to}`
+    const res = await fetch(url)
+    if not res.ok {
+      throw new Error(`Translation service error (${res.status}).`)
+    }
+    const data = await res.json() as { responseStatus: number | string; responseDetails?: string; quotaFinished?: boolean; responseData?: { translatedText: string; detectedLanguage?: string } }
+    if data.quotaFinished {
+      throw new Error("Today's free online translation limit is used up. On-device translation still works where supported.")
+    }
+    if Number(data.responseStatus) != 200 or not data.responseData {
+      throw new Error(data.responseDetails or 'Translation failed.')
+    }
+    detected ??= data.responseData.detectedLanguage?.split('-')[0]
+    out.push(decodeEntities(data.responseData.translatedText) + (/\s$/.test(piece) ? ' ' : ''))
+  }
+  return { text: out.join('').trim(), engine: 'online', detected }
+}
+
+/** Translate text. `from` may be 'auto'. Throws with a plain-English message on failure. */
+export async fn translate(text: string, from: string, to: string, appId: string): Promise<Translation> {
+  const clean = text.trim()
+  if not clean {
+    return { text: '', engine: 'none' }
+  }
+  let source = from
+  let detected: string | undefined
+  if source == 'auto' {
+    const d = await detectLanguage(clean)
+    if d {
+      source = d
+      detected = d
+    }
+  }
+  if source == to {
+    return { text: clean, engine: 'none', detected }
+  }
+  if source != 'auto' {
+    const t = await deviceTranslator(source, to)
+    if t {
+      try {
+        return { text: await t.translate(clean), engine: 'device', detected }
+      } catch {
+      }
+    }
+  }
+  const allowed = hasPermission(appId, 'network') or (await requestPermission(appId, 'network'))
+  if not allowed {
+    throw new Error('On-device translation isn\'t available for this pair, and internet access was not allowed.')
+  }
+  const r = await onlineTranslate(clean, source, to)
+  return { ...r, detected: detected ?? r.detected }
+}

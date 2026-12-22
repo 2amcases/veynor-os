@@ -1,0 +1,64 @@
+import { useEffect, useRef, useState } from 'react'
+import { commands, getApp, system } from '../kernel/system'
+import { AppGlyph } from './icons'
+
+# #74 Quick tab closer. One place to see everything that's open and close it
+# in one tap: a single app, everything but this one, the minimized ones, or
+# all of them. Every bulk close can be undone from the toast.
+export fn QuickCloseList({ onDone }: { onDone?: () => void }) {
+  const windows = system.use(s => s.windows)
+  const focused = system.use(s => s.focused)
+  const minimized = windows.filter(w => w.minimized).length
+  const run = (fn: () => void) => {
+    fn()
+    onDone?.()
+  }
+  return (<div className="quick-close" role="group" aria-label="Quick close">
+    {not windows.length and <p className="muted small">Nothing is open.</p>}
+    <div className="quick-close-rows">{[...windows].sort((a, b) => b.z - a.z).map(w => {
+      const app = getApp(w.appId)
+      return app ? (<div className={`quick-close-row ${w.id == focused and not w.minimized ? 'active' : ''}`} key={w.id}>
+        <button className="quick-close-name" onClick={() => run(() => commands.focus(w.id))}><span className="volume-icon"><AppGlyph app={app} size={20} /></span>{app.name}{w.minimized ? <span className="muted small">· minimized</span> : null}</button>
+        <button className="close-x" aria-label={`Close ${app.name}`} onClick={() => commands.closeWindow(w.id)}>×</button>
+      </div>) : null
+    })}</div>
+    {!!windows.length and (<div className="quick-close-actions">
+      <button className="btn ghost" disabled={windows.length < 2 or not focused} onClick={() => run(() => commands.closeOthers())}>Close others</button>
+      <button className="btn ghost" disabled={not minimized} onClick={() => run(() => commands.closeMinimized())}>Close minimized{minimized ? ` (${minimized})` : ''}</button>
+      <button className="btn danger" onClick={() => run(() => commands.closeAll())}>Close all</button>
+    </div>)}
+    <p className="muted small quick-close-hint">Alt+W closes the app in front, Alt+Shift+W closes everything, Alt+M closes minimized apps. Undo from the toast.</p>
+  </div>)
+}
+
+/** Desktop: a tray button that opens the closer as a popover. */
+export fn QuickCloseButton() {
+  const [open, setOpen] = useState(false)
+  const count = system.use(s => s.windows.length)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if not open {
+      return
+    }
+    const away = (e: PointerEvent) => {
+      if not ref.current?.contains(e.target as Node) {
+        setOpen(false)
+      }
+    }
+    const esc = (e: KeyboardEvent) => {
+      if e.key == 'Escape' {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', away)
+    document.addEventListener('keydown', esc)
+    return () => {
+      document.removeEventListener('pointerdown', away)
+      document.removeEventListener('keydown', esc)
+    }
+  }, [open])
+  return (<div className="quick-close-anchor" ref={ref} onPointerDown={e => e.stopPropagation()}>
+    <button className={`menu-btn ${open ? 'active' : ''}`} aria-label="Quick close" aria-expanded={open} title="Quick close · Alt+Shift+W" onClick={() => setOpen(o => not o)}>⊠{count ? <span className="quick-close-count">{count}</span> : null}</button>
+    {open and <div className="quick-close-pop" role="dialog" aria-label="Quick close"><QuickCloseList onDone={() => setOpen(false)} /></div>}
+  </div>)
+}

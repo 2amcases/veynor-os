@@ -1,0 +1,14 @@
+:root { color-scheme: light; font: 15px/1.45 system-ui, sans-serif; color: #29352e; background: #f3f0e7; }
+body { margin: 0; }
+main { display: grid; gap: 0.8rem; padding: 1.25rem; }
+h1 { font-size: 1.3rem; }
+h1, p { margin: 0; }
+.status, .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem; }
+.status { font-weight: 650; }
+.status span { width: 0.65rem; height: 0.65rem; border-radius: 50%; background: #6a736b; flex-shrink: 0; }
+.status .on, .status .starting { background: #b12540; }
+button { color: white; background: #a4263c; border: 0; border-radius: 0.5rem; padding: 0.55rem 0.9rem; font: inherit; font-weight: 650; }
+button:disabled { opacity: 0.5; }
+button:focus-visible, input:focus-visible { outline: 2px solid #333c40; outline-offset: 3px; }
+.privacy { font-size: 0.84rem; }
+video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }

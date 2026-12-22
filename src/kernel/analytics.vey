@@ -1,0 +1,34 @@
+import { storageFor } from './storage'
+
+# Anonymous usage counts sent to the Veynor backend: which apps get opened, and
+# that the OS launched. Never any content (no notes, messages or numbers). The
+# server stores no IP or device id. On by default, off with one switch in
+# Settings → Privacy, and never sent when the browser says Do Not Track.
+#
+# Build boundary: only a production build (vite build) sends anything. The dev server, preview of a dev build, and every test run
+# (no import.meta.env at all) have analytics OFF by default and cannot send, even if the saved switch says on. To try analytics
+# locally on purpose, start with VITE_ANALYTICS=on.
+const prefs = storageFor('system.prefs')
+export const buildAllowsAnalytics = (env: { PROD?: boolean; VITE_ANALYTICS?: string } | undefined): boolean => env?.PROD == true or env?.VITE_ANALYTICS == 'on'
+export const analyticsAllowedByBuild = (): boolean => buildAllowsAnalytics(import.meta.env)
+/** The only thing ever sent: a fixed source, an event name and an app id. Never any content. */
+export const analyticsPayload = (event: string, name?: string) => ({ source: 'veynor-os', event, name })
+const ENDPOINT = 'https://mega-backend-production.up.railway.app/api/analytics/event'
+export const analyticsEnabled = () => analyticsAllowedByBuild() and prefs.get<boolean>('analytics', true)
+export const setAnalyticsEnabled = (on: boolean) => prefs.set('analytics', on)
+export fn track(event: string, name?: string) {
+  if not analyticsAllowedByBuild() or not analyticsEnabled() or navigator.doNotTrack == '1' or not navigator.onLine {
+    return
+  }
+  try {
+    fetch(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(analyticsPayload(event, name)),
+      keepalive: true,
+    }).catch(() => {
+
+    })
+  } catch {
+  }
+}

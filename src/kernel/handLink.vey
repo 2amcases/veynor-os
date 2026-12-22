@@ -1,0 +1,459 @@
+# Veynor Hand (bare-hand desktop control) as Veynor sees it: the Rust daemon `vhand` on Linux
+# reports its state about 15 times a second; Gesture Control shows it and sends commands back.
+# Pure parsing and drawing data, so it is testable.
+
+export interface HandSkeleton { side: 'Left' | 'Right'; pts: [number, number][] }
+export interface HandLinkStatus {
+  running: boolean;
+  linked: boolean;
+  macCamera?: MacCamera;
+  paused: boolean;
+  trackingState?: 'ready' | 'no-hand' | 'tracker-lost' | 'paused';
+  holdFeedback?: { kind: 'pause' | 'resume' | 'scroll'; percent: number };
+  feedbackSounds?: boolean;
+  inputHand?: 'left' | 'right' | 'auto';
+  oneHand?: boolean;
+  shortReach?: boolean;
+  calibrating: boolean;
+  fps: number;
+  macMs: number;
+  linuxMs: number;
+  message: string;
+  inputOwner?: 'keyboard' | 'pointer';
+  volumeGesture?: boolean;
+  relativePointer?: boolean;
+  windowSnapping?: boolean;
+  targetSnapping?: boolean;
+  snapTarget?: boolean;
+  engaged?: boolean;
+  waitingForOpenHand?: boolean;
+  cancelReason?: CancelReason;
+  run?: TestRun;
+  seen?: Record<string, number>;
+  threeFingerWorkspace?: boolean;
+  holoMode?: boolean;
+  momentumScroll?: boolean;
+  zoneScroll?: boolean;
+  bindings?: Partial<Record<BindKey, RemapAction>>;
+  appProfiles?: Record<string, Partial<Record<BindKey, RemapAction>>>;
+  focusedApp?: string;
+  profileApp?: string;
+  recentApps?: string[];
+  customAction?: BindAction;
+  learning?: boolean;
+  disabledGestures?: SwitchableGesture[];
+  mediaGestures?: boolean;
+  deskHand?: 'left' | 'right';
+  deskLeftCalibrated?: boolean;
+  deskRightCalibrated?: boolean;
+  calibration: [number, number, number, number];
+  sensitivity: number;
+  hands: HandSkeleton[];
+}
+
+export const HAND_OFF: HandLinkStatus = { running: false, linked: false, paused: true, calibrating: false, fps: 0, macMs: 0, linuxMs: 0, message: '', calibration: [0.2, 0.15, 0.8, 0.75], sensitivity: 0.55, hands: [] }
+
+# Bones between MediaPipe's 21 joints.
+export const BONES: [number, number][] = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]]
+export const HAND_COMMANDS = ['start', 'stop', 'pause', 'resume', 'calibrate', 'desk-left', 'desk-right', 'desk-cancel', 'volume-on', 'volume-off', 'media-on', 'media-off', 'relative-on', 'relative-off', 'snap-on', 'snap-off', 'target-snap-on', 'target-snap-off', 'undo-window', 'run-stop', 'run-save', 'camera-off', 'workspace-swipe-on', 'workspace-swipe-off', 'holo-on', 'holo-off', 'hand-left', 'hand-right', 'hand-auto', 'one-hand-on', 'one-hand-off', 'short-reach-on', 'short-reach-off', 'sounds-on', 'sounds-off', 'momentum-on', 'momentum-off', 'zone-on', 'zone-off', 'learn-cancel', 'custom-delete', 'skeleton'] as const
+
+# Why a gesture ended without its action. Same ids and words as vhand (gestures.rs cancel_words),
+# so the gesture bar and Gesture Control always say the same thing.
+export const CANCEL_WORDS = {
+  'moved-back': 'Canceled: you moved back',
+  'mouse': 'Canceled: mouse took over',
+  'keyboard': 'Canceled: keyboard took over',
+  'app-changed': 'Canceled: app changed',
+  'hand-changed': 'Canceled: hand changed',
+  'tracking-lost': 'Canceled: tracking lost',
+  'fist': 'Canceled: fist',
+  'paused': 'Canceled: paused',
+  'front-changed': 'Canceled: the front window changed',
+  'window-gone': 'Canceled: that window is gone',
+} as const
+export type CancelReason = keyof typeof CANCEL_WORDS
+const isCancelReason = (v: unknown): v is CancelReason => typeof v == 'string' and Object.hasOwn(CANCEL_WORDS, v)
+
+# One short state line, in the order that matters most: why something just stopped, what the
+# hand must do, who has control, then whether a gesture is underway. Null when nothing to say.
+# The Mac camera as vhand last heard it. Off after the idle pause, on screen lock and when vhand
+# quits; only Resume turns it back on.
+export const MAC_CAMERA_WORDS = {
+  'on': 'Mac camera on',
+  'off': 'Mac camera off. Press Resume to turn it on.',
+  'turning-off': 'Turning the Mac camera off',
+  'turning-on': 'Turning the Mac camera on',
+  'unknown': 'Mac camera state unknown. Check the Mac.',
+} as const
+export type MacCamera = keyof typeof MAC_CAMERA_WORDS
+fn isMacCamera(v: unknown): v is MacCamera {
+  return typeof v == 'string' and Object.hasOwn(MAC_CAMERA_WORDS, v)
+}
+
+export fn gestureStateLine(s: HandLinkStatus): string | null {
+  if not s.running { return null }
+  if s.cancelReason { return CANCEL_WORDS[s.cancelReason] }
+  if s.paused { return null }
+  if s.waitingForOpenHand { return 'Show an open hand' }
+  if s.trackingState == 'tracker-lost' { return 'Tracking lost' }
+  if s.inputOwner == 'pointer' { return 'Mouse has control' }
+  if s.inputOwner == 'keyboard' { return 'Keyboard has control' }
+  if s.engaged { return 'Engaged' }
+  return null
+}
+
+# Test runs for the release gates. vhand counts and times; you record hits and misses by hand,
+# because the recognizer cannot see its own misses. Counts and timings only, never pictures.
+export const TEST_GATES = [
+  { id: 'rest', label: 'Rest and type (10 min, nothing should happen)' },
+  { id: 'click', label: 'Pinch-click (20 attempts)' },
+  { id: 'search', label: 'Smart Search (20 attempts)' },
+  { id: 'switch', label: 'Window switch (20 attempts)' },
+  { id: 'minimize', label: 'Minimize (20 attempts)' },
+  { id: 'workspace', label: 'Workspace swipe (20 attempts)' },
+  { id: 'cancel', label: 'Cancel trials (move back, lose tracking, take over)' },
+  { id: 'free', label: 'Free use' },
+] as const
+export type TestGate = typeof TEST_GATES[number]['id']
+export const TEST_MARKS = ['hit', 'miss', 'wrong', 'duplicate'] as const
+export type TestMark = typeof TEST_MARKS[number]
+export interface Timing { n: number; p50: number | null; p95: number | null; max: number | null }
+export interface TestRun {
+  gate: TestGate;
+  running: boolean;
+  seconds: number;
+  actions: Record<string, number>;
+  cancels: Record<string, number>;
+  duplicates: number;
+  marks: Partial<Record<TestMark, number>>;
+  frameMs: Timing;
+  dispatchMs: Timing;
+  macMs: Timing;
+  searchOpenMs: Timing;
+  searchTimeouts: number;
+}
+export fn runStartCommand(gate: TestGate): string | null {
+  return TEST_GATES.some(g => g.id == gate) ? `run-start ${gate}` : null
+}
+export fn markCommand(mark: TestMark): string | null {
+  return TEST_MARKS.includes(mark) ? `mark ${mark}` : null
+}
+
+fn counts(raw: unknown): Record<string, number> {
+  if not raw or typeof raw != 'object' { return {} }
+  return Object.fromEntries(Object.entries(raw as Record<string, unknown>)
+    .filter(([k, v]) => /^[a-z-]{1,24}$/.test(k) and typeof v == 'number' and Number.isFinite(v) and v >= 0).slice(0, 32)) as Record<string, number>
+}
+fn timing(raw: unknown): Timing {
+  const r = (raw and typeof raw == 'object' ? raw : {}) as Record<string, unknown>
+  const opt = (v: unknown) => typeof v == 'number' and Number.isFinite(v) ? v : null
+  return { n: num(r.n), p50: opt(r.p50), p95: opt(r.p95), max: opt(r.max) }
+}
+fn parseRun(raw: unknown): TestRun | null {
+  if not raw or typeof raw != 'object' { return null }
+  const r = raw as Record<string, unknown>
+  const gate = TEST_GATES.find(g => g.id == r.gate)?.id
+  if not gate { return null }
+  return {
+    gate,
+    running: r.running == true,
+    seconds: num(r.seconds),
+    actions: counts(r.actions),
+    cancels: counts(r.cancels),
+    duplicates: num(r.duplicates),
+    marks: counts(r.marks) as Partial<Record<TestMark, number>>,
+    frameMs: timing(r.frameMs),
+    dispatchMs: timing(r.dispatchMs),
+    macMs: timing(r.macMs),
+    searchOpenMs: timing(r.searchOpenMs),
+    searchTimeouts: num(r.searchTimeouts),
+  }
+}
+
+# Does a finished run meet its gate? Accuracy runs need 19 hits in 20 or better with no wrong
+# or duplicate actions; the rest run needs zero actions. Null while there is too little to judge.
+export fn gateVerdict(run: TestRun): 'pass' | 'fail' | null {
+  const total = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + b, 0)
+  if run.gate == 'rest' {
+    if total(run.actions) > 0 { return 'fail' }
+    return run.seconds >= 600 ? 'pass' : null
+  }
+  if run.gate == 'cancel' or run.gate == 'free' { return null }
+  const hit = run.marks.hit ?? 0
+  const attempts = hit + (run.marks.miss ?? 0) + (run.marks.wrong ?? 0)
+  if (run.marks.wrong ?? 0) > 0 or (run.marks.duplicate ?? 0) > 0 or run.duplicates > 0 { return 'fail' }
+  if attempts < 20 { return null }
+  return hit / attempts >= 0.95 ? 'pass' : 'fail'
+}
+
+# Gestures that may be switched off one by one (pointer, fist pause and calibration always stay).
+# Labels say what each does, for the on/off list in Gesture Control.
+export const SWITCHABLE_GESTURES = [
+  { id: 'pinch', label: 'Pinch to click, drag and scroll' },
+  { id: 'search', label: 'Two-finger pinch: Smart Search and window gestures' },
+  { id: 'media', label: 'Raised-hand media gestures' },
+  { id: 'swipe', label: 'Thumb swipe to switch workspaces' },
+  { id: 'zoom', label: 'Two-hand pinch to zoom' },
+  { id: 'airtap', label: 'Air tap (Direct Touch)' },
+  { id: 'zonescroll', label: 'Zone scroll (when switched on below)' },
+  { id: 'custom', label: 'Your custom gesture' },
+] as const
+export type SwitchableGesture = typeof SWITCHABLE_GESTURES[number]['id']
+
+# Remapping: these system gestures may point at one of these actions (never a shell command).
+# The first three are the original keys, so saved assignments keep working.
+export const BIND_KEYS = [
+  { id: 'search', label: 'Two-finger quick pinch' },
+  { id: 'swipe-right', label: 'Thumb swipe right' },
+  { id: 'swipe-left', label: 'Thumb swipe left' },
+  { id: 'workspace-swipe-right', label: 'Three-finger swipe right' },
+  { id: 'workspace-swipe-left', label: 'Three-finger swipe left' },
+  { id: 'media-play-pause', label: 'Raised open palm (play / pause)' },
+  { id: 'media-next', label: 'Raised point, swipe right (next track)' },
+  { id: 'media-previous', label: 'Raised point, swipe left (previous track)' },
+  { id: 'zoom-in', label: 'Two-hand pinch apart' },
+  { id: 'zoom-out', label: 'Two-hand pinch together' },
+] as const
+export type BindKey = typeof BIND_KEYS[number]['id']
+export const BIND_ACTIONS = [
+  { id: 'default', label: 'Default' },
+  { id: 'nothing', label: 'Do nothing' },
+  { id: 'search', label: 'Smart Search' },
+  { id: 'workspace-next', label: 'Next workspace' },
+  { id: 'workspace-prev', label: 'Previous workspace' },
+  { id: 'show-desktop', label: 'Show desktop' },
+  { id: 'play-pause', label: 'Play / pause' },
+  { id: 'next-track', label: 'Next track' },
+  { id: 'previous-track', label: 'Previous track' },
+] as const
+export type BindAction = typeof BIND_ACTIONS[number]['id']
+# Everything a remapped gesture may do: the actions above plus zoom. Navigation and media only:
+# nothing deletes, sends, buys or confirms, so normal confirmations stay in place.
+export const REMAP_ACTIONS = [
+  ...BIND_ACTIONS,
+  { id: 'zoom-in', label: 'Zoom in' },
+  { id: 'zoom-out', label: 'Zoom out' },
+] as const
+export type RemapAction = typeof REMAP_ACTIONS[number]['id']
+const isBindKey = (v: unknown): v is BindKey => BIND_KEYS.some(k => k.id == v)
+const isBindAction = (v: unknown): v is BindAction => BIND_ACTIONS.some(a => a.id == v)
+
+# Two-hand zoom repeats while the hands move, so it may only zoom (either way) or do nothing.
+const ZOOM_ONLY = ['default', 'nothing', 'zoom-in', 'zoom-out']
+export fn remapActionsFor(key: BindKey): readonly { id: RemapAction; label: string }[] {
+  return key.startsWith('zoom-') ? REMAP_ACTIONS.filter(a => ZOOM_ONLY.includes(a.id)) : REMAP_ACTIONS
+}
+export fn isAllowedBinding(key: unknown, action: unknown): boolean {
+  return isBindKey(key) and remapActionsFor(key).some(a => a.id == action)
+}
+
+export fn bindCommand(key: BindKey, action: RemapAction): string | null {
+  return isAllowedBinding(key, action) ? `bind ${key} ${action}` : null
+}
+
+# Per-app profiles, by X11 WM_CLASS (never the window title). Lower case, 1 to 64 of a-z 0-9 . _ -
+export const MAX_APP_PROFILES = 32
+export fn appClass(raw: unknown): string | null {
+  if typeof raw != 'string' { return null }
+  const c = raw.trim().toLowerCase()
+  return /^[a-z0-9._-]{1,64}$/.test(c) ? c : null
+}
+# `global` removes the app's override so the global binding applies; `default` keeps the built-in.
+export type AppBindAction = RemapAction | 'global'
+export fn appBindCommand(app: string, key: BindKey, action: AppBindAction): string | null {
+  const c = appClass(app)
+  if not c or c != app { return null }
+  if action != 'global' and not isAllowedBinding(key, action) { return null }
+  if not isBindKey(key) { return null }
+  return `app-bind ${c} ${key} ${action}`
+}
+export fn appClearCommand(app: string): string | null {
+  const c = appClass(app)
+  return c and c == app ? `app-clear ${c}` : null
+}
+# What a gesture does in an app: its override, else the global binding, else the built-in.
+export fn effectiveBinding(s: HandLinkStatus, app: string | null, key: BindKey): RemapAction {
+  const own = app ? s.appProfiles?.[app]?.[key] : undefined
+  return own ?? s.bindings?.[key] ?? 'default'
+}
+# Apps to choose from: the focused app, recent apps and apps that already have a profile.
+export fn appChoices(s: HandLinkStatus): string[] {
+  const all = [...(s.focusedApp ? [s.focusedApp] : []), ...(s.recentApps ?? []), ...Object.keys(s.appProfiles ?? {})]
+  return all.filter((c, i) => all.indexOf(c) == i)
+}
+
+fn parseBindings(raw: unknown): Partial<Record<BindKey, RemapAction>> {
+  if not raw or typeof raw != 'object' { return {} }
+  return Object.fromEntries(Object.entries(raw as Record<string, unknown>).filter(([k, v]) => isAllowedBinding(k, v))) as Partial<Record<BindKey, RemapAction>>
+}
+fn parseAppProfiles(raw: unknown): Record<string, Partial<Record<BindKey, RemapAction>>> {
+  if not raw or typeof raw != 'object' { return {} }
+  const out: Record<string, Partial<Record<BindKey, RemapAction>>> = {}
+  for (const [app, profile] of Object.entries(raw as Record<string, unknown>).slice(0, MAX_APP_PROFILES)) {
+    const c = appClass(app)
+    if not c or c != app { continue }
+    const b = parseBindings(profile)
+    if Object.keys(b).length > 0 { out[c] = b }
+  }
+  return out
+}
+# Record a custom hand shape for an action (not Default or Do nothing).
+export fn learnCommand(action: BindAction): string | null {
+  return action == 'default' or action == 'nothing' ? null : `learn ${action}`
+}
+
+# The command that switches one gesture on or off.
+export fn gestureToggle(id: SwitchableGesture, on: boolean): string {
+  return `gesture ${id} ${on ? 'on' : 'off'}`
+}
+export type HandCommand = typeof HAND_COMMANDS[number]
+
+const num = (v: unknown, fallback = 0) => typeof v == 'number' and Number.isFinite(v) ? v : fallback
+
+# One status object from the host (already JSON-decoded). Anything malformed is dropped.
+export fn parseHandStatus(raw: unknown): HandLinkStatus {
+  if not raw or typeof raw != 'object' { return HAND_OFF }
+  const r = raw as Record<string, unknown>
+  const hands = (Array.isArray(r.hands) ? r.hands.slice(0, 8) : []).flatMap((h: unknown) => {
+    const hh = h as { side?: unknown; pts?: unknown }
+    if not hh or not Array.isArray(hh.pts) or hh.pts.length != 21 { return [] }
+    const pts = hh.pts.map((p: unknown) => Array.isArray(p) ? [num(p[0]), num(p[1])] as [number, number] : [0, 0] as [number, number])
+    return [{ side: hh.side == 'Left' ? 'Left' : 'Right', pts } as HandSkeleton]
+  }).slice(0, 2)
+  const cal = Array.isArray(r.calibration) and r.calibration.length == 4 ? r.calibration.map(v => num(v)) as [number, number, number, number] : HAND_OFF.calibration
+  const tracking = r.trackingState
+  const hold = r.holdFeedback as Record<string, unknown> | null
+  const kind = hold?.kind
+  const percent = num(hold?.percent, -1)
+  return {
+    running: r.running != false,
+    linked: r.linked == true,
+    ...(isMacCamera(r.macCamera) ? { macCamera: r.macCamera } : {}),
+    paused: r.paused != false,
+    ...(tracking == 'ready' or tracking == 'no-hand' or tracking == 'tracker-lost' or tracking == 'paused' ? { trackingState: tracking } : {}),
+    ...((kind == 'pause' or kind == 'resume' or kind == 'scroll') and percent >= 0 and percent <= 100 ? { holdFeedback: { kind, percent } } : {}),
+    ...(r.feedbackSounds == true ? { feedbackSounds: true } : {}),
+    ...(r.inputHand == 'left' or r.inputHand == 'right' or r.inputHand == 'auto' ? { inputHand: r.inputHand } : {}),
+    ...(r.oneHand == true ? { oneHand: true } : {}),
+    ...(r.shortReach == true ? { shortReach: true } : {}),
+    calibrating: r.calibrating == true,
+    fps: num(r.fps),
+    macMs: num(r.mac_ms),
+    linuxMs: num(r.vm_ms),
+    message: typeof r.message == 'string' ? r.message.slice(0, 160) : '',
+    ...(r.inputOwner == 'pointer' ? { inputOwner: 'pointer' as const }
+      : r.inputOwner == 'keyboard' or r.keyboardHasControl == true ? { inputOwner: 'keyboard' as const } : {}),
+    ...(r.deskHand == 'left' ? { deskHand: 'left' as const }
+      : r.deskHand == 'right' ? { deskHand: 'right' as const } : {}),
+    ...(r.deskLeftCalibrated == true ? { deskLeftCalibrated: true } : {}),
+    ...(r.deskRightCalibrated == true ? { deskRightCalibrated: true } : {}),
+    ...(r.volumeGesture == true ? { volumeGesture: true } : {}),
+    ...(r.relativePointer == true ? { relativePointer: true } : {}),
+    ...(r.windowSnapping == true ? { windowSnapping: true } : {}),
+    ...(r.targetSnapping == true ? { targetSnapping: true } : {}),
+    ...(r.engaged == true ? { engaged: true } : {}),
+    ...(r.waitingForOpenHand == true ? { waitingForOpenHand: true } : {}),
+    ...(isCancelReason(r.cancelReason) ? { cancelReason: r.cancelReason } : {}),
+    ...(parseRun(r.run) ? { run: parseRun(r.run) as TestRun } : {}),
+    seen: counts(r.seen),
+    ...(r.snapTarget == true ? { snapTarget: true } : {}),
+    ...(r.threeFingerWorkspace == true ? { threeFingerWorkspace: true } : {}),
+    ...(r.holoMode == true ? { holoMode: true } : {}),
+    ...(r.momentumScroll == true ? { momentumScroll: true } : {}),
+    ...(r.zoneScroll == true ? { zoneScroll: true } : {}),
+    ...(r.learning == true ? { learning: true } : {}),
+    ...(isBindAction(r.customAction) ? { customAction: r.customAction } : {}),
+    ...(r.bindings and typeof r.bindings == 'object' ? { bindings: parseBindings(r.bindings) } : {}),
+    ...(r.appProfiles and typeof r.appProfiles == 'object' ? { appProfiles: parseAppProfiles(r.appProfiles) } : {}),
+    ...(typeof r.focusedApp == 'string' and appClass(r.focusedApp) == r.focusedApp ? { focusedApp: r.focusedApp as string } : {}),
+    ...(typeof r.profileApp == 'string' and appClass(r.profileApp) == r.profileApp ? { profileApp: r.profileApp as string } : {}),
+    ...(Array.isArray(r.recentApps) ? { recentApps: r.recentApps.filter((a: unknown): a is string => appClass(a) == a).slice(0, 12) } : {}),
+    ...(Array.isArray(r.disabledGestures) ? { disabledGestures: r.disabledGestures.filter((g: unknown): g is SwitchableGesture => SWITCHABLE_GESTURES.some(s => s.id == g)) } : {}),
+    ...(r.mediaGestures == true ? { mediaGestures: true } : {}),
+    calibration: cal,
+    sensitivity: Math.min(1.25, Math.max(0.35, num(r.sensitivity, HAND_OFF.sensitivity))),
+    hands,
+  }
+}
+
+# Plain-words line for the panel.
+export fn describeHand(s: HandLinkStatus): string {
+  if not s.running { return 'Off. Start it here; then run the tracker on the Mac (bash mac/run-mac.sh).' }
+  if not s.trackingState and not s.linked { return 'Waiting for the Mac tracker… (bash mac/run-mac.sh on the Mac)' }
+  if s.deskHand { return s.message or 'Rest your wrist and open your hand.' }
+  if s.calibrating { return s.message or 'Calibrating: point at the top-left corner and pinch.' }
+  if s.paused { return 'Paused. Make a fist, or press Resume, to control the desktop.' }
+  if s.inputOwner == 'pointer' { return 'Mouse or trackpad has control. Relax your hand to resume gestures.' }
+  if s.inputOwner == 'keyboard' { return 'Keyboard has control. Relax your hand to resume gestures.' }
+  if s.trackingState == 'tracker-lost' or not s.linked { return 'Waiting for the Mac tracker… (bash mac/run-mac.sh on the Mac)' }
+  if s.trackingState == 'no-hand' {
+    if s.oneHand and (s.inputHand == 'left' or s.inputHand == 'right') {
+      return `Tracking on. Bring your ${s.inputHand} hand into view.`
+    }
+    return 'Tracking on. Bring your hand into view.'
+  }
+  return `Ready · Tracking at ${Math.round(s.fps)} fps · Mac ${Math.round(s.macMs)} ms · Linux ${s.linuxMs.toFixed(1)} ms`
+}
+
+# First-use lessons in Gesture Control: one hint at a time, each finished by actually doing it.
+# vhand reports how many times it has seen each kind of action since it started (`seen`); a
+# lesson is done when its count rises above where it was when the lesson was shown.
+export const LESSONS = [
+  { id: 'point', label: 'point', title: 'Point', text: 'Hold up your hand with your index finger out and move it. The pointer follows your fingertip.' },
+  { id: 'click', label: 'click', title: 'Pinch to click', text: 'Point at something, then tap your thumb and index finger together once.' },
+  { id: 'scroll', label: 'scroll', title: 'Pinch and hold to scroll', text: 'Over a page, pinch and hold still for a moment, then move up or down.' },
+  { id: 'window', label: 'window', title: 'Switch or minimize a window', text: 'Pinch your thumb with your index and middle fingers, then move left or right to switch windows, or down to minimize.' },
+  { id: 'workspace', label: 'workspace', title: 'Change workspace', text: 'Keep your wrist low and swipe sideways with three fingers out.' },
+] as const
+export type LessonId = typeof LESSONS[number]['id']
+# baseline: the current lesson's `seen` count when it was first shown.
+export interface LessonProgress {
+  done: LessonId[];
+  baseline: number | null;
+  finished: boolean;
+}
+export const LESSONS_START: LessonProgress = { done: [], baseline: null, finished: false }
+
+# Lessons that apply to the current settings: no pinch lessons with pinch gestures off, no window
+# lesson with two-finger gestures off, and the workspace lesson only with three-finger swipe on.
+export fn lessonsFor(s: HandLinkStatus): (typeof LESSONS)[number][] {
+  const off = s.disabledGestures ?? []
+  return LESSONS.filter(l =>
+    (l.id != 'click' and l.id != 'scroll' or not off.includes('pinch')) and
+    (l.id != 'window' or not off.includes('search')) and
+    (l.id != 'workspace' or s.threeFingerWorkspace == true))
+}
+
+export fn currentLesson(p: LessonProgress, s: HandLinkStatus): (typeof LESSONS)[number] | null {
+  if p.finished { return null }
+  return lessonsFor(s).find(l => not p.done.includes(l.id)) ?? null
+}
+
+# One status update: records the baseline, marks the lesson done once its count rises, and
+# finishes when nothing is left. Returns the same object when nothing changed.
+export fn advanceLessons(p: LessonProgress, s: HandLinkStatus): LessonProgress {
+  if p.finished or not s.running or not s.linked or s.paused { return p }
+  const lesson = currentLesson(p, s)
+  if not lesson { return { ...p, baseline: null, finished: true } }
+  const count = s.seen?.[lesson.label] ?? 0
+  # vhand restarted (its counts start again from zero): take the new count as the baseline.
+  if p.baseline == null or count < p.baseline { return count == p.baseline ? p : { ...p, baseline: count } }
+  if count > p.baseline { return { ...p, done: [...p.done, lesson.id], baseline: null } }
+  return p
+}
+
+export fn skipLesson(p: LessonProgress, s: HandLinkStatus): LessonProgress {
+  const lesson = currentLesson(p, s)
+  return lesson ? { ...p, done: [...p.done, lesson.id], baseline: null } : p
+}
+
+# Saved progress is checked like everything else that comes from outside.
+export fn parseLessons(raw: unknown): LessonProgress {
+  if not raw or typeof raw != 'object' { return LESSONS_START }
+  const r = raw as Record<string, unknown>
+  const ids = LESSONS.map(l => l.id) as string[]
+  const done = Array.isArray(r.done) ? (r.done.filter(d => typeof d == 'string' and ids.includes(d)) as LessonId[]) : []
+  const baseline = typeof r.baseline == 'number' and Number.isInteger(r.baseline) and r.baseline >= 0 ? r.baseline : null
+  return { done: [...new Set(done)], baseline, finished: r.finished == true }
+}
+

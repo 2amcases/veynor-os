@@ -1,0 +1,209 @@
+import { useState } from 'react'
+import { createStore } from '../kernel/store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { formatTime, media, onEnded, onProgress, player, type Track } from '../kernel/media'
+import PlayerBar from './PlayerBar'
+import { AppPage, Section } from './ui'
+
+# Audiobooks: free public-domain books from LibriVox (hosted on the Internet
+# Archive), plus your own audio files. Remembers your place in every book.
+interface Chapter { title: string; src: string; seconds: number }
+interface Book { id: string; title: string; author: string; cover?: string; chapters: Chapter[]; local?: boolean }
+interface Place { chapter: number; time: number; at: number }
+interface Hit { identifier: string; title: string; creator?: string | string[]; downloads?: number }
+const store = secureStorageFor('audiobooks')
+const lib = createStore<{ books: Book[]; places: Record<string, Place> }>({ books: [], places: {} })
+onVaultOpen(() => {
+  const books = store.get<unknown>('books', [])
+  lib.set({ books: Array.isArray(books) ? (books as Book[]).filter(b => b and typeof b.id == 'string' and Array.isArray(b.chapters)) : [], places: store.get('places', {}) })
+})
+onVaultClose(() => lib.set({ books: [], places: {} }))
+onAppDataCleared('audiobooks', () => lib.set({ books: [], places: {} }))
+const saveBooks = (books: Book[]) => {
+  lib.set({ books })
+  store.set('books', books.filter(b => not b.local))
+}
+const trackId = (bookId: string, ch: number) => `${bookId}#${ch}`
+const parseId = (id: string) => {
+  const i = id.lastIndexOf('#')
+  return { bookId: id.slice(0, i), chapter: Number(id.slice(i + 1)) }
+}
+
+# Remember the spot; when a chapter ends, roll on to the next one.
+onProgress('audiobooks', (track, time) => {
+  const { bookId, chapter } = parseId(track.id)
+  const places = { ...lib.get().places, [bookId]: { chapter, time, at: Date.now() } }
+  lib.set({ places })
+  store.set('places', places)
+})
+onEnded('audiobooks', track => {
+  const { bookId, chapter } = parseId(track.id)
+  const book = lib.get().books.find(b => b.id == bookId)
+  if book and chapter + 1 < book.chapters.length {
+    playChapter(book, chapter + 1, 0)
+  }
+})
+fn playChapter(book: Book, chapter: number, startAt: number) {
+  const c = book.chapters[chapter]
+  const t: Track = { id: trackId(book.id, chapter), appId: 'audiobooks', title: c.title, subtitle: `${book.title} · ${book.author}`, src: c.src, artwork: book.cover, startAt }
+  void media.play(t)
+}
+const lengthToSeconds = (s?: string) => {
+  if not s {
+    return 0
+  }
+  if not s.includes(':') {
+    return Number(s) or 0
+  }
+  return s.split(':').map(Number).reduce((a, n) => a * 60 + n, 0)
+}
+async fn loadLibrivox(id: string): Promise<Book> {
+  const res = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`)
+  if not res.ok {
+    throw new Error('Couldn\'t load that book.')
+  }
+  const data = await res.json() as { metadata?: { title?: string; creator?: string | string[] }; files?: { name: string; format?: string; title?: string; length?: string; track?: string; source?: string }[] }
+  const files = data.files ?? []
+  const mp3 = files.filter(f => f.format == '64Kbps MP3' and f.name.endsWith('.mp3'))
+  const chosen = (mp3.length ? mp3 : files.filter(f => f.format == 'VBR MP3' and f.name.endsWith('.mp3'))).sort((a, b) => (Number(a.track) or 0) - (Number(b.track) or 0) or a.name.localeCompare(b.name))
+  if not chosen.length {
+    throw new Error('This book has no playable chapters.')
+  }
+  const cover = files.find(f => /\.(jpg|jpeg|png)$/i.test(f.name) and f.format != 'Thumbnail' and f.source == 'original')?.name
+  const creator = data.metadata?.creator
+  return {
+    id,
+    title: data.metadata?.title ?? id,
+    author: (Array.isArray(creator) ? creator[0] : creator) ?? 'Unknown',
+    cover: cover ? `https://archive.org/download/${id}/${encodeURIComponent(cover)}` : `https://archive.org/services/img/${id}`,
+    chapters: chosen.map((f, i) => ({ title: f.title or `Chapter ${i + 1}`, src: `https://archive.org/download/${id}/${encodeURIComponent(f.name)}`, seconds: lengthToSeconds(f.length) })),
+  }
+}
+export default fn Audiobooks({ appId }: AppProps) {
+  const books = lib.use(s => s.books)
+  const places = lib.use(s => s.places)
+  const current = player.use(s => s.track)
+  const [tab, setTab] = useState<'library' | 'discover'>('library')
+  const [open, setOpen] = useState<Book | null>(null)
+  const [query, setQuery] = useState('')
+  const [hits, setHits] = useState<Hit[]>([])
+  const [status, setStatus] = useState('')
+  const online = async () => hasPermission(appId, 'network') or (await requestPermission(appId, 'network'))
+  const search = async (q = query) => {
+    if not (await online()) {
+      setStatus('Internet access is needed to browse LibriVox.')
+      return
+    }
+    setStatus('Searching…')
+    const terms = q.trim() ? ` AND (title:(${q.trim()}) OR creator:(${q.trim()}))` : ''
+    const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`collection:librivoxaudio${terms}`)}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=downloads&sort[]=downloads+desc&rows=30&output=json`
+    try {
+      const data = await (await fetch(url)).json() as { response: { docs: Hit[] } }
+      setHits(data.response.docs)
+      setStatus(data.response.docs.length ? '' : 'No books found.')
+    } catch {
+      setStatus('Couldn\'t reach LibriVox. Check your connection.')
+    }
+  }
+  const openHit = async (h: Hit) => {
+    const have = books.find(b => b.id == h.identifier)
+    if have {
+      setOpen(have)
+      return
+    }
+    setStatus(`Loading ${h.title}…`)
+    try {
+      setOpen(await loadLibrivox(h.identifier))
+      setStatus('')
+    } catch (e) {
+      setStatus((e as Error).message)
+    }
+  }
+  const importFiles = (files: FileList) => {
+    const list = [...files].filter(f => f.type.startsWith('audio/')).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+    if not list.length {
+      return
+    }
+    const book: Book = {
+      id: `local-${crypto.randomUUID()}`,
+      title: list[0].name.replace(/[-_ ]*\d*\.[^.]+$/, '') or 'My audiobook',
+      author: 'Your files',
+      local: true,
+      chapters: list.map(f => ({ title: f.name.replace(/\.[^.]+$/, ''), src: URL.createObjectURL(f), seconds: 0 })),
+    }
+    saveBooks([...books, book])
+  }
+  if open {
+    const saved = books.some(b => b.id == open.id)
+    const place = places[open.id]
+    return (<AppPage title="Audiobooks" actions={<button className="btn ghost" onClick={() => setOpen(null)}>‹ Back</button>}>
+      <div className="book-head">
+        {open.cover and <img className="book-cover" src={open.cover} alt="" />}
+        <div>
+          <h2>{open.title}</h2>
+          <p className="muted">{open.author}</p>
+          <p className="muted small">{open.chapters.length}chapters{open.chapters[0]?.seconds ? ` · ${formatTime(open.chapters.reduce((a, c) => a + c.seconds, 0))}` : ''}</p>
+          <div className="row gap">
+            <button className="btn" onClick={() => playChapter(open, place?.chapter ?? 0, place?.time ?? 0)}>{place ? `Resume ch. ${place.chapter + 1}` : 'Play'}</button>
+            {saved ? <button className="btn ghost" onClick={() => {
+              saveBooks(books.filter(b => b.id != open.id))
+              setOpen(null)
+            }}>Remove</button> : <button className="btn ghost" onClick={() => saveBooks([...books, open])}>Add to library</button>}
+          </div>
+        </div>
+      </div>
+      <PlayerBar appId="audiobooks" />
+      <Section label="Chapters"><div className="list">{open.chapters.map((c, i) => {
+        const playing = current?.id == trackId(open.id, i)
+        return (<button key={i} className={`list-row chapter ${playing ? 'playing' : ''}`} onClick={() => playChapter(open, i, place?.chapter == i ? place.time : 0)}>
+          <span>{playing ? '▶ ' : `${i + 1}. `}{c.title}</span>
+          <span className="muted small">{c.seconds ? formatTime(c.seconds) : ''}</span>
+        </button>)
+      })}</div></Section>
+    </AppPage>)
+  }
+  return (<AppPage title="Audiobooks">
+    <div className="segmented">
+      <button className={tab == 'library' ? 'on' : ''} onClick={() => setTab('library')}>My library</button>
+      <button className={tab == 'discover' ? 'on' : ''} onClick={() => {
+        setTab('discover')
+        if not hits.length {
+          void search('')
+        }
+      }}>Discover free books</button>
+    </div>
+    <PlayerBar appId="audiobooks" />
+    {tab == 'library' ? (<Section label={`${books.length} book${books.length == 1 ? '' : 's'}`}>
+      {not books.length and <p className="muted small">Your library is empty. Discover thousands of free classics, or add your own audio files.</p>}
+      <div className="book-grid">{books.map(b => {
+        const p = places[b.id]
+        return (<button key={b.id} className="book-tile" onClick={() => setOpen(b)}>
+          {b.cover ? <img src={b.cover} alt="" /> : <span className="book-fallback">📖</span>}
+          <span className="small list-title">{b.title}</span>
+          <span className="small muted">{p ? `Ch. ${p.chapter + 1} of ${b.chapters.length}` : b.author}</span>
+        </button>)
+      })}</div>
+      <label className="btn ghost book-import">Add audio files<input type="file" accept="audio/*" multiple hidden onChange={e => {
+        if e.target.files {
+          importFiles(e.target.files)
+        }
+        e.target.value = ''
+      }} /></label>
+      <p className="muted small">Your own files play during this session only; they aren't copied into Veynor.</p>
+    </Section>) : (<Section label="LibriVox · free public-domain audiobooks">
+      <form className="row gap-sm" onSubmit={e => {
+        e.preventDefault()
+        void search()
+      }}>
+        <input className="field" type="search" placeholder="Title or author" value={query} onChange={e => setQuery(e.target.value)} />
+        <button className="btn">Search</button>
+      </form>
+      {status and <p className="muted small" role="status">{status}</p>}
+      <div className="list">{hits.map(h => (<button key={h.identifier} className="list-row book-hit" onClick={() => openHit(h)}>
+        <img src={`https://archive.org/services/img/${h.identifier}`} alt="" loading="lazy" />
+        <span><span className="list-title">{h.title}</span><br /><span className="muted small">{Array.isArray(h.creator) ? h.creator[0] : h.creator ?? 'Unknown'}</span></span>
+      </button>))}</div>
+    </Section>)}
+  </AppPage>)
+}

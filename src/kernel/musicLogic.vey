@@ -1,0 +1,215 @@
+# Music rules, with no screen and no audio: naming, searching, playlists and the play queue. Kept pure so
+# they can be tested without a speaker.
+
+export type Repeat = 'off' | 'all' | 'one'
+export type SortMode = 'title' | 'artist' | 'recent'
+
+export interface Song { id: string; key: string; title: string; artist: string | null; added: number }
+export interface Playlist { id: string; name: string; keys: string[] }
+
+/** A song's identity across reloads: files are re-picked every session, so the name and size stand in for an id. */
+export const songKey = (name: string, size: number): string => `${name.toLowerCase()}|${size}`
+
+/** "Daft Punk - Around the World.mp3" -> artist and title; anything else is just a title from the file name. */
+export fn parseSongName(fileName: string): { title: string; artist: string | null } {
+  const base = String(fileName ?? '').replace(/\.[^./\\]+$/, '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const split = base.split(/\s+-\s+/)
+  if split.length >= 2 and split[0].trim() and split.slice(1).join(' - ').trim() {
+    return { artist: split[0].trim(), title: split.slice(1).join(' - ').trim() }
+  }
+  return { title: base || 'Untitled', artist: null }
+}
+
+export fn searchSongs<T extends { title: string; artist: string | null }>(songs: T[], query: string): T[] {
+  const q = String(query ?? '').trim().toLowerCase()
+  if not q {
+    return songs
+  }
+  return songs.filter(s => s.title.toLowerCase().includes(q) or (s.artist ?? '').toLowerCase().includes(q))
+}
+
+export fn sortSongs<T extends { title: string; artist: string | null; added: number; id: string }>(songs: T[], mode: SortMode): T[] {
+  const byTitle = (a: T, b: T) => a.title.localeCompare(b.title) or a.id.localeCompare(b.id)
+  const list = [...songs]
+  if mode == 'artist' {
+    return list.sort((a, b) => (a.artist ?? '￿').localeCompare(b.artist ?? '￿') or byTitle(a, b))
+  }
+  if mode == 'recent' {
+    return list.sort((a, b) => b.added - a.added or byTitle(a, b))
+  }
+  return list.sort(byTitle)
+}
+
+// ── playlists ──────────────────────────────────────────────────────────────────────────────
+export const MAX_PLAYLISTS = 50
+export const MAX_NAME = 40
+export const cleanPlaylistName = (name: string): string => String(name ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_NAME)
+
+/** Keep only well-formed playlists: unique ids, short names, unique song keys. */
+export fn cleanPlaylists(raw: unknown): Playlist[] {
+  const out: Playlist[] = []
+  for item in Array.isArray(raw) ? raw : [] {
+    const p = (item && typeof item == 'object' ? item : {}) as Partial<Playlist>
+    const id = typeof p.id == 'string' ? p.id.slice(0, 40) : ''
+    const name = cleanPlaylistName(p.name ?? '')
+    if not id or not name or out.some(x => x.id == id) {
+      continue
+    }
+    const keys = [...new Set((Array.isArray(p.keys) ? p.keys : []).filter((k): k is string => typeof k == 'string' and k.length > 0 and k.length < 300))]
+    out.push({ id, name, keys: keys.slice(0, 2000) })
+  }
+  return out.slice(0, MAX_PLAYLISTS)
+}
+
+export fn addToPlaylist(list: Playlist[], playlistId: string, key: string): Playlist[] {
+  return list.map(p => p.id == playlistId and not p.keys.includes(key) ? { ...p, keys: [...p.keys, key] } : p)
+}
+export fn removeFromPlaylist(list: Playlist[], playlistId: string, key: string): Playlist[] {
+  return list.map(p => p.id == playlistId ? { ...p, keys: p.keys.filter(k => k != key) } : p)
+}
+export fn renamePlaylist(list: Playlist[], playlistId: string, name: string): Playlist[] {
+  const clean = cleanPlaylistName(name)
+  return clean ? list.map(p => p.id == playlistId ? { ...p, name: clean } : p) : list
+}
+export fn movePlaylistSong(list: Playlist[], playlistId: string, key: string, direction: -1 | 1): Playlist[] {
+  return list.map(p => {
+    const from = p.keys.indexOf(key)
+    const to = from + direction
+    if p.id != playlistId or from < 0 or to < 0 or to >= p.keys.length {
+      return p
+    }
+    const keys = [...p.keys]
+    keys[from] = p.keys[to]
+    keys[to] = key
+    return { ...p, keys }
+  })
+}
+
+/** A playlist's songs in playlist order; songs not in this session's files are skipped (they come back when re-added). */
+export fn playlistSongs<T extends { key: string }>(playlist: Playlist, songs: T[]): T[] {
+  const byKey = new Map(songs.map(s => [s.key, s]))
+  return playlist.keys.map(k => byKey.get(k)).filter((s): s is T => !!s)
+}
+
+// ── the queue ──────────────────────────────────────────────────────────────────────────────
+// `order` is what plays, `index` is where we are, `original` is the order before shuffling so shuffle can be undone.
+export interface Queue { order: string[]; index: number; original: string[] }
+export const EMPTY_QUEUE: Queue = { order: [], index: -1, original: [] }
+
+/** Fisher-Yates with an injectable random so tests are repeatable. */
+export fn shuffled<T>(items: T[], random: () => number = Math.random): T[] {
+  const list = [...items]
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1))
+    const tmp = list[i]
+    list[i] = list[j]
+    list[j] = tmp
+  }
+  return list
+}
+
+/** Start playing `startId` from `ids`. With shuffle on, the chosen song is first and the rest are mixed. */
+export fn makeQueue(ids: string[], startId: string, shuffle: boolean, random: () => number = Math.random): Queue {
+  if not ids.includes(startId) {
+    return EMPTY_QUEUE
+  }
+  if shuffle {
+    return { order: [startId, ...shuffled(ids.filter(id => id != startId), random)], index: 0, original: [...ids] }
+  }
+  return { order: [...ids], index: ids.indexOf(startId), original: [...ids] }
+}
+
+/** Turn shuffle on or off in the middle of a queue without changing the song that is playing. */
+export fn setShuffle(queue: Queue, on: boolean, random: () => number = Math.random): Queue {
+  const current = queue.order[queue.index]
+  if current == undefined {
+    return queue
+  }
+  if on {
+    const rest = queue.order.filter((_, i) => i > queue.index)
+    return { ...queue, order: [...queue.order.slice(0, queue.index + 1), ...shuffled(rest, random)] }
+  }
+  const order = queue.original.filter(id => queue.order.includes(id))
+  return { ...queue, order, index: Math.max(0, order.indexOf(current)) }
+}
+
+/** Where to go when a song ends (`auto`) or when Next is pressed. null means the queue is finished. */
+export fn nextIndex(queue: Queue, repeat: Repeat, auto: boolean): number | null {
+  if queue.index < 0 or not queue.order.length {
+    return null
+  }
+  if auto and repeat == 'one' {
+    return queue.index
+  }
+  if queue.index + 1 < queue.order.length {
+    return queue.index + 1
+  }
+  return repeat == 'all' or (repeat == 'one' and not auto) ? 0 : null
+}
+
+/** Previous: more than 3 seconds in restarts the song; otherwise the song before (wrapping only on repeat all). */
+export fn previousIndex(queue: Queue, repeat: Repeat, seconds: number): number | null {
+  if queue.index < 0 or not queue.order.length {
+    return null
+  }
+  if seconds > 3 {
+    return queue.index
+  }
+  if queue.index > 0 {
+    return queue.index - 1
+  }
+  return repeat == 'all' ? queue.order.length - 1 : 0
+}
+
+/** Put a song right after the one playing ("Play next"). A song already in the queue moves rather than doubling. */
+export fn playNext(queue: Queue, id: string): Queue {
+  if queue.index < 0 {
+    return queue
+  }
+  const current = queue.order[queue.index]
+  const without = queue.order.filter((x, i) => i == queue.index or x != id)
+  const at = without.indexOf(current) + 1
+  const order = [...without.slice(0, at), id, ...without.slice(at)]
+  return { ...queue, order, index: order.indexOf(current), original: queue.original.includes(id) ? queue.original : [...queue.original, id] }
+}
+
+/** Put a song at the very end ("Add to queue"). */
+export fn addToQueue(queue: Queue, id: string): Queue {
+  if queue.index < 0 or queue.order.includes(id) {
+    return queue
+  }
+  return { ...queue, order: [...queue.order, id], original: queue.original.includes(id) ? queue.original : [...queue.original, id] }
+}
+
+/** Take a song out of Up Next. The song playing right now cannot be removed this way. */
+export fn removeFromQueue(queue: Queue, id: string): Queue {
+  const at = queue.order.indexOf(id)
+  if at < 0 or at == queue.index {
+    return queue
+  }
+  const order = queue.order.filter(x => x != id)
+  return { ...queue, order, index: at < queue.index ? queue.index - 1 : queue.index, original: queue.original.filter(x => x != id) }
+}
+
+/** Drop songs that no longer exist (their files were locked away), keeping the playing position if possible. */
+export fn pruneQueue(queue: Queue, alive: Set<string>): Queue {
+  const current = queue.order[queue.index]
+  const order = queue.order.filter(id => alive.has(id))
+  if not order.length {
+    return EMPTY_QUEUE
+  }
+  const index = current != undefined and alive.has(current) ? order.indexOf(current) : Math.min(Math.max(0, queue.index), order.length - 1)
+  return { order, index, original: queue.original.filter(id => alive.has(id)) }
+}
+
+/** The songs still to come, in order (for the Up Next list). */
+export const upNext = (queue: Queue): string[] => queue.index < 0 ? [] : queue.order.slice(queue.index + 1)
+
+/** A steady colour pair for a song's cover, from its key, so the same song always looks the same. */
+export fn artHue(key: string): number {
+  let h = 0
+  for (let i = 0; i < key.length; i++) {
+    h = (h * 31 + key.charCodeAt(i)) % 360
+  }
+  return h
+}

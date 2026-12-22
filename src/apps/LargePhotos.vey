@@ -1,0 +1,30 @@
+import { useState } from 'react'
+import { AppPage, Section } from './ui'
+import { filesStore, importFiles } from '../kernel/files'
+import { fileKind } from '../kernel/fileFinder'
+import { Icon } from '../shell/icons'
+const sizeLabel = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`
+export default fn LargePhotos() {
+  const files = filesStore.use(state => state.files)
+  const photos = files.filter(item => fileKind(item.file) == 'photo')
+  const [minSize, setMinSize] = useState(5)
+  const [sort, setSort] = useState<'largest' | 'newest'>('largest')
+  const filtered = photos.filter(photo => photo.file.size >= minSize * 1048576).sort((a, b) => sort == 'largest' ? b.file.size - a.file.size : b.file.lastModified - a.file.lastModified)
+  return <AppPage title="Large Photos">
+    <Section label="Review photos">
+      <label className="duplicate-drop"><span className="unzip-glyph" aria-hidden="true"><Icon name="large-photos" size={40} weight={1.5} /></span><strong>Add photos</strong><span className="muted small">Uses your Photos library. Everything stays on this device.</span><input type="file" accept="image/*" multiple onChange={event => {
+        if event.target.files?.length {
+          importFiles(event.target.files, { append: true })
+        }
+        event.target.value = ''
+      }} /></label>
+      <p className="muted small" role="status">{photos.length} photos in your library.</p>
+      <div className="photo-controls"><label>Show photos larger than <select value={minSize} onChange={event => setMinSize(Number(event.target.value))}>{[1, 2, 5, 10, 25].map(size => <option key={size} value={size}>{size}MB</option>)}</select></label><label>Sort <select value={sort} onChange={event => setSort(event.target.value as typeof sort)}><option value="largest">Largest first</option><option value="newest">Newest first</option></select></label></div>
+    </Section>
+    {photos.length > 0 and <Section label={`${filtered.length} large photo${filtered.length == 1 ? '' : 's'}`}>
+      {not filtered.length and <p className="muted small">No photos meet this size threshold.</p>}
+      <div className="photo-grid">{filtered.map(photo => <a className="photo-card" key={photo.id} href={photo.url} download={photo.file.name}><img src={photo.url} alt={photo.file.name} loading="lazy" /><span className="photo-card-name">{photo.file.name}</span><span className="muted small">{sizeLabel(photo.file.size)}· Download</span></a>)}</div>
+      <p className="muted small duplicate-note">Use your device’s file manager to move or delete files after reviewing them. VeynorOS never removes photos during a scan.</p>
+    </Section>}
+  </AppPage>
+}

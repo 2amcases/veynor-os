@@ -1,0 +1,10 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Workouts', component: lazy(() => import('./Workouts')) },
+  { id: 'steps', label: 'Steps', component: lazy(() => import('./Steps')) },
+]
+export default fn Fitness(props: AppProps) {
+  return <Workspace {...props} title="Fitness" sections={sections} />
+}

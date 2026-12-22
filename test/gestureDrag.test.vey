@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { CLICK_HOLD_MS, DRAG_START, START, SETTLE_MS, stepGesture, type GestureState, type Point } from '../src/kernel/gestures'
+
+# Pinch-drag with invented hands. The camera is never opened. Hands as in gestureAim.test.vey.
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+const makeHand = (open: boolean[], thumb: number, dx: number, dy: number, tipDx: number = 0, tipDy: number = 0): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[9] = at(0.5, 0.6)
+  ;[[8, 6, 0.44], [12, 10, 0.5], [16, 14, 0.46], [20, 18, 0.4]].forEach(([tip, joint, x], i) => {
+    hand[joint] = at(x, 0.66)
+    hand[tip] = open[i] ? at(x, 0.5) : at(x, 0.7)
+  })
+  hand[8] = at(hand[8].x + tipDx, hand[8].y + tipDy)
+  hand[4] = at(hand[8].x + thumb * 0.2, hand[8].y)
+  return hand.map(p => at(p.x + dx, p.y + dy))
+}
+const open = (dx: number = 0, dy: number = 0) => makeHand([true, true, true, true], 1.2, dx, dy)
+const pinch = (dx: number = 0, dy: number = 0, tipDx: number = 0, tipDy: number = 0) => makeHand([true, false, false, false], 0.1, dx, dy, tipDx, tipDy)
+
+type Out = { act: string | null; drag: string | null; cursor: Point | null; anchor: Point | null }
+const play = (frames: [Point[] | null, number][]): Out[] => {
+  let state: GestureState = START
+  return frames.map(([hand, t]) => { const r = stepGesture(state, hand, t); state = r.state; return { act: r.act, drag: r.drag, cursor: r.cursor, anchor: r.state.anchor } })
+}
+const lead = (): [Point[] | null, number][] => Array.from({ length: 8 }, (_, i) => [open(), i * 33] as [Point[], number])
+
+test('a still pinch is a click, never a drag', () => {
+  const out = play([...lead(), ...Array.from({ length: 14 }, (_, i) => [pinch(), 264 + i * 33] as [Point[], number])])
+  assert.equal(out.filter(o => o.act == 'click').length, 1)
+  assert.equal(out.filter(o => o.drag).length, 0)
+})
+
+test('closing the pinch moves the fingertip 0.06 but that is not a drag (distance is measured after the pinch settles)', () => {
+  const out = play([...lead(), ...Array.from({ length: 14 }, (_, i) => [pinch(0, 0, -0.05, 0.035), 264 + i * 33] as [Point[], number])])
+  assert.equal(out.filter(o => o.drag).length, 0)
+  assert.equal(out.filter(o => o.act == 'click').length, 1)
+})
+
+test('carrying the pinch more than DRAG_START becomes a drag: start once, moves follow the hand, one end, and no click', () => {
+  const frames = [...lead()]
+  for (let i = 0; i < 6; i++) { frames.push([pinch(), 264 + i * 33]) }                     # settle and confirm in place
+  for (let i = 1; i <= 8; i++) { frames.push([pinch(-0.04 * i, 0.02 * i), 462 + i * 33]) } # then carry it
+  frames.push([open(-0.32, 0.16), 800])
+  const out = play(frames)
+  const phases = out.map(o => o.drag).filter(Boolean)
+  assert.equal(phases[0], 'start'); assert.equal(phases.at(-1), 'end'); assert.equal(phases.filter(p => p == 'start').length, 1); assert.equal(phases.filter(p => p == 'end').length, 1)
+  assert.ok(phases.slice(1, -1).every(p => p == 'move') and phases.length >= 5)
+  const moves = out.filter(o => o.drag == 'move').map(o => o.cursor as Point)
+  for (let i = 1; i < moves.length; i++) { assert.ok(moves[i].x < moves[i - 1].x + 1e-9 or moves[i].x > moves[i - 1].x - 1e-9) }
+  const start = out.find(o => o.drag == 'start') as Out
+  assert.ok(Math.abs((start.cursor as Point).x - (start.anchor as Point).x) < 1e-9, 'the drag starts exactly at the anchored point, no jump')
+})
+
+test('a drag that starts before the hold is confirmed never clicks', () => {
+  const frames = [...lead()]
+  for (let i = 0; i < 3; i++) { frames.push([pinch(), 264 + i * 33]) }
+  for (let i = 1; i <= 10; i++) { frames.push([pinch(-0.05 * i, 0), 363 + i * 33]) }
+  const out = play(frames)
+  assert.equal(out.filter(o => o.act == 'click').length, 0)
+  assert.equal(out.filter(o => o.drag == 'start').length, 1)
+})
+
+test('the dragged cursor moves by exactly how far the hand moved (mirrored), starting from the anchor', () => {
+  const frames = [...lead()]
+  for (let i = 0; i < 6; i++) { frames.push([pinch(), 264 + i * 33]) }
+  for (let i = 1; i <= 30; i++) { frames.push([pinch(-0.2, 0.1), 462 + i * 33]) }       # hand goes 0.2 left, 0.1 down in the picture and stays
+  const out = play(frames)
+  const start = out.find(o => o.drag == 'start') as Out, last = out.filter(o => o.drag == 'move').at(-1) as Out
+  const a = start.anchor as Point, c = last.cursor as Point
+  assert.ok(Math.abs((c.x - a.x) - 0.2) < 0.01, `x moved ${c.x - a.x} (the picture is mirrored, so left in the picture is right on screen)`)
+  assert.ok(Math.abs((c.y - a.y) - 0.1) < 0.01, `y moved ${c.y - a.y}`)
+})
+
+test('letting go ends the drag where it was; losing the hand also ends it; a new pinch afterwards starts clean', () => {
+  const carry = (): [Point[] | null, number][] => {
+    const f = [...lead()]
+    for (let i = 0; i < 6; i++) { f.push([pinch(), 264 + i * 33]) }
+    for (let i = 1; i <= 6; i++) { f.push([pinch(-0.05 * i, 0), 462 + i * 33]) }
+    return f
+  }
+  const released = play([...carry(), [open(-0.3, 0), 800]])
+  assert.equal(released.at(-1)?.drag, 'end')
+  assert.ok(released.at(-1)?.cursor, 'the end frame knows where it was let go')
+  const lost = play([...carry(), [null, 800]])
+  assert.equal(lost.at(-1)?.drag, 'end')
+  const again = play([...carry(), [open(-0.3, 0), 800], [open(-0.3, 0), 833], ...Array.from({ length: 10 }, (_, i) => [pinch(-0.3, 0), 866 + i * 33] as [Point[], number])])
+  const afterEnd = again.slice(again.findIndex(o => o.drag == 'end') + 1)
+  assert.equal(afterEnd.filter(o => o.act == 'click').length, 1, 'after the drag a still pinch clicks again')
+  assert.equal(again.filter(o => o.drag == 'start').length, 1)
+})
+
+test('a click that already happened can still turn into a drag when the hand then moves (click a title bar, carry the window)', () => {
+  const frames = [...lead()]
+  for (let i = 0; i < 8; i++) { frames.push([pinch(), 264 + i * 33]) }                    # confirmed, click fires
+  for (let i = 1; i <= 6; i++) { frames.push([pinch(-0.05 * i, 0), 528 + i * 33]) }
+  const out = play(frames)
+  assert.equal(out.filter(o => o.act == 'click').length, 1)
+  assert.equal(out.filter(o => o.drag == 'start').length, 1)
+})
+
+test('shake smaller than DRAG_START never drags', () => {
+  const frames = [...lead()]
+  for (let i = 0; i < 20; i++) { frames.push([pinch(i % 2 ? 0.02 : -0.02, 0), 264 + i * 33]) }
+  assert.equal(play(frames).filter(o => o.drag).length, 0)
+  assert.ok(DRAG_START > 0.02 * 2 and SETTLE_MS < CLICK_HOLD_MS)
+})

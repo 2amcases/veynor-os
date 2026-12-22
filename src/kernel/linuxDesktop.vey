@@ -1,0 +1,23 @@
+import type { AppTarget } from './system'
+
+# Which tool a native Linux window shows (/#tool=notes&target={...}; the fragment never reaches the server).
+export fn parseLinuxTool(search: string): { tool: string; target?: AppTarget } | null {
+  const params = new URLSearchParams(search)
+  const tool = params.get('tool') ?? 'launcher'
+  if not /^[a-z0-9-]{1,40}$/.test(tool) {
+    return null
+  }
+  let target: AppTarget | undefined
+  try {
+    const raw = JSON.parse(params.get('target') ?? 'null')
+    if raw and typeof raw.id == 'string' and (raw.tool == undefined or typeof raw.tool == 'string') {
+      target = { id: raw.id.slice(0, 200), ...(raw.tool ? { tool: raw.tool.slice(0, 40) } : {}) }
+    }
+  } catch { }
+  return { tool, target }
+}
+
+# The message the host reads to open another native window for an app.
+export fn linuxOpenMessage(appId: string, target?: AppTarget): string {
+  return 'app:' + appId + (target ? '?' + JSON.stringify(target) : '')
+}

@@ -1,0 +1,129 @@
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { commands, getApp, getApps, system } from '../kernel/system'
+import { CAROUSEL_HOLD_MS, opensCarousel, opensControls, sheetControls } from '../kernel/homeScreen'
+import type { FormFactor } from '../kernel/platform'
+import { AppHost, AppIcon, StatusBar } from './Chrome'
+import AppCarousel from './AppCarousel'
+import ControlSheet from './ControlSheet'
+import DynamicNotch from './DynamicNotch'
+import HomeScreen from './HomeScreen'
+import { AppGlyph } from './icons'
+
+# Phone and tablet: one full-screen app at a time. The home screen shows your time, quick controls and widgets;
+# every app lives in a carousel you open with a 2-second swipe up on the home bar. A tap on the page pill
+# brings the search down. Swipe up (or tap) inside an app to go home, hold it for the app switcher.
+export default fn PhoneShell({ formFactor }: { formFactor: FormFactor }) {
+  const windows = system.use(s => s.windows)
+  const focused = system.use(s => s.focused)
+  const switcherOpen = system.use(s => s.switcherOpen)
+  const homeLayout = system.use(s => s.homeLayout)
+  const [carouselOpen, setCarouselOpen] = useState(false)
+  const active = windows.find(w => w.id == focused and not w.minimized)
+  const activeApp = active and getApp(active.appId)
+  const apps = getApps()
+  const iconSize = formFactor == 'tablet' ? 64 : 52
+  useEffect(() => {
+    if active {
+      setCarouselOpen(false)
+    }
+  }, [active])
+  return (<div className={`phone-shell ${formFactor} layout-${homeLayout}`}>
+    <StatusBar />
+    <DynamicNotch />
+    <PullZone />
+    {not active and <HomeScreen />}
+    {not active and carouselOpen and <AppCarousel formFactor={formFactor == 'tablet' ? 'tablet' : 'phone'} onClose={() => setCarouselOpen(false)} />}
+    <div className="dock">{apps.filter(a => a.inDock).map(a => <AppIcon key={a.id} app={a} size={iconSize} label={false} />)}</div>
+    {activeApp and active and (<div className="app-full" key={active.id}><div className="app-full-inner"><AppHost appId={activeApp.id} windowId={active.id} /></div></div>)}
+    {switcherOpen and (<div className="switcher" onClick={() => commands.toggleSwitcher(false)}>
+      {windows.length == 0 and <p className="muted">No open apps</p>}
+      {windows.length > 0 and <div className="switcher-actions" onClick={e => e.stopPropagation()}>
+        <button className="btn ghost" disabled={windows.length < 2 or not focused} onClick={() => commands.closeOthers()}>Close others</button>
+        <button className="btn danger" onClick={() => commands.closeAll()}>Close all</button>
+      </div>}
+      <div className="switcher-cards">{[...windows].sort((a, b) => b.z - a.z).map(w => {
+        const app = getApp(w.appId)!
+        return (<div key={w.id} className="switcher-card" onClick={e => {
+          e.stopPropagation()
+          commands.focus(w.id)
+        }}>
+          <div className="switcher-head">
+            <AppIcon app={app} size={28} label={false} onOpen={() => commands.focus(w.id)} />
+            <span>{app.name}</span>
+            <button className="close-x" aria-label={`Close ${app.name}`} onClick={e => {
+              e.stopPropagation()
+              commands.closeWindow(w.id)
+            }}>×</button>
+          </div>
+          <div className="switcher-preview" style={{ background: `linear-gradient(145deg, ${app.tint[0]}55, ${app.tint[1]}22)` }}><AppGlyph app={app} size={84} /></div>
+        </div>)
+      })}</div>
+    </div>)}
+    <ControlSheet />
+    <HomeBar hasApp={!!active} onCarousel={() => setCarouselOpen(true)} />
+  </div>)
+}
+
+# On an app: swipe up = home, swipe up and hold = app switcher, tap = home. On the home screen: swipe up and
+# hold for 2 seconds = every app in a carousel (the bar fills while you hold); tap = app switcher.
+fn HomeBar({ hasApp, onCarousel }: { hasApp: boolean; onCarousel: () => void }) {
+  const start = useRef<{ y: number; t: number } | null>(null)
+  const [holding, setHolding] = useState(false)
+  return (<div className={`home-bar-zone ${hasApp ? 'over-app' : ''}`} role="button" tabIndex={0} aria-label={hasApp ? 'Home bar. Swipe up to go home' : 'Home bar. Hold a swipe up for 2 seconds to see all apps'} onKeyDown={e => {
+    if e.key == 'Enter' or e.key == 'ArrowUp' {
+      e.preventDefault()
+      if hasApp {
+        commands.goHome()
+      } else {
+        onCarousel()
+      }
+    }
+  }} onPointerDown={e => {
+    start.current = { y: e.clientY, t: Date.now() }
+    setHolding(true)
+    (e.target as Element).setPointerCapture(e.pointerId)
+  }} onPointerCancel={() => {
+    start.current = null
+    setHolding(false)
+  }} onPointerUp={e => {
+    const s = start.current
+    start.current = null
+    setHolding(false)
+    if not s {
+      return
+    }
+    const dy = s.y - e.clientY, held = Date.now() - s.t
+    if not hasApp and opensCarousel(held, dy) {
+      onCarousel()
+    } elif dy > 40 and held > 450 {
+      commands.toggleSwitcher(true)
+    } elif dy > 40 or Math.abs(dy) < 8 {
+      if hasApp {
+        commands.goHome()
+      } else {
+        commands.toggleSwitcher()
+      }
+    }
+  }}><div className={`home-bar ${holding and not hasApp ? 'charging' : ''}`} style={{ '--hold': `${CAROUSEL_HOLD_MS}ms` } as CSSProperties} /></div>)
+}
+
+# Swipe down from the very top edge, in any app or on the home screen, for the control panel (battery, Focus modes).
+fn PullZone() {
+  const start = useRef<{ x: number; y: number } | null>(null)
+  return (<div className="pull-zone" aria-hidden="true" onPointerDown={e => {
+    start.current = { x: e.clientX, y: e.clientY }
+    try {
+      (e.target as Element).setPointerCapture(e.pointerId)
+    } catch {
+      // a pointer that cannot be captured (a synthetic one) still works for the gesture
+    }
+  }} onPointerCancel={() => (start.current = null)} onPointerUp={e => {
+    const s = start.current
+    start.current = null
+    if s and opensControls(s.y, e.clientX - s.x, e.clientY - s.y) {
+      sheetControls.openControls()
+    } else if s and Math.hypot(e.clientX - s.x, e.clientY - s.y) < 8 and document.elementsFromPoint(e.clientX, e.clientY).some(el => el.closest('.battery-btn')) {
+      sheetControls.openControls()   # a plain tap on the battery in the status bar opens the panel, like the swipe
+    }
+  }} />)
+}

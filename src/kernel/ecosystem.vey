@@ -1,0 +1,307 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { commands, getApp, getApps, onPrefsReload, system } from './system'
+import { cloudConnected, cloudFetch } from './homeCloud'
+import { device } from './device'
+import { formFactorFor, platform } from './platform'
+
+# #73 Ecosystem controls. How this device takes part in the user's wider
+# Veynor setup, every piece opt-in and off by default:
+#  - Handoff: continue the app you're using on another of your devices.
+#  - Presence: let your other devices see this one (name, kind, last seen).
+#  - Links: open web+veynor: links (from Bettermade, CarSpotz, a browser) in this OS.
+#  - Bridge: let sibling apps on trusted origins open Veynor apps through postMessage.
+# Handoff and presence use Night Inc or the user's optional home server (#72).
+export interface EcosystemConfig { handoff: boolean; presence: boolean; links: boolean; bridge: boolean; trustedOrigins: string[] }
+export interface Handoff { appId: string; appName: string; targetId?: string; tool?: string; at: number }
+export interface EcosystemDevice { id: string; name: string; platform: string; formFactor: string; seenAt: number; handoff: Handoff | null }
+export interface LinkTarget { appId: string; targetId?: string }
+interface EcosystemState {
+  config: EcosystemConfig;
+  devices: EcosystemDevice[];
+  incoming: (Handoff & { device: string }) | null;
+  pendingLink: LinkTarget | null;
+  registered: boolean;
+  error: string | null;
+}
+const prefs = storageFor('system.prefs')
+const HANDOFF_MAX_AGE = 10 * 60_000
+fn readConfig(): EcosystemConfig {
+  const raw = prefs.get<Partial<EcosystemConfig> | null>('ecosystem', null)
+  const c = raw and typeof raw == 'object' ? raw : {}
+  return {
+    handoff: c.handoff == true,
+    presence: c.presence == true,
+    links: c.links == true,
+    bridge: c.bridge == true,
+    trustedOrigins: Array.isArray(c.trustedOrigins) ? c.trustedOrigins.map(o => typeof o == 'string' ? normalizeOrigin(o) : null).filter((o): o is string => !!o).slice(0, 20) : [],
+  }
+}
+export const ecosystem = createStore<EcosystemState>({ config: readConfig(), devices: [], incoming: null, pendingLink: null, registered: false, error: null })
+onPrefsReload(() => ecosystem.set({ config: readConfig() }))
+let dismissedAt = 0
+export const ecosystemControls = {
+  set(patch: Partial<Omit<EcosystemConfig, 'trustedOrigins'>>) {
+    const config = { ...ecosystem.get().config, ...patch }
+    prefs.set('ecosystem', config)
+    ecosystem.set({ config, error: null })
+    if patch.handoff == false or patch.presence == false {
+      void publishPresence(null)
+    }
+  },
+  addTrustedOrigin(input: string): boolean {
+    const origin = normalizeOrigin(input)
+    if not origin {
+      ecosystem.set({ error: 'Enter an origin such as https://bettermade.app.' })
+      return false
+    }
+    const config = ecosystem.get().config
+    if config.trustedOrigins.includes(origin) {
+      return true
+    }
+    const next = { ...config, trustedOrigins: [...config.trustedOrigins, origin].slice(0, 20) }
+    prefs.set('ecosystem', next)
+    ecosystem.set({ config: next, error: null })
+    return true
+  },
+  removeTrustedOrigin(origin: string) {
+    const config = ecosystem.get().config
+    const next = { ...config, trustedOrigins: config.trustedOrigins.filter(o => o != origin) }
+    prefs.set('ecosystem', next)
+    ecosystem.set({ config: next })
+  },
+  acceptHandoff() {
+    const h = ecosystem.get().incoming
+    if not h {
+      return
+    }
+    dismissedAt = h.at
+    ecosystem.set({ incoming: null })
+    commands.openApp(h.appId, h.targetId or h.tool ? { id: h.targetId ?? '', tool: h.tool } : undefined)
+  },
+  dismissHandoff() {
+    const h = ecosystem.get().incoming
+    if h {
+      dismissedAt = h.at
+    }
+    ecosystem.set({ incoming: null })
+  },
+  async forgetDevice(id: string) {
+    try {
+      await cloudFetch(`/v1/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    } catch {
+    }
+    ecosystem.set({ devices: ecosystem.get().devices.filter(d => d.id != id) })
+  },
+  registerLinks(): string {
+    if typeof navigator == 'undefined' or not ('registerProtocolHandler' in navigator) {
+      return 'This browser cannot register link handlers.'
+    }
+    try {
+      navigator.registerProtocolHandler('web+veynor', `${window.location.origin}${window.location.pathname}?veynor=%s`)
+      ecosystem.set({ registered: true })
+      return 'Veynor now opens web+veynor: links. The browser may ask you to confirm.'
+    } catch (err) {
+      return `Could not register: ${(err as Error).message}`
+    }
+  },
+}
+
+# ── Links ───────────────────────────────────────────────────────────────────
+/** Accepts web+veynor:open/notes/n1, veynor://open/notes, open/notes, notes, or a page URL with ?veynor=… */
+export fn parseVeynorLink(input: string): LinkTarget | null {
+  let text = input.trim()
+  if not text {
+    return null
+  }
+  if /^https?:\/\//i.test(text) {
+    try {
+      const q = new URL(text).searchParams.get('veynor')
+      if not q {
+        return null
+      }
+      text = q.trim()
+    } catch {
+      return null
+    }
+  }
+  try {
+    text = decodeURIComponent(text)
+  } catch {
+  }
+  text = text.replace(/^(web\+veynor|veynor):(\/\/)?/i, '').replace(/^\/+|\/+$/g, '').replace(/^open\//i, '')
+  const [appId, ...rest] = text.split('/')
+  if not /^[a-z0-9-]{1,40}$/i.test(appId) {
+    return null
+  }
+  const targetId = rest.join('/').slice(0, 120)
+  return targetId ? { appId: appId.toLowerCase(), targetId } : { appId: appId.toLowerCase() }
+}
+export const normalizeOrigin = (input: string): string | null => {
+  const text = input.trim()
+  if not text {
+    return null
+  }
+  try {
+    const u = new URL(/^[a-z]+:\/\//i.test(text) ? text : `https://${text}`)
+    if u.protocol != 'https:' and u.protocol != 'http:' {
+      return null
+    }
+    return u.origin
+  } catch {
+    return null
+  }
+}
+export const bridgeAllowed = (origin: string, config: EcosystemConfig) => config.bridge and config.trustedOrigins.includes(origin)
+export type BridgeReply = { type: 'veynor:ack'; ok: boolean; reason?: string } | { type: 'veynor:pong'; device: string; apps: { id: string; name: string }[] }
+
+/** Handles one message from a sibling app. Returns the reply, or null for messages that are not for Veynor. */
+export fn handleBridgeMessage(message: unknown, origin: string, config = ecosystem.get().config): BridgeReply | null {
+  if not message or typeof message != 'object' or typeof (message as { type?: unknown }).type != 'string' {
+    return null
+  }
+  const m = message as { type: string; appId?: unknown; targetId?: unknown }
+  if not m.type.startsWith('veynor:') {
+    return null
+  }
+  if not bridgeAllowed(origin, config) {
+    return { type: 'veynor:ack', ok: false, reason: 'origin not trusted' }
+  }
+  if system.get().locked {
+    return { type: 'veynor:ack', ok: false, reason: 'locked' }
+  }
+  switch m.type {
+    case 'veynor:ping':
+      return { type: 'veynor:pong', device: device.get().name, apps: getApps().map(a => ({ id: a.id, name: a.name })) }
+    case 'veynor:open':
+      {
+        const link = typeof m.appId == 'string' ? parseVeynorLink(m.appId + (typeof m.targetId == 'string' and m.targetId ? `/${m.targetId}` : '')) : null
+        if not link {
+          return { type: 'veynor:ack', ok: false, reason: 'bad app id' }
+        }
+        const ok = commands.openApp(link.appId, link.targetId ? { id: link.targetId } : undefined)
+        return { type: 'veynor:ack', ok, reason: ok ? undefined : 'no such app' }
+      }
+    case 'veynor:close':
+      {
+        if typeof m.appId != 'string' or not getApp(m.appId) {
+          return { type: 'veynor:ack', ok: false, reason: 'no such app' }
+        }
+        commands.closeApp(m.appId)
+        return { type: 'veynor:ack', ok: true }
+      }
+    default:
+      return { type: 'veynor:ack', ok: false, reason: 'unknown message' }
+  }
+}
+
+# ── Presence and handoff through the home server ────────────────────────────
+const active = () => {
+  const c = ecosystem.get().config
+  return (c.handoff or c.presence) and cloudConnected()
+}
+async fn publishPresence(handoff: Handoff | null) {
+  if not cloudConnected() {
+    return
+  }
+  try {
+    await cloudFetch(`/v1/devices/${encodeURIComponent(device.get().id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: device.get().name,
+        platform: platform().name,
+        formFactor: formFactorFor(window.innerWidth),
+        handoff: ecosystem.get().config.handoff ? handoff : null,
+      }),
+    })
+    if ecosystem.get().error {
+      ecosystem.set({ error: null })
+    }
+  } catch (err) {
+    ecosystem.set({ error: `Home server unreachable: ${(err as Error).message or 'network error'}.` })
+  }
+}
+export async fn refreshDevices(): Promise<EcosystemDevice[]> {
+  if not cloudConnected() {
+    return []
+  }
+  try {
+    const res = await cloudFetch('/v1/devices')
+    if not res.ok {
+      throw new Error(`answered ${res.status}`)
+    }
+    const body = await res.json() as { devices?: unknown }
+    const list = (Array.isArray(body.devices) ? body.devices : []).filter((d): d is EcosystemDevice => !!d and typeof d == 'object' and typeof (d as EcosystemDevice).id == 'string' and typeof (d as EcosystemDevice).name == 'string').map(d => ({ ...d, seenAt: Number(d.seenAt) or 0, handoff: d.handoff and typeof d.handoff == 'object' and typeof d.handoff.appId == 'string' ? d.handoff : null })).filter(d => d.id != device.get().id).sort((a, b) => b.seenAt - a.seenAt)
+    const now = Date.now()
+    const candidate = ecosystem.get().config.handoff ? list.filter(d => d.handoff and now - d.handoff.at < HANDOFF_MAX_AGE and d.handoff.at > dismissedAt and getApp(d.handoff.appId)).sort((a, b) => b.handoff!.at - a.handoff!.at)[0] : undefined
+    ecosystem.set({ devices: list, incoming: candidate ? { ...candidate.handoff!, device: candidate.name } : null, error: null })
+    return list
+  } catch (err) {
+    ecosystem.set({ error: `Home server unreachable: ${(err as Error).message or 'network error'}.` })
+    return ecosystem.get().devices
+  }
+}
+let started = false
+export fn startEcosystem() {
+  if started or typeof window == 'undefined' {
+    return
+  }
+  started = true
+
+  # Links: a ?veynor= launch parameter opens its app after unlock, then disappears from the address bar.
+  const link = parseVeynorLink(window.location.href)
+  if link {
+    ecosystem.set({ pendingLink: link })
+    const clean = new URL(window.location.href)
+    clean.searchParams.delete('veynor')
+    window.history.replaceState(null, '', clean.toString())
+  }
+
+  # Bridge: sibling apps on trusted origins (Bettermade, CarSpotz) talk through postMessage.
+  window.addEventListener('message', event => {
+    const reply = handleBridgeMessage(event.data, event.origin)
+    if reply and event.source and 'postMessage' in event.source {
+      (event.source as Window).postMessage(reply, { targetOrigin: event.origin })
+    }
+  })
+
+  # Handoff: publish the app in front, a moment after it changes.
+  let published: string | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  system.subscribe(() => {
+    const s = system.get()
+    if not s.locked and ecosystem.get().pendingLink and ecosystem.get().config.links {
+      const pending = ecosystem.get().pendingLink!
+      ecosystem.set({ pendingLink: null })
+      setTimeout(() => commands.openApp(pending.appId, pending.targetId ? { id: pending.targetId } : undefined), 50)
+    } elif not s.locked and ecosystem.get().pendingLink {
+      ecosystem.set({ pendingLink: null })
+    }
+    if not ecosystem.get().config.handoff or s.locked {
+      return
+    }
+    const win = s.windows.find(w => w.id == s.focused and not w.minimized)
+    const key = win ? `${win.appId}:${win.target?.tool ?? ''}:${win.target?.id ?? ''}` : ''
+    if key == published {
+      return
+    }
+    published = key
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      const app = win and getApp(win.appId)
+      void publishPresence(app ? { appId: app.id, appName: app.name, targetId: win?.target?.id, tool: win?.target?.tool, at: Date.now() } : null)
+    }, 2_500)
+  })
+
+  # Presence heartbeat and device list, only while something is opted in.
+  setInterval(() => {
+    if active() {
+      void refreshDevices()
+    }
+  }, 30_000)
+  setInterval(() => {
+    if active() and ecosystem.get().config.presence {
+      void publishPresence(null)
+    }
+  }, 60_000)
+}

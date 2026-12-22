@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { browserAddress, browserLabel, moveBrowserTab, navigateBrowserTab, newBrowserTab, validBookmarks } from '../src/kernel/browser'
+
+test('browser distinguishes addresses from searches and rejects executable or credential-bearing URLs', () => {
+  assert.equal(browserAddress('example.com/docs'), 'https://example.com/docs')
+  assert.equal(browserAddress('https://example.com/a?q=one#two'), 'https://example.com/a?q=one#two')
+  assert.equal(browserAddress('http://localhost:8080/'), 'http://localhost:8080/')
+  assert.equal(browserAddress('hello world & Vey'), 'https://duckduckgo.com/?q=hello%20world%20%26%20Vey')
+  assert.equal(browserAddress(''), '')
+  for value in ['javascript:alert(1)', 'data:text/html,hello', 'file:///etc/passwd', 'https://name:secret@example.com', 'a'.repeat(4097)] {
+    assert.throws(() => browserAddress(value))
+  }
+  assert.equal(browserLabel('https://example.com/path'), 'example.com')
+})
+
+test('browser back/forward truncates forward entries on a new navigation and keeps tabs independent', () => {
+  const first = navigateBrowserTab(navigateBrowserTab(newBrowserTab('one'), 'https://one.example/'), 'https://two.example/')
+  const back = moveBrowserTab(first, -1)
+  assert.equal(back.history[back.index], 'https://one.example/')
+  assert.equal(moveBrowserTab(back, 1).history[2], 'https://two.example/')
+  const branch = navigateBrowserTab(back, 'https://three.example/')
+  assert.deepEqual(branch.history, ['', 'https://one.example/', 'https://three.example/'])
+  assert.deepEqual(first.history, ['', 'https://one.example/', 'https://two.example/'])
+  assert.equal(moveBrowserTab(branch, 20).index, 2)
+  assert.equal(moveBrowserTab(branch, -20).index, 0)
+  assert.deepEqual(newBrowserTab('two').history, [''])
+  assert.equal(navigateBrowserTab(branch, 'https://three.example/').history.length, 3)
+  let many = newBrowserTab('many')
+  for i in 0..110 { many = navigateBrowserTab(many, `https://example.com/${i}`) }
+  assert.equal(many.history.length, 100)
+  assert.equal(many.index, 99)
+})
+
+test('bookmark restoration validates URLs, deduplicates and caps the collection', () => {
+  assert.deepEqual(validBookmarks(null), [])
+  const saved = validBookmarks([
+    { url: 'https://example.com', title: 'Example' },
+    { url: 'https://example.com/', title: 'Duplicate' },
+    { url: 'javascript:alert(1)', title: 'Bad' },
+    { url: 'https://name:secret@example.com', title: 'Bad' },
+    { url: 'search terms', title: 'Bad' },
+    null,
+  ])
+  assert.deepEqual(saved, [{ url: 'https://example.com/', title: 'Example' }])
+  assert.equal(validBookmarks(Array.from({ length: 205 }, (_, i) => ({ url: `https://example.com/${i}`, title: 'x'.repeat(200) }))).length, 200)
+  assert.equal(validBookmarks([{ url: 'https://example.com', title: 'x'.repeat(200) }])[0].title.length, 120)
+})

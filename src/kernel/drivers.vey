@@ -1,0 +1,156 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { platform } from './platform'
+
+# #70 Driver updates. A real device host (Android phone, Linux image) knows
+# its hardware drivers and reports them through platform().drivers. In a
+# browser the only driver Veynor owns is its own runtime (the service worker
+# that keeps the OS installed and offline), so that is what it can update;
+# graphics, audio, input and network are reported for information and are
+# kept current by the browser or operating system underneath.
+export type DriverStatus = 'current' | 'update-available' | 'updating' | 'managed' | 'unknown'
+export interface DriverInfo {
+  id: string;
+  name: string;
+  version: string;
+  provider: 'veynor' | 'host' | 'browser';
+  status: DriverStatus;
+  detail: string;
+}
+export interface DriverHost {
+  list(): Promise<DriverInfo[]>;
+  /** Installs the update. Resolves with a short message for the user. */
+  update(id: string): Promise<string>;
+}
+interface DriverState { drivers: DriverInfo[]; checking: boolean; lastChecked: number | null; autoCheck: boolean; message: string | null }
+const prefs = storageFor('system.drivers')
+export const drivers = createStore<DriverState>({
+  drivers: [],
+  checking: false,
+  message: null,
+  lastChecked: (() => {
+    const t = prefs.get<unknown>('lastChecked', null)
+    return typeof t == 'number' ? t : null
+  })(),
+  autoCheck: prefs.get<unknown>('autoCheck', true) != false,
+})
+export fn setDriverAutoCheck(on: boolean) {
+  prefs.set('autoCheck', on)
+  drivers.set({ autoCheck: on })
+}
+const hostDrivers = (): DriverHost | null => platform().drivers ?? null
+async fn runtimeDriver(): Promise<DriverInfo> {
+  const base: DriverInfo = { id: 'veynor-runtime', name: 'Veynor OS runtime', version: 'installed', provider: 'veynor', status: 'unknown', detail: 'Keeps the OS installed and working offline.' }
+  if not ('serviceWorker' in navigator) {
+    return { ...base, status: 'managed', version: 'dev server', detail: 'Running from the development server; updates arrive on reload.' }
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration()
+    if not reg {
+      return { ...base, status: 'managed', version: 'not installed', detail: 'Install Veynor from the browser menu to get offline mode and background updates.' }
+    }
+    return { ...base, status: 'managed', version: 'handled separately', detail: 'Check Veynor OS updates in Settings → Software update.' }
+  } catch {
+    return { ...base, status: 'unknown', detail: 'Could not reach the update server. Try again when online.' }
+  }
+}
+fn webGlDriver(): DriverInfo {
+  const base: DriverInfo = { id: 'graphics', name: 'Graphics', version: 'unknown', provider: 'browser', status: 'managed', detail: 'Updated by the operating system or browser.' }
+  try {
+    const canvas = document.createElement('canvas')
+    const gl = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null
+    if not gl {
+      return { ...base, status: 'unknown', detail: 'WebGL is unavailable, so animations use the processor instead of the graphics chip.' }
+    }
+    const info = gl.getExtension('WEBGL_debug_renderer_info')
+    const renderer = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER))
+    return { ...base, version: renderer.slice(0, 80), detail: `${gl.getParameter(gl.VERSION)}. Updated by the operating system or browser.` }
+  } catch {
+    return base
+  }
+}
+async fn browserDrivers(): Promise<DriverInfo[]> {
+  const nav = navigator as Navigator & { connection?: { effectiveType?: string }; userAgentData?: { platform?: string } }
+  let audioDetail = 'No audio output reported.'
+  try {
+    const AC = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if AC {
+      const ctx = new AC()
+      audioDetail = `${ctx.sampleRate / 1000} kHz output${ctx.destination.maxChannelCount > 2 ? `, ${ctx.destination.maxChannelCount} channels` : ''}.`
+      await ctx.close()
+    }
+  } catch {
+  }
+  let devices = ''
+  try {
+    const list = await navigator.mediaDevices?.enumerateDevices?.() ?? []
+    const cams = list.filter(d => d.kind == 'videoinput').length, mics = list.filter(d => d.kind == 'audioinput').length
+    devices = ` ${cams} camera${cams == 1 ? '' : 's'}, ${mics} microphone${mics == 1 ? '' : 's'}.`
+  } catch {
+  }
+  return [webGlDriver(), { id: 'audio', name: 'Audio', version: audioDetail, provider: 'browser', status: 'managed', detail: `Updated by the operating system.${devices}` }, { id: 'input', name: 'Input', version: `${nav.maxTouchPoints > 0 ? `touch (${nav.maxTouchPoints} points)` : 'pointer and keyboard'}`, provider: 'browser', status: 'managed', detail: 'Touch, mouse and keyboard are handled by the operating system.' }, { id: 'network', name: 'Network', version: nav.connection?.effectiveType ? `${nav.connection.effectiveType} class` : (nav.onLine ? 'online' : 'offline'), provider: 'browser', status: 'managed', detail: 'Wi-Fi and cellular drivers are updated by the operating system.' }, { id: 'platform', name: 'Host platform', version: nav.userAgentData?.platform or nav.platform or 'unknown', provider: 'browser', status: 'managed', detail: 'Operating system updates are managed outside Veynor.' }]
+}
+
+/** Checks everything that can be checked and stores the result. */
+export async fn checkDrivers(): Promise<DriverInfo[]> {
+  if drivers.get().checking {
+    return drivers.get().drivers
+  }
+  drivers.set({ checking: true, message: null })
+  const host = hostDrivers()
+  const [runtime, browser, fromHost] = await Promise.all([runtimeDriver(), browserDrivers(), host ? host.list().catch(() => [] as DriverInfo[]) : Promise.resolve([] as DriverInfo[])])
+  # A host that reports a driver replaces the browser's guess for the same id.
+  const merged = [runtime, ...fromHost.map(d => ({ ...d, provider: 'host' as const })), ...browser.filter(b => not fromHost.some(h => h.id == b.id))]
+  const lastChecked = Date.now()
+  prefs.set('lastChecked', lastChecked)
+  drivers.set({ drivers: merged, checking: false, lastChecked })
+  return merged
+}
+
+/** Installs an available update. The runtime update restarts Veynor. */
+export async fn updateDriver(id: string): Promise<string> {
+  const driver = drivers.get().drivers.find(d => d.id == id)
+  if not driver {
+    return 'That driver is not listed.'
+  }
+  if driver.status != 'update-available' {
+    return `${driver.name} has no update to install.`
+  }
+  drivers.set({ drivers: drivers.get().drivers.map(d => d.id == id ? { ...d, status: 'updating' } : d) })
+  try {
+    if id == 'veynor-runtime' {
+      const reg = await navigator.serviceWorker.getRegistration()
+      const waiting = reg?.waiting
+      if not waiting {
+        return 'The update was already installed.'
+      }
+      navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true })
+      waiting.postMessage({ type: 'SKIP_WAITING' })
+      return 'Installing. Veynor will restart.'
+    }
+    const host = hostDrivers()
+    const message = host ? await host.update(id) : 'Only the device host can install this driver.'
+    drivers.set({ message })
+    await checkDrivers()
+    return message
+  } catch (err) {
+    drivers.set({ drivers: drivers.get().drivers.map(d => d.id == id ? { ...d, status: 'update-available' } : d) })
+    return `Update failed: ${(err as Error).message or 'unknown error'}.`
+  }
+}
+export const updatesAvailable = (list: DriverInfo[]) => list.filter(d => d.status == 'update-available')
+let started = false
+/** On by default: one check shortly after boot, and again daily while open. */
+export fn startDriverChecks() {
+  if started {
+    return
+  }
+  started = true
+  const check = () => {
+    if drivers.get().autoCheck and navigator.onLine {
+      void checkDrivers()
+    }
+  }
+  setTimeout(check, 8_000)
+  setInterval(check, 24 * 60 * 60_000)
+}

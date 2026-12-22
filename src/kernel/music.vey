@@ -1,0 +1,156 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { clearFiles, filesStore, keepFilesWhileLocked, type LocalFile } from './files'
+import { system } from './system'
+import { fileKind } from './fileFinder'
+import { media, onEnded, player, type Track } from './media'
+import {
+  addToPlaylist, addToQueue, cleanPlaylistName, cleanPlaylists, EMPTY_QUEUE, makeQueue, movePlaylistSong, nextIndex, playNext,
+  previousIndex, pruneQueue, removeFromPlaylist, removeFromQueue, renamePlaylist, setShuffle, songKey, parseSongName, MAX_PLAYLISTS,
+  type Playlist, type Queue, type Repeat,
+} from './musicLogic'
+
+export interface MusicTrack extends Track { fileId: string; key: string; artist: string | null; added: number }
+
+/** Audio files from Files, as songs. The id stays `music:<file id>` so search and the player keep working. */
+export fn musicTracks(files: LocalFile[]): MusicTrack[] {
+  return files.filter(item => fileKind(item.file) == 'audio').map((item, order) => {
+    const parsed = parseSongName(item.file.name)
+    return {
+      id: `music:${item.id}`, fileId: item.id, appId: 'music',
+      key: songKey(item.file.name, item.file.size), artist: parsed.artist, added: order,
+      title: parsed.title, subtitle: parsed.artist ?? 'On this device', src: item.url,
+    }
+  }).sort((a, b) => a.title.localeCompare(b.title) or a.id.localeCompare(b.id))
+}
+
+// ── what is remembered: favorites, playlists, shuffle and repeat. Only song names and sizes, never the audio. ──
+interface Saved { favorites: string[]; playlists: Playlist[]; shuffle: boolean; repeat: Repeat }
+const saved = storageFor('music.library')
+const readSaved = (): Saved => {
+  const raw = saved.get<Partial<Saved>>('state', {})
+  const favorites = Array.isArray(raw.favorites) ? [...new Set(raw.favorites.filter((k): k is string => typeof k == 'string' and k.length < 300))].slice(0, 5000) : []
+  return { favorites, playlists: cleanPlaylists(raw.playlists), shuffle: raw.shuffle == true, repeat: raw.repeat == 'all' or raw.repeat == 'one' ? raw.repeat : 'off' }
+}
+export const library = createStore<Saved>(readSaved())
+fn keep(patch: Partial<Saved>) {
+  const next = { ...library.get(), ...patch }
+  library.set(next)
+  saved.set('state', next)
+}
+
+export const libraryControls = {
+  toggleFavorite(key: string) {
+    const list = library.get().favorites
+    keep({ favorites: list.includes(key) ? list.filter(k => k != key) : [...list, key] })
+  },
+  /** Returns the new playlist id, or null when the name is empty or there are too many playlists. */
+  createPlaylist(name: string): string | null {
+    const clean = cleanPlaylistName(name)
+    if not clean or library.get().playlists.length >= MAX_PLAYLISTS {
+      return null
+    }
+    const id = `pl-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`
+    keep({ playlists: [...library.get().playlists, { id, name: clean, keys: [] }] })
+    return id
+  },
+  renamePlaylist: (id: string, name: string) => keep({ playlists: renamePlaylist(library.get().playlists, id, name) }),
+  deletePlaylist: (id: string) => keep({ playlists: library.get().playlists.filter(p => p.id != id) }),
+  addToPlaylist: (id: string, key: string) => keep({ playlists: addToPlaylist(library.get().playlists, id, key) }),
+  removeFromPlaylist: (id: string, key: string) => keep({ playlists: removeFromPlaylist(library.get().playlists, id, key) }),
+  moveInPlaylist: (id: string, key: string, direction: -1 | 1) => keep({ playlists: movePlaylistSong(library.get().playlists, id, key, direction) }),
+  setShuffle(on: boolean) {
+    keep({ shuffle: on })
+    queue.set({ queue: setShuffle(queue.get().queue, on) })
+  },
+  cycleRepeat() {
+    const order: Repeat[] = ['off', 'all', 'one']
+    keep({ repeat: order[(order.indexOf(library.get().repeat) + 1) % order.length] })
+  },
+}
+
+// ── the play queue (lives for the session, like the files it points at) ───────────────────────────
+export const queue = createStore<{ queue: Queue }>({ queue: EMPTY_QUEUE })
+const byId = (id: string): MusicTrack | undefined => musicTracks(filesStore.get().files).find(t => t.id == id)
+
+fn playAt(q: Queue, index: number | null) {
+  if index == null {
+    queue.set({ queue: q })
+    media.stop()
+    return
+  }
+  const track = byId(q.order[index])
+  queue.set({ queue: { ...q, index } })
+  if track {
+    void media.play(track)
+  }
+}
+
+export const musicControls = {
+  /** Play `id`, and make `ids` (what the person was looking at) the queue. */
+  playFrom(ids: string[], id: string) {
+    const q = makeQueue(ids, id, library.get().shuffle)
+    playAt(q, q.index >= 0 ? q.index : null)
+  },
+  next() {
+    const q = queue.get().queue
+    playAt(q, nextIndex(q, library.get().repeat, false))
+  },
+  previous() {
+    const q = queue.get().queue
+    const at = previousIndex(q, library.get().repeat, player.get().time)
+    if at == q.index {
+      media.seek(0)
+      void media.play(byId(q.order[q.index]) ?? player.get().track!)
+    } else {
+      playAt(q, at)
+    }
+  },
+  playNext: (id: string) => queue.set({ queue: playNext(queue.get().queue, id) }),
+  addToQueue: (id: string) => queue.set({ queue: addToQueue(queue.get().queue, id) }),
+  removeFromQueue: (id: string) => queue.set({ queue: removeFromQueue(queue.get().queue, id) }),
+  jumpTo(id: string) {
+    const q = queue.get().queue
+    const at = q.order.indexOf(id)
+    if at >= 0 {
+      playAt(q, at)
+    }
+  },
+}
+
+// Music keeps playing when the device locks: the song now playing and the queue behind it stay in memory (see files.vey), nothing else.
+// When the music stops while locked (the queue ends, or it is stopped), whatever was kept is wiped too.
+keepFilesWhileLocked(files => {
+  const now = player.get().track
+  if not now or now.appId != 'music' { return [] }
+  const ids = new Set([...queue.get().queue.order, now.id])
+  const keep = new Set(musicTracks(files).filter(t => ids.has(t.id)).map(t => t.fileId))
+  return files.filter(f => keep.has(f.id))
+})
+player.subscribe(() => {
+  if system.get().locked and not player.get().track and filesStore.get().files.length { clearFiles() }
+})
+# Playback uses the shared OS player. Removing/locking the imported collection also stops a local song and
+# clears songs that no longer exist from the queue, and a finished song moves on through the queue.
+filesStore.subscribe(() => {
+  const alive = new Set(musicTracks(filesStore.get().files).map(t => t.id))
+  const current = player.get().track
+  if current?.appId == 'music' and not alive.has(current.id) {
+    media.stop()
+  }
+  const q = queue.get().queue
+  if q.order.some(id => not alive.has(id)) {
+    queue.set({ queue: pruneQueue(q, alive) })
+  }
+})
+onEnded('music', track => {
+  const q = queue.get().queue
+  if q.order[q.index] != track.id {
+    // Played outside the queue (for example from search): start a queue from the library, then move on.
+    const ids = musicTracks(filesStore.get().files).map(t => t.id)
+    const fresh = makeQueue(ids, track.id, false)
+    playAt(fresh, nextIndex(fresh, library.get().repeat, true))
+    return
+  }
+  playAt(q, nextIndex(q, library.get().repeat, true))
+})

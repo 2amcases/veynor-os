@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  SLASH_ITEMS, applyShortcut, applySlash, completeLink, ensureTrailingText, linkQueryAt, neighborId, numberOf, pressBackspaceAtStart, pressEnter, slashMatches, shortcutFor, slashQuery, treeRows,
+  typeInBlock,
+} from '../src/kernel/pagesEditor'
+import { makeDatabase, addRow } from '../src/kernel/databases'
+import { binRoots, deletePage, newBlock, purgePage, type Block, type Page } from '../src/kernel/pages'
+
+# Invented data only.
+const b = (type: Block['type'], text: string, id: string): Block => newBlock(type, text, id)
+const page = (id: string, title: string, parentId: string | null = null, order = 0): Page => ({ id, parentId, order, title, blocks: [newBlock('text', '', `${id}-b`)], updated: 100, rev: 1 })
+
+test('typing a shortcut changes the block, and plain typing just updates the text', () => {
+  const blocks = [b('text', '', 'a')]
+  assert.deepEqual(typeInBlock(blocks, 'a', 'hello').blocks[0].text, 'hello')
+  assert.equal(typeInBlock(blocks, 'a', 'hello').focusId, null)
+  const heading = typeInBlock(blocks, 'a', '## ')
+  assert.deepEqual([heading.blocks[0].type, heading.blocks[0].text, heading.focusId, heading.caret], ['h2', '', 'a', 0])
+  const todo = typeInBlock(blocks, 'a', '[] milk')
+  assert.deepEqual([todo.blocks[0].type, todo.blocks[0].text, todo.blocks[0].checked, todo.caret], ['todo', 'milk', false, 4])
+  const line = typeInBlock([b('text', '', 'a'), b('text', 'after', 'z')], 'a', '---')
+  assert.deepEqual(line.blocks.map(x => x.type), ['divider', 'text'])
+  assert.equal(line.focusId, 'z', 'the cursor moves below the divider')
+  const lastLine = typeInBlock(blocks, 'a', '---')
+  assert.deepEqual(lastLine.blocks.map(x => x.type), ['divider', 'text'], 'a divider at the end gets a text block after it')
+  assert.equal(lastLine.focusId, lastLine.blocks[1].id)
+  const already = typeInBlock([b('bullet', '', 'a')], 'a', '# not a heading')
+  assert.equal(already.blocks[0].type, 'bullet', 'only a plain block reacts to shortcuts')
+  assert.equal(typeInBlock(blocks, 'missing', 'x').blocks, blocks)
+})
+
+test('Enter splits a block, continues lists, leaves an empty list item, and adds a line in code', () => {
+  const split = pressEnter([b('text', 'hello world', 'a')], 'a', 5)
+  assert.deepEqual(split.blocks.map(x => x.text), ['hello', ' world'])
+  assert.equal(split.focusId, split.blocks[1].id)
+  assert.equal(split.caret, 0)
+  assert.deepEqual(pressEnter([b('text', 'end', 'a')], 'a', 3).blocks.map(x => x.text), ['end', ''])
+  const bullets = pressEnter([b('bullet', 'one', 'a')], 'a', 3)
+  assert.deepEqual(bullets.blocks.map(x => x.type), ['bullet', 'bullet'], 'a bullet continues the list')
+  const todos = pressEnter([{ ...b('todo', 'milk', 'a'), checked: true }], 'a', 4)
+  assert.deepEqual(todos.blocks.map(x => x.checked), [true, false], 'the new to-do is not ticked')
+  assert.deepEqual(pressEnter([b('h1', 'Title', 'a')], 'a', 5).blocks.map(x => x.type), ['h1', 'text'], 'a heading is followed by plain text')
+  const leave = pressEnter([b('bullet', '', 'a')], 'a', 0)
+  assert.deepEqual([leave.blocks.length, leave.blocks[0].type, leave.focusId], [1, 'text', 'a'])
+  const code = pressEnter([b('code', 'ab', 'a')], 'a', 1)
+  assert.deepEqual([code.blocks.length, code.blocks[0].text, code.caret], [1, 'a\nb', 2])
+  assert.equal(pressEnter([b('text', 'x', 'a')], 'nope', 0).focusId, null)
+  assert.equal(pressEnter([b('text', 'ab', 'a')], 'a', 99).blocks[0].text, 'ab', 'a cursor past the end is treated as the end')
+})
+
+test('Backspace at the start undoes the style, then joins the block above, and never loses the first block', () => {
+  const styled = pressBackspaceAtStart([b('h1', 'Big', 'a')], 'a')!
+  assert.deepEqual([styled.blocks[0].type, styled.blocks[0].text], ['text', 'Big'])
+  const join = pressBackspaceAtStart([b('text', 'one', 'a'), b('text', 'two', 'b')], 'b')!
+  assert.deepEqual(join.blocks.map(x => x.text), ['onetwo'])
+  assert.deepEqual([join.focusId, join.caret], ['a', 3], 'the cursor lands where the two joined')
+  assert.equal(pressBackspaceAtStart([b('text', 'only', 'a')], 'a'), null)
+  const afterLine = pressBackspaceAtStart([b('divider', '', 'd'), b('text', 'x', 'a')], 'a')!
+  assert.deepEqual(afterLine.blocks.map(x => x.id), ['a'], 'a divider above is removed')
+  assert.equal(pressBackspaceAtStart([b('text', 'x', 'a')], 'nope'), null)
+})
+
+test('moving between blocks skips dividers, and numbered lists count up', () => {
+  const blocks = [b('text', 'a', '1'), b('divider', '', '2'), b('text', 'c', '3')]
+  assert.equal(neighborId(blocks, '1', 1), '3')
+  assert.equal(neighborId(blocks, '3', -1), '1')
+  assert.equal(neighborId(blocks, '1', -1), null)
+  assert.equal(neighborId(blocks, '3', 1), null)
+  const list = [b('number', 'a', '1'), b('number', 'b', '2'), b('text', 'x', '3'), b('number', 'c', '4')]
+  assert.deepEqual([0, 1, 3].map(i => numberOf(list, i)), [1, 2, 1], 'a plain block restarts the count')
+  assert.equal(ensureTrailingText([b('divider', '', 'd')]).length, 2)
+  assert.deepEqual(ensureTrailingText([b('text', 'x', 'a')]).length, 1)
+})
+
+test('the slash menu opens only for "/" with no space, filters by name and keywords, and applies a type', () => {
+  assert.equal(slashQuery('/'), '')
+  assert.equal(slashQuery('/Head'), 'head')
+  assert.equal(slashQuery('/a b'), null)
+  assert.equal(slashQuery('hello /'), null)
+  assert.equal(slashMatches('').length, SLASH_ITEMS.length)
+  assert.deepEqual(slashMatches('head').map(i => i.type), ['h1', 'h2', 'h3'])
+  assert.deepEqual(slashMatches('check').map(i => i.type), ['todo'])
+  assert.deepEqual(slashMatches('zzz'), [])
+  const todo = applySlash([b('text', '/to', 'a')], 'a', 'todo')
+  assert.deepEqual([todo.blocks[0].type, todo.blocks[0].text, todo.blocks[0].checked, todo.focusId], ['todo', '', false, 'a'])
+  const line = applySlash([b('text', '/div', 'a')], 'a', 'divider')
+  assert.deepEqual(line.blocks.map(x => x.type), ['divider', 'text'])
+  assert.equal(line.focusId, line.blocks[1].id)
+})
+
+test('the [[ picker finds what was typed after the brackets, and completing writes the full link', () => {
+  assert.deepEqual(linkQueryAt('see [[gro', 9), { start: 4, query: 'gro' })
+  assert.deepEqual(linkQueryAt('see [[', 6), { start: 4, query: '' })
+  assert.equal(linkQueryAt('see [[done]] now', 16), null, 'a finished link is not a query')
+  assert.equal(linkQueryAt('see gro', 7), null)
+  assert.equal(linkQueryAt('a [[b\nc', 7), null)
+  assert.equal(linkQueryAt('a [[b [[c', 9)?.query, 'c', 'the nearest [[ wins')
+  assert.deepEqual(completeLink('see [[gro', 9, 'Grocery list'), { text: 'see [[Grocery list]]', caret: 20 })
+  assert.deepEqual(completeLink('see [[gro]] and more', 9, 'Grocery list'), { text: 'see [[Grocery list]] and more', caret: 20 }, 'closing brackets already there are not doubled')
+  assert.deepEqual(completeLink('[[x', 3, 'A [bad] title'), { text: '[[A  bad  title]]', caret: 17 }, 'brackets in a title are cleaned out')
+  assert.deepEqual(completeLink('no link', 7, 'X'), { text: 'no link', caret: 7 })
+})
+
+test('the sidebar tree lists pages in order and shows sub-pages only under opened pages', () => {
+  const pages = [page('a', 'A', null, 0), page('b', 'B', null, 1), page('a1', 'A1', 'a', 0), page('a2', 'A2', 'a', 1), page('a1x', 'A1x', 'a1', 0)]
+  assert.deepEqual(treeRows(pages, new Set()).map(r => [r.page.id, r.depth, r.hasChildren, r.open]), [['a', 0, true, false], ['b', 0, false, false]])
+  assert.deepEqual(treeRows(pages, new Set(['a'])).map(r => r.page.id), ['a', 'a1', 'a2', 'b'])
+  assert.deepEqual(treeRows(pages, new Set(['a', 'a1'])).map(r => [r.page.id, r.depth]), [['a', 0], ['a1', 1], ['a1x', 2], ['a2', 1], ['b', 0]])
+  assert.equal(treeRows(pages, new Set(['b'])).length, 2, 'a page with no sub-pages cannot open')
+  assert.deepEqual(treeRows(deletePage(pages, 'a1', 500), new Set(['a'])).map(r => r.page.id), ['a', 'a2', 'b'], 'binned pages are not listed')
+  const loop = [page('x', 'X', 'y'), page('y', 'Y', 'x')]
+  assert.deepEqual(treeRows(loop, new Set(['x', 'y'])), [], 'a loop with no top level shows nothing, and cannot hang')
+  const table = addRow(makeDatabase([page('db', 'Table')], 'db', 200), 'db', 'Row', 300)
+  assert.deepEqual(treeRows(table, new Set(['db'])).map(r => [r.page.id, r.hasChildren]), [['db', false]], 'a database is a leaf: its rows are not in the tree')
+})
+
+test('the bin lists the top of each deleted group, newest first, and delete forever only works on binned pages', () => {
+  const pages = [page('a', 'A'), page('b', 'B', 'a'), page('c', 'C', 'b'), page('d', 'D', 'a'), page('keep', 'Keep')]
+  const one = deletePage(deletePage(pages, 'd', 500), 'a', 800)
+  assert.deepEqual(binRoots(one).map(p => p.id), ['a', 'd'], 'b and c went with a, d was deleted earlier on its own')
+  assert.deepEqual(binRoots(pages), [])
+  const purged = purgePage(one, 'a')
+  assert.deepEqual(purged.map(p => p.id).sort(), ['d', 'keep'], 'a, b and c are gone for good; d was a separate deletion and stays')
+  assert.equal(purged.find(p => p.id == 'd')!.parentId, null, 'd moves to the top of the bin instead of pointing at a page that is gone')
+  assert.equal(purged.find(p => p.id == 'd')!.deleted, 500)
+  assert.equal(purgePage(pages, 'keep'), pages, 'a live page is never purged')
+  assert.equal(purgePage(one, 'nope'), one)
+  assert.deepEqual(binRoots(purged).map(p => p.id), ['d'])
+})
+
+test('desktop shortcuts: only the listed key combinations mean something, so the browser keeps the rest', () => {
+  const k = (key: string, code = '', mod = false, alt = false, shift = false) => ({ key, code, mod, alt, shift })
+  assert.deepEqual(shortcutFor(k('¡', 'Digit1', true, true)), { kind: 'type', type: 'h1' }, 'works even when Option changes the typed character')
+  assert.deepEqual(shortcutFor(k('0', 'Digit0', true, true)), { kind: 'type', type: 'text' })
+  assert.deepEqual(shortcutFor(k('8', 'Digit8', true, true)), { kind: 'type', type: 'code' })
+  assert.equal(shortcutFor(k('9', 'Digit9', true, true)), null)
+  assert.equal(shortcutFor(k('1', 'Digit1', true, false)), null, 'Cmd+1 switches browser tabs: leave it')
+  assert.equal(shortcutFor(k('b', 'KeyB', true)), null)
+  assert.deepEqual(shortcutFor(k('Enter', 'Enter', true)), { kind: 'tick' })
+  assert.equal(shortcutFor(k('Enter')), null, 'plain Enter is the normal new-block key')
+  assert.deepEqual(shortcutFor(k('ArrowUp', 'ArrowUp', false, true)), { kind: 'move', by: -1 })
+  assert.deepEqual(shortcutFor(k('ArrowDown', 'ArrowDown', false, true)), { kind: 'move', by: 1 })
+  assert.equal(shortcutFor(k('ArrowUp', 'ArrowUp', false, true, true)), null)
+})
+
+test('desktop shortcuts: change a block, tick a to-do, move a block, and leave impossible ones alone', () => {
+  const blocks = [b('text', 'one', 'a'), b('text', 'two', 'b'), b('divider', '', 'd'), b('text', '', 'e')]
+  const heading = applyShortcut(blocks, 'b', { kind: 'type', type: 'h2' })
+  assert.deepEqual(heading.blocks.map(x => x.type), ['text', 'h2', 'divider', 'text'])
+  assert.equal(heading.blocks[1].text, 'two')
+  assert.deepEqual([heading.focusId, heading.caret], ['b', 3])
+  const ticked = applyShortcut(applyShortcut(blocks, 'a', { kind: 'tick' }).blocks, 'a', { kind: 'tick' })
+  assert.equal(ticked.blocks[0].type, 'todo')
+  assert.equal(ticked.blocks[0].checked, true, 'first press makes a to-do, second ticks it')
+  assert.equal(applyShortcut(ticked.blocks, 'a', { kind: 'tick' }).blocks[0].checked, false)
+  assert.deepEqual(applyShortcut(blocks, 'b', { kind: 'move', by: -1 }).blocks.map(x => x.id), ['b', 'a', 'd', 'e'])
+  assert.equal(applyShortcut(blocks, 'a', { kind: 'move', by: -1 }).blocks, blocks, 'the top block cannot go up')
+  assert.equal(applyShortcut(blocks, 'e', { kind: 'move', by: 1 }).blocks, blocks, 'the last block cannot go down')
+  assert.equal(applyShortcut(blocks, 'd', { kind: 'type', type: 'h1' }).blocks, blocks, 'a divider is left alone')
+  assert.equal(applyShortcut(blocks, 'zzz', { kind: 'tick' }).blocks, blocks)
+  assert.equal(applyShortcut(blocks, 'e', { kind: 'type', type: 'code' }).blocks[3].type, 'code')
+  assert.equal(applyShortcut(blocks, 'e', { kind: 'type', type: 'code' }).blocks.length, 4, 'no extra block is added')
+})

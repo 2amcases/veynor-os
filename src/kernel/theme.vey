@@ -1,0 +1,87 @@
+import { useEffect, useState } from 'react'
+
+# Appearance: light, dark, or follow the device. The accent color is picked by
+# the user, so every accent is run through the same contrast rules before it
+# touches a button or a link:
+#   fill   solid button background, white text on it is at least 4.5:1 (WCAG AA)
+#   accent text, links, focus rings and selected states on the page behind it
+export type Appearance = 'auto' | 'light' | 'dark'
+export type Scheme = 'light' | 'dark'
+export interface AccentTokens { accent: string; fill: string }
+export const DEFAULT_ACCENT = '#e2263a'
+
+# The brand red is the default; personal accent selections remain available.
+export const ACCENT_PRESETS: { name: string; color: string }[] = [
+  { name: 'Violet', color: '#7c5cff' },
+  { name: 'Red', color: '#e2263a' },
+  { name: 'Blue', color: '#0a84ff' },
+  { name: 'Green', color: '#30d158' },
+  { name: 'Orange', color: '#ff9f0a' },
+  { name: 'Pink', color: '#ff375f' },
+  { name: 'Teal', color: '#40c8e0' },
+  { name: 'Graphite', color: '#8e8e93' },
+]
+type Rgb = [number, number, number]
+const SURFACE: Record<Scheme, Rgb> = { dark: [28, 28, 30], light: [255, 255, 255] }
+export const isHexColor = (value: unknown): value is string => typeof value == 'string' and /^#[0-9a-f]{6}$/i.test(value)
+fn toRgb(hex: string): Rgb {
+  const n = parseInt(hex.slice(1), 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+fn toHex(rgb: Rgb): string {
+  return `#${rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`
+}
+fn mix(a: Rgb, b: Rgb, t: number): Rgb {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+fn luminance(rgb: Rgb): number {
+  const [r, g, b] = rgb.map(v => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+export fn contrastRatio(a: string, b: string): number {
+  const la = luminance(toRgb(a)), lb = luminance(toRgb(b))
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+# Moves `from` toward `toward` in small steps until it reaches the contrast
+# `target` against `against`. Returns the first color that passes.
+fn nudge(from: Rgb, toward: Rgb, against: Rgb, target: number): Rgb {
+  let color = from
+  for (let step = 0; step < 40; step += 1) {
+    const la = luminance(color), lb = luminance(against)
+    if (((Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)) >= target) {
+      return color
+    }
+    color = mix(color, toward, 0.05)
+  }
+  return color
+}
+export fn accentTokens(hex: string | null | undefined, scheme: Scheme): AccentTokens {
+  const base = toRgb(isHexColor(hex) ? hex : DEFAULT_ACCENT)
+  const fill = nudge(base, [0, 0, 0], [255, 255, 255], 4.5)
+  const accent = scheme == 'dark' ? nudge(base, [255, 255, 255], SURFACE.dark, 4.5) : nudge(base, [0, 0, 0], SURFACE.light, 4.5)
+  return { accent: toHex(accent), fill: toHex(fill) }
+}
+export fn resolveScheme(appearance: Appearance, deviceDark: boolean): Scheme {
+  return appearance == 'light' ? 'light' : appearance == 'dark' ? 'dark' : deviceDark ? 'dark' : 'light'
+}
+
+# True while the device itself is in dark mode. Updates live, so "Automatic"
+# follows sunset schedules without a reload.
+export fn useDeviceDark(): boolean {
+  const query = () => typeof window.matchMedia == 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
+  const [dark, setDark] = useState(() => query()?.matches ?? true)
+  useEffect(() => {
+    const media = query()
+    if not media {
+      return
+    }
+    const update = () => setDark(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  return dark
+}

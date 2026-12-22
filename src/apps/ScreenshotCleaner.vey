@@ -1,0 +1,30 @@
+import { useState } from 'react'
+import { AppPage, Section } from './ui'
+import { filesStore, importFiles } from '../kernel/files'
+import { fileKind } from '../kernel/fileFinder'
+import { Icon } from '../shell/icons'
+const screenshotName = /(?:screenshot|screen[ _-]?shot|screen[ _-]?capture|screencap|截屏|スクリーンショット)/i
+const sizeLabel = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`
+export default fn ScreenshotCleaner() {
+  const files = filesStore.use(state => state.files)
+  const [review, setReview] = useState<Record<string, boolean>>({})
+  const items = files.filter(item => fileKind(item.file) == 'photo').map(item => ({ ...item, selected: review[item.id] ?? screenshotName.test(item.file.name) }))
+  const selected = items.filter(item => item.selected)
+  const toggle = (id: string) => setReview({ ...review, [id]: not items.find(item => item.id == id)?.selected })
+  return <AppPage title="Screenshot Cleaner">
+    <Section label="Review screenshots">
+      <label className="duplicate-drop"><span className="unzip-glyph" aria-hidden="true"><Icon name="screenshot-cleaner" size={40} weight={1.5} /></span><strong>Add images</strong><span className="muted small">Reviews your Photos library locally using filenames.</span><input type="file" accept="image/*" multiple onChange={event => {
+        if event.target.files?.length {
+          importFiles(event.target.files, { append: true })
+        }
+        event.target.value = ''
+      }} /></label>
+      <p className="muted small" role="status">{selected.length} marked in {items.length} library images.</p>
+      {!!selected.length and <div className="row gap"><button className="btn" onClick={() => setReview(Object.fromEntries(items.map(item => [item.id, false])))}>Keep selected</button><button className="btn ghost" onClick={() => setReview(Object.fromEntries(items.map(item => [item.id, not item.selected])))}>Invert review</button></div>}
+    </Section>
+    {items.length > 0 and <Section label={`${selected.length} marked for cleanup`}>
+      <div className="photo-grid">{items.map(item => <button className={`photo-card screenshot-card ${item.selected ? 'marked' : ''}`} key={item.id} onClick={() => toggle(item.id)} aria-pressed={item.selected}><img src={item.url} alt={item.file.name} loading="lazy" /><span className="photo-card-name">{item.file.name}</span><span className="muted small">{sizeLabel(item.file.size)}· {item.selected ? 'Marked' : 'Keep'}</span></button>)}</div>
+      <p className="muted small duplicate-note">VeynorOS cannot delete files from a browser’s file picker. After reviewing, remove the marked originals in your device’s Photos or Files app.</p>
+    </Section>}
+  </AppPage>
+}

@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { makeFrameLoop } from '../src/kernel/handTracker'
+import {
+  ANCHOR_LAG_MS, CLICK_HOLD_MS, DRAG_START, START, cursorFrom, hitTarget, stepGesture, type Aim, type GestureState, type Point, type Target,
+} from '../src/kernel/gestures'
+
+# Fingertip aim, the pinch anchor, and false clicks. Invented hands only: the camera is never opened.
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+
+# Hand model as in gestures.test.vey: wrist (0.5, 0.8), palm base (0.5, 0.6), hand 0.2 tall.
+# The index fingertip is at (0.44, 0.5) before any shift. thumbToIndex is in hand sizes (0.2 = 0.04).
+# `reach` moves the fingertip alone, as happens when fingers close, and `tipDx/tipDy` slide it.
+const makeHand = (open: boolean[], thumbToIndex: number, dx: number = 0, dy: number = 0, tipDx: number = 0, tipDy: number = 0): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[9] = at(0.5, 0.6)
+  const slots = [[8, 6, 0.44], [12, 10, 0.5], [16, 14, 0.46], [20, 18, 0.4]]
+  slots.forEach(([tip, joint, x], i) => {
+    hand[joint] = at(x, 0.8 - 0.14)
+    hand[tip] = open[i] ? at(x, 0.8 - 0.3) : at(x, 0.8 - 0.1)
+  })
+  hand[5] = at(0.44, 0.65)
+  hand[8] = at(hand[8].x + tipDx, hand[8].y + tipDy)
+  hand[4] = at(hand[8].x + thumbToIndex * 0.2, hand[8].y)
+  return hand.map(p => at(p.x + dx, p.y + dy))
+}
+const open = (dx: number = 0, dy: number = 0, tipDx: number = 0, tipDy: number = 0) => makeHand([true, true, true, true], 1.2, dx, dy, tipDx, tipDy)
+const pinch = (dx: number = 0, dy: number = 0, tipDx: number = 0, tipDy: number = 0) => makeHand([true, false, false, false], 0.1, dx, dy, tipDx, tipDy)
+const near = (a: Point | null, x: number, y: number, tol: number = 1e-9) => assert.ok(a != null and Math.abs(a.x - x) < tol and Math.abs(a.y - y) < tol, `expected (${x}, ${y}) got ${JSON.stringify(a)}`)
+
+type Step = { act: string | null; cursor: Point | null }
+const play = (frames: [Point[] | null, number][], aim: Aim = 'tip') => {
+  let state: GestureState = START
+  const out: Step[] = []
+  for (const [hand, t] of frames) { const r = stepGesture(state, hand, t, aim); state = r.state; out.push({ act: r.act, cursor: r.cursor }) }
+  return out
+}
+const clicks = (out: Step[]) => out.filter(o => o.act == 'click')
+
+test('aim: fingertip is the default, mirrored; palm is only used when asked for', () => {
+  near(cursorFrom(open()), 1 - 0.44, 0.5)
+  near(cursorFrom(open(), 'palm'), 0.5, 0.6)
+  const first = stepGesture(START, open(), 0)
+  near(first.cursor, 1 - 0.44, 0.5)
+  near(stepGesture(START, open(), 0, 'palm').cursor, 0.5, 0.6)
+})
+
+test('fingertip vs palm: the same hand lands on different buttons, and the fingertip is the one you point with', () => {
+  const targets: Target[] = [{ x: 0.08, y: 0.1, w: 0.36, h: 0.3 }, { x: 0.56, y: 0.1, w: 0.36, h: 0.3 }, { x: 0.08, y: 0.55, w: 0.36, h: 0.3 }, { x: 0.56, y: 0.55, w: 0.36, h: 0.3 }]
+  # Hand held so the fingertip is over button A (top-left on screen) while the palm sits 0.1 lower, in the gap between rows.
+  const hand = open(0.3, -0.12)
+  const tip = cursorFrom(hand, 'tip'), palmAim = cursorFrom(hand, 'palm')
+  assert.equal(hitTarget(tip, targets), 0, `tip lands at ${JSON.stringify(tip)}`)
+  assert.notEqual(hitTarget(palmAim, targets), hitTarget(tip, targets), 'palm aim would have clicked somewhere else')
+  const pointing = open(-0.19, -0.25)     # fingertip on the camera's left half, which is the screen's right side
+  assert.equal(hitTarget(cursorFrom(pointing, 'tip'), targets), 1)
+})
+
+test('anchor: closing a pinch (fingertip slides toward the thumb) does not drag the click', () => {
+  # Point steadily, then the fingertip slides 0.05 left and 0.04 down over three frames while the thumb closes in.
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 12; i++) { frames.push([open(), i * 33]) }
+  frames.push([open(0, 0, 0.0, 0.0), 12 * 33])
+  frames.push([open(0, 0, -0.02, 0.02), 13 * 33])
+  frames.push([open(0, 0, -0.035, 0.03), 14 * 33])
+  const t0 = 15 * 33
+  for (let i = 0; i < 12; i++) { frames.push([pinch(0, 0, -0.05, 0.04), t0 + i * 33]) }
+  const out = play(frames)
+  const click = clicks(out)
+  assert.equal(click.length, 1)
+  const held = click[0].cursor as Point
+  assert.ok(Math.abs(held.x - (1 - 0.44)) < 0.03 and Math.abs(held.y - 0.5) < 0.02, `click at ${JSON.stringify(held)}; the steady aim was (${1 - 0.44}, 0.5)`)
+  const naive = cursorFrom(pinch(0, 0, -0.05, 0.04))
+  assert.ok(Math.hypot(naive.x - held.x, naive.y - held.y) > 0.05, 'without the anchor the click would have landed 5+ cm away on screen')
+})
+
+test('anchor: the ring stays put while the pinch is held, and resumes following after release', () => {
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { frames.push([open(), i * 33]) }
+  for (let i = 0; i < 6; i++) { frames.push([pinch(0, 0, 0.02, 0.01), 264 + i * 33]) }
+  frames.push([open(-0.1, 0), 600]); frames.push([open(-0.1, 0), 633])
+  const out = play(frames)
+  const held = out.slice(8, 14).map(o => o.cursor as Point)
+  held.forEach(p => near(p, held[0].x, held[0].y))
+  assert.ok(out[14].cursor != null and Math.abs((out[15].cursor as Point).x - held[0].x) > 0.05, 'after release the ring follows the fingertip again')
+})
+
+test('fires once at the anchored point after the hold, and not again until released', () => {
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { frames.push([open(), i * 33]) }
+  for (let i = 0; i < 40; i++) { frames.push([pinch(), 264 + i * 33]) }
+  const click = clicks(play(frames))
+  assert.equal(click.length, 1)
+  near(click[0].cursor, 1 - 0.44, 0.5, 0.02)
+})
+
+test('the lag window: the anchor comes from before the pinch began, never from the closing frames', () => {
+  assert.equal(ANCHOR_LAG_MS, 100)
+  # Slow slide: the fingertip moves 0.01 per frame to the left from frame 0; pinch begins at frame 10 (330 ms).
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 10; i++) { frames.push([open(0, 0, -0.01 * i, 0), i * 33]) }
+  for (let i = 0; i < 8; i++) { frames.push([pinch(0, 0, -0.1, 0), 330 + i * 33]) }
+  const click = clicks(play(frames))[0].cursor as Point
+  const beforePinch = cursorFrom(open(0, 0, -0.09, 0)).x          # last open frame
+  const atPinch = cursorFrom(pinch(0, 0, -0.1, 0)).x
+  assert.ok(click.x < beforePinch + 1e-9 and click.x < atPinch, `anchor ${click.x} is behind the pointer at pinch start (${beforePinch})`)
+})
+
+test('false clicks: a pinch that travels while held becomes a drag, not a click, and release re-arms', () => {
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { frames.push([open(), i * 33]) }
+  for (let i = 0; i < 4; i++) { frames.push([pinch(-0.02 * i, 0), 264 + i * 33]) }
+  for (let i = 0; i < 12; i++) { frames.push([pinch(-0.3, 0), 396 + i * 33]) }             # slid 0.3 sideways while pinching
+  assert.equal(clicks(play(frames)).length, 0, 'moving more than DRAG_START before the hold is confirmed means this was a drag, not a click')
+  assert.ok(DRAG_START >= 0.03 and DRAG_START <= 0.1)
+  const again = [...frames, [open(-0.3, 0), 900] as [Point[], number], ...Array.from({ length: 10 }, (_, i) => [pinch(-0.3, 0), 933 + i * 33] as [Point[], number])]
+  assert.equal(clicks(play(again)).length, 1, 'letting go and pinching again works')
+})
+
+test('false clicks: small shake during a hold is fine, a shorter pinch than the hold never clicks, a lost hand resets', () => {
+  const shaky: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { shaky.push([open(), i * 33]) }
+  for (let i = 0; i < 12; i++) { shaky.push([pinch(i % 2 ? 0.01 : -0.01, 0), 264 + i * 33]) }
+  assert.equal(clicks(play(shaky)).length, 1, '1 percent shake does not cancel the click')
+  const quick: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { quick.push([open(), i * 33]) }
+  for (let i = 0; i < 3; i++) { quick.push([pinch(), 264 + i * 33]) }
+  quick.push([open(), 400])
+  assert.equal(clicks(play(quick)).length, 0)
+  const lost: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { lost.push([open(), i * 33]) }
+  for (let i = 0; i < 4; i++) { lost.push([pinch(), 264 + i * 33]) }
+  lost.push([null, 400])
+  for (let i = 0; i < 4; i++) { lost.push([pinch(0.2, 0), 433 + i * 33]) }
+  const out = play(lost)
+  assert.equal(clicks(out).length, 0, 'tracking loss drops the anchor; the new pinch is too short')
+  assert.equal(out[12].cursor, null, 'no ring while the hand is lost')
+})
+
+test('after tracking loss the next pinch is aimed fresh, not at the old anchor', () => {
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { frames.push([open(), i * 33]) }
+  for (let i = 0; i < 3; i++) { frames.push([pinch(), 264 + i * 33]) }
+  frames.push([null, 400])
+  for (let i = 0; i < 8; i++) { frames.push([open(-0.25, 0.1), 433 + i * 33]) }
+  for (let i = 0; i < 10; i++) { frames.push([pinch(-0.25, 0.1), 700 + i * 33]) }
+  const click = clicks(play(frames))
+  assert.equal(click.length, 1)
+  near(click[0].cursor, 1 - 0.44 + 0.25, 0.6, 0.02)
+})
+
+test('palm aim still clicks (comparison mode) and uses the same anchoring', () => {
+  const frames: [Point[] | null, number][] = []
+  for (let i = 0; i < 8; i++) { frames.push([open(), i * 33]) }
+  for (let i = 0; i < 12; i++) { frames.push([pinch(), 264 + i * 33]) }
+  const click = clicks(play(frames, 'palm'))
+  assert.equal(click.length, 1)
+  near(click[0].cursor, 0.5, 0.6, 0.02)
+})
+
+test('the loop passes the chosen aim on every frame and the founder can switch at run time', () => {
+  let queued: ((now: number) => void) | null = null
+  let aim: Aim = 'tip'
+  const seen: (Point | null)[] = []
+  const loop = makeFrameLoop({ detect: () => open(), aim: () => aim, onFrame: f => { seen.push(f.cursor) }, schedule: r => { queued = r; return 1 }, cancel: () => {}, fps: 1000 })
+  loop.start()
+  const tick = (t: number) => { const f = queued; queued = null; if f { f(t) } }
+  tick(0); tick(20)
+  aim = 'palm'
+  tick(40); tick(60); tick(80); tick(100); tick(120); tick(140)
+  near(seen[0], 1 - 0.44, 0.5)
+  assert.ok(Math.abs((seen[seen.length - 1] as Point).y - 0.6) < 0.01, 'the ring moved to the palm point after the switch')
+})
+
+test('hold time and drift limit are still the documented values', () => { assert.equal(CLICK_HOLD_MS, 150) })

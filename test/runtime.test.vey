@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Resolve the app's bundler-style extensionless imports for Node's type
+# stripping runner. Use only an isolated, in-memory browser storage stub.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() {
+      return values.size
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { commands, registerApps, system } = await import('../src/kernel/system.vey')
+const { filesStore, importFiles, removeFile, clearFiles } = await import('../src/kernel/files.vey')
+const { createVault, openVault, closeVault, secureStorageFor } = await import('../src/kernel/vault.vey')
+registerApps(['notes', 'files', 'settings'].map(id => ({ id, name: id, icon: '', tint: ['#000', '#000'], component: () => null })))
+after(async () => {
+  clearFiles()
+  await closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+test('search destinations reuse and restore the existing app window', () => {
+  commands.unlock()
+  assert.equal(commands.openApp('notes', { id: 'first-note' }), true)
+  const window = system.get().windows[0]
+  commands.minimize(window.id)
+  commands.openApp('notes', { id: 'second-note' })
+  assert.equal(system.get().windows.length, 1)
+  assert.equal(system.get().windows[0].minimized, false)
+  assert.equal(system.get().windows[0].target?.id, 'second-note')
+  assert.equal(system.get().focused, window.id)
+  const previous = system.get().windows[0].target
+  commands.openApp('notes', { id: 'second-note' })
+  assert.notEqual(system.get().windows[0].target, previous, 'reselecting the same destination emits a new navigation')
+  assert.equal(commands.openApp('unavailable'), false)
+  commands.clearAppTarget(window.id)
+  assert.equal(system.get().windows[0].target, undefined, 'dismissed previews do not reopen on app switches')
+  assert.equal(system.get().focused, window.id)
+})
+test('locking closes search and prevents reopening it', async () => {
+  commands.toggleSearch(true)
+  assert.equal(system.get().searchOpen, true)
+  commands.lock()
+  assert.equal(system.get().searchOpen, false)
+  commands.toggleSearch(true)
+  assert.equal(system.get().searchOpen, false)
+  await closeVault()
+})
+test('files survive app switches and release URLs on remove, replace and lock', async () => {
+  commands.unlock()
+  importFiles([new File(['original'], 'launch.txt', { type: 'text/plain' })])
+  const first = filesStore.get().files[0]
+  commands.openApp('settings')
+  commands.openApp('files')
+  assert.equal(filesStore.get().files[0].id, first.id)
+  assert.equal(await (await fetch(first.url)).text(), 'original')
+  removeFile(first.id)
+  assert.equal(filesStore.get().files.length, 0)
+  await assert.rejects(fetch(first.url))
+  importFiles([new File(['old'], 'old.txt')])
+  const replaced = filesStore.get().files[0].url
+  importFiles([new File(['new'], 'new.txt')])
+  await assert.rejects(fetch(replaced))
+  const locked = filesStore.get().files[0].url
+  commands.lock()
+  assert.equal(filesStore.get().files.length, 0, 'files clear synchronously, before vault writes finish')
+  await assert.rejects(fetch(locked))
+  importFiles([new File(['blocked'], 'locked.txt')])
+  assert.equal(filesStore.get().files.length, 0)
+  await closeVault()
+})
+test('old tasks migrate to encrypted storage and remain available after unlock', async () => {
+  const tasks = [{ id: 'task', title: 'Private work block', due: '', minutes: 25, done: false }]
+  values.set('veynor:todo:items', JSON.stringify(tasks))
+  await createVault('2468')
+  assert.equal(await openVault('2468'), true)
+  const disk = secureStorageFor('todo')
+  assert.deepEqual(disk.get('items', []), tasks)
+  assert.equal(values.has('veynor:todo:items'), false)
+  await closeVault()
+  assert.deepEqual(disk.get('items', []), [])
+  assert.ok(values.has('veynor-vault:data:todo'))
+  assert.ok(not values.get('veynor-vault:data:todo')?.includes('Private work block'))
+  assert.equal(await openVault('2468'), true)
+  assert.deepEqual(disk.get('items', []), tasks)
+})
+test('Finder appends batches and cancelled imports keep live URLs', async () => {
+  commands.unlock()
+  clearFiles()
+  const file = new File(['photo'], 'holiday.jpg', { type: 'image/jpeg' })
+  Object.defineProperty(file, 'webkitRelativePath', { value: 'Holiday/holiday.jpg' })
+  importFiles([file])
+  const original = filesStore.get().files[0]
+  importFiles([new File(['video'], 'clip.mp4')], { append: true })
+  assert.equal(filesStore.get().files.length, 2)
+  assert.equal(filesStore.get().files[0].file.webkitRelativePath, 'Holiday/holiday.jpg')
+  assert.equal(await (await fetch(original.url)).text(), 'photo')
+  importFiles([], { append: true })
+  importFiles([])
+  assert.equal(filesStore.get().files.length, 2)
+  assert.equal(await (await fetch(original.url)).text(), 'photo')
+  const urls = filesStore.get().files.map(item => item.url)
+  commands.lock()
+  assert.equal(filesStore.get().files.length, 0)
+  for url in urls {
+    await assert.rejects(fetch(url))
+  }
+  await closeVault()
+})

@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createRelay, normalizeRoomCode, relayProblem, showRoomCode, waitForAnswer, type Fetcher } from '../src/kernel/secondScreenRelay'
+
+# No network: every request goes to a fake fetch that returns invented answers.
+const reply = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+const noSleep = async () => {}
+
+test('typed room codes are cleaned, and anything that cannot be a code is refused', () => {
+  assert.equal(normalizeRoomCode('k7m2qx'), 'K7M2QX')
+  assert.equal(normalizeRoomCode(' K7M-2QX '), 'K7M2QX')
+  assert.equal(normalizeRoomCode('K7M 2QX'), 'K7M2QX')
+  assert.equal(normalizeRoomCode('K7M2Q'), null, 'too short')
+  assert.equal(normalizeRoomCode('K7M2QXX'), null, 'too long')
+  assert.equal(normalizeRoomCode('K7M2Q0'), null, '0 never appears in a code')
+  assert.equal(normalizeRoomCode('K7M2QO'), null)
+  assert.equal(normalizeRoomCode('K7M2QI'), null)
+  assert.equal(normalizeRoomCode('K7M2Q!'), null)
+  assert.equal(normalizeRoomCode(''), null)
+  assert.equal(showRoomCode('K7M2QX'), 'K7M 2QX')
+})
+
+test('every relay problem has plain words', () => {
+  for code in ['not-found', 'taken', 'forbidden', 'bad-message', 'busy', 'offline', 'something-new'] { assert.ok(relayProblem(code).length > 15, code) }
+})
+
+test('requests are built right: path, method, token, JSON body, no caching', async () => {
+  const seen: { url: string; init: RequestInit }[] = []
+  const fetcher: Fetcher = async (url, init) => { seen.push({ url, init: init! }); return reply(200, { code: 'K7M2QX', hostToken: 't1' }) }
+  const relay = createRelay(fetcher, 'https://relay.test/api/second-screen')
+  const made = await relay.create('VSS2.offer.abc')
+  assert.deepEqual(made, { ok: true, value: { code: 'K7M2QX', hostToken: 't1' } })
+  assert.equal(seen[0].url, 'https://relay.test/api/second-screen/rooms')
+  assert.equal(seen[0].init.method, 'POST')
+  assert.equal(JSON.parse(String(seen[0].init.body)).offer, 'VSS2.offer.abc')
+  assert.equal(seen[0].init.cache, 'no-store')
+  await relay.poll('K7M2QX', 'tok')
+  assert.equal(seen[1].url, 'https://relay.test/api/second-screen/rooms/K7M2QX/answer')
+  assert.equal(seen[1].init.method, 'GET')
+  assert.equal((seen[1].init.headers as Record<string, string>).Authorization, 'Bearer tok')
+  assert.equal(seen[1].init.body, undefined)
+  await relay.cancel('K7M2QX', 'tok')
+  assert.equal(seen[2].init.method, 'DELETE')
+})
+
+test('a refusal from the relay becomes a plain message with its code', async () => {
+  const relay = createRelay(async () => reply(404, { error: 'x', code: 'not-found' }))
+  const result = await relay.join('K7M2QX')
+  assert.deepEqual(result.ok, false)
+  if not result.ok { assert.equal(result.code, 'not-found'); assert.match(result.message, /run out/) }
+  const limited = await createRelay(async () => reply(429, { error: 'slow down' })).join('K7M2QX')
+  assert.equal(limited.ok == false and limited.code, 'busy')
+  const junk = await createRelay(async () => new Response('<html>', { status: 502 })).join('K7M2QX')
+  assert.equal(junk.ok, false)
+})
+
+test('no internet becomes an offline result that points to the long code, never a crash', async () => {
+  const relay = createRelay(async () => { throw new TypeError('Failed to fetch') })
+  const result = await relay.create('VSS2.x.abc')
+  assert.equal(result.ok, false)
+  if not result.ok { assert.equal(result.code, 'offline'); assert.match(result.message, /long code/) }
+})
+
+test('the host waits for the answer, tells when the other device joined, and stops when it has it', async () => {
+  const answers = [{ answer: null, joined: false }, { answer: null, joined: true }, { answer: 'VSS2.answer.abc', joined: true }]
+  let at = 0
+  const relay = createRelay(async () => reply(200, answers[at++]))
+  let joined = 0
+  const result = await waitForAnswer(relay, 'K7M2QX', 'tok', { cancelled: () => false, sleep: noSleep, onJoined: () => { joined += 1 } })
+  assert.deepEqual(result, { ok: true, value: 'VSS2.answer.abc' })
+  assert.equal(joined, 1)
+  assert.equal(at, 3)
+})
+
+test('waiting stops when the host cancels, when the room runs out, and on a clear no', async () => {
+  const relay = createRelay(async () => reply(200, { answer: null, joined: false }))
+  let stop = false, polls = 0
+  const cancelled = await waitForAnswer(relay, 'K7M2QX', 'tok', { cancelled: () => stop, sleep: async () => { polls += 1; if polls == 2 { stop = true } } })
+  assert.equal(cancelled.ok == false and cancelled.code, 'cancelled')
+  let clock = 0
+  const expired = await waitForAnswer(relay, 'K7M2QX', 'tok', { cancelled: () => false, sleep: async () => { clock += 60_000 }, now: () => clock, maxMs: 600_000 })
+  assert.equal(expired.ok == false and expired.code, 'not-found')
+  const gone = await waitForAnswer(createRelay(async () => reply(404, { code: 'not-found' })), 'K7M2QX', 'tok', { cancelled: () => false, sleep: noSleep })
+  assert.equal(gone.ok == false and gone.code, 'not-found')
+})
+
+test('a flaky connection is retried a few times, then given up on', async () => {
+  let calls = 0
+  const flaky = createRelay(async () => { calls += 1; if calls < 3 { throw new TypeError('down') } return reply(200, { answer: 'VSS2.a.b', joined: true }) })
+  assert.equal((await waitForAnswer(flaky, 'K7M2QX', 'tok', { cancelled: () => false, sleep: noSleep })).ok, true)
+  let tries = 0
+  const dead = createRelay(async () => { tries += 1; throw new TypeError('down') })
+  const result = await waitForAnswer(dead, 'K7M2QX', 'tok', { cancelled: () => false, sleep: noSleep })
+  assert.equal(result.ok == false and result.code, 'offline')
+  assert.equal(tries, 5)
+})

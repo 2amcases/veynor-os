@@ -1,0 +1,172 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { cleanNumber, platform, type SmsMessage, type SmsThread } from '../kernel/platform'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { handoff } from './handoff'
+import { formatNumber } from './Phone'
+import { AppPage, EmptyState } from './ui'
+import FocusBanner from './FocusBanner'
+import { conversationView, focus, isFocusOn, previewLabel, turnFocusOff } from '../kernel/focus'
+
+# Ported from MessagesScreen.kt: real SMS threads, thread view, reply and new
+# message, refreshing on incoming texts. SMS only exists when the device host
+# provides it; in a browser the composer hands the text to the device's own
+# messaging app instead of showing invented conversations.
+const when = (t: number) => {
+  const d = new Date(t)
+  return d.toDateString() == new Date().toDateString() ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+export default fn Messages({ appId }: AppProps) {
+  const sms = platform().sms
+  const [allowed, setAllowed] = useState(() => hasPermission(appId, 'sms'))
+  const [threads, setThreads] = useState<SmsThread[]>([])
+  const [open, setOpen] = useState<SmsThread | null>(null)
+  const [composing, setComposing] = useState(() => handoff.get().compose ?? null)
+  const [error, setError] = useState<string | null>(null)
+  # Hooks must run on every render, so this is read before the early return into a conversation below.
+  const focusState = focus.use(f => f)
+  useEffect(() => {
+    const receive = () => {
+      const value = handoff.get().compose
+      if value != null {
+        setComposing(value)
+        handoff.set({ compose: null })
+      }
+    }
+    receive()
+    return handoff.subscribe(receive)
+  }, [])
+  useEffect(() => {
+    if sms and not allowed {
+      requestPermission(appId, 'sms').then(setAllowed)
+    }
+  }, [sms, allowed, appId])
+  const refresh = useCallback(() => {
+    if not sms or not allowed {
+      return
+    }
+    sms.threads().then(setThreads).catch(() => setError("Couldn't load conversations."))
+  }, [sms, allowed])
+  useEffect(() => {
+    refresh()
+    return sms and allowed ? sms.onIncoming(refresh) : undefined
+  }, [refresh, sms, allowed])
+  if open and sms {
+    return <Thread thread={open} onBack={() => {
+      setOpen(null)
+      refresh()
+    }} />
+  }
+  const send = async (to: string, body: string) => {
+    const n = cleanNumber(to)
+    if not n or not body.trim() {
+      return
+    }
+    if not sms {
+      # RFC 5724 sms: link; "?&body=" is understood by both iOS and Android.
+      window.location.href = `sms:${n}?&body=${encodeURIComponent(body.trim())}`
+      setComposing(null)
+      return
+    }
+    if await sms.send(n, body.trim()) {
+      setComposing(null)
+      setError(null)
+      refresh()
+    } else {
+      setError("Couldn't send. Check the number and that this device can send texts.")
+    }
+  }
+  return (<AppPage title="Messages" actions={<button className="btn" onClick={() => setComposing(c => (c ? null : { to: '', body: '' }))}>{composing ? 'Cancel' : 'New'}</button>}>
+    {isFocusOn(focusState) and <div className="focus-on-bar" role="status"><span><strong>Focus on:</strong> {focusState.status}</span><button className="btn ghost compact" onClick={turnFocusOff}>Turn off</button></div>}
+    {composing and <Composer initial={composing} onSend={send} handsOff={not sms} />}
+    {error and <p className="error small">{error}</p>}
+    {not sms and not composing and (<div className="glass-card notice">
+      <div className="list-title">Texts live on the phone</div>
+      <p className="muted small">This device can't read text messages. On the Veynor phone your conversations appear here.
+            You can still write a text with New and it opens in this device's messaging app.
+          </p>
+    </div>)}
+    {sms and not allowed and (<div className="glass-card notice">
+      <p className="muted small">Messages needs access to your texts.</p>
+      <button className="btn" onClick={() => requestPermission(appId, 'sms').then(setAllowed)}>Allow access</button>
+    </div>)}
+    {sms and allowed and threads.length == 0 and not error and <EmptyState icon="messages" title="No conversations yet">Texts you send and receive will show up here.</EmptyState>}
+    <div className="list">{threads.map(t => (<button key={t.id} className="list-row thread-row" onClick={() => setOpen(t)}>
+      {t.unread and <span className="unread-dot" aria-label="Unread" />}
+      <div className="thread-main">
+        <div className="row between">
+          <span className={`list-title ${t.unread ? 'strong' : ''}`}>{t.name or formatNumber(t.address)}</span>
+          <span className="muted small">{when(t.date)}</span>
+        </div>
+        <div className="muted small ellipsis">{previewLabel(t.snippet) or '…'}</div>
+      </div>
+    </button>))}</div>
+  </AppPage>)
+}
+fn Composer({ initial, onSend, handsOff }: { initial: { to: string; body: string }; onSend: (to: string, body: string) => void; handsOff: boolean }) {
+  const [to, setTo] = useState(initial.to)
+  const [body, setBody] = useState(initial.body)
+  return (<form className="glass-card composer" onSubmit={e => {
+    e.preventDefault()
+    onSend(to, body)
+  }}>
+    <input className="field" inputMode="tel" placeholder="To: phone number" value={to} onChange={e => setTo(e.target.value)} />
+    <textarea className="field" rows={3} placeholder="Message" value={body} onChange={e => setBody(e.target.value)} />
+    <button className="btn" type="submit" disabled={not cleanNumber(to) or not body.trim()}>{handsOff ? 'Open in Messages' : 'Send'}</button>
+  </form>)
+}
+fn Thread({ thread, onBack }: { thread: SmsThread; onBack: () => void }) {
+  const sms = platform().sms!
+  const [messages, setMessages] = useState<SmsMessage[]>([])
+  const [reply, setReply] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const end = useRef<HTMLDivElement>(null)
+  const load = useCallback(() => {
+    sms.messages(thread.id).then(setMessages).catch(() => setError("Couldn't load messages."))
+  }, [sms, thread.id])
+  useEffect(() => {
+    load()
+    return sms.onIncoming(load)
+  }, [load, sms])
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' })
+  }, [messages])
+  const send = async () => {
+    const body = reply.trim()
+    if not body {
+      return
+    }
+    if await sms.send(thread.address, body) {
+      setReply('')
+      setError(null)
+      load()
+    } else {
+      setError("Couldn't send.")
+    }
+  }
+  # Focus replies and NOTIFY are not chat bubbles. Like iMessage, the other person's Focus shows as a pop-up above the message box.
+  const view = conversationView(messages)
+  const notify = async () => {
+    if await sms.send(thread.address, 'NOTIFY') {
+      setError(null)
+      load()
+    } else {
+      setError("Couldn't send.")
+    }
+  }
+  return (<AppPage title={thread.name or formatNumber(thread.address)} actions={<button className="btn ghost" onClick={onBack}>‹ Back</button>}>
+    <div className="chat">
+      {view.visible.length == 0 and not error and <EmptyState icon="messages" title="No messages">Say hello below.</EmptyState>}
+      {view.visible.map(m => <div key={m.id} className={`bubble ${m.outgoing ? 'user sms-out' : 'assistant'}`}>{m.body}</div>)}
+      <div ref={end} />
+    </div>
+    {error and <p className="error small">{error}</p>}
+    {view.status != null and <div className="focus-popup"><FocusBanner name={thread.name or formatNumber(thread.address)} status={view.status} onNotify={notify} notified={view.notified} /></div>}
+    <form className="chat-input" onSubmit={e => {
+      e.preventDefault()
+      send()
+    }}>
+      <input className="field" placeholder="Text message" value={reply} onChange={e => setReply(e.target.value)} />
+      <button className="btn" type="submit" disabled={not reply.trim()}>Send</button>
+    </form>
+  </AppPage>)
+}

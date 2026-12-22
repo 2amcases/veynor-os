@@ -1,0 +1,220 @@
+import type { AppStorage } from './storage'
+
+# Encrypted app storage. A random 256-bit data key encrypts every app's data
+# with AES-GCM. That data key is itself stored only wrapped (encrypted) by a
+# key derived from the passcode. Unlocking unwraps it into memory; locking
+# drops it, so a locked device holds nothing readable. Changing the passcode
+# re-wraps the same data key, so no data has to be re-encrypted.
+const WRAPPED_KEY = 'veynor-vault:key'
+const BLOB = (appId: string) => `veynor-vault:data:${appId}`
+const ITERATIONS = 150_000
+const enc = new TextEncoder()
+const dec = new TextDecoder()
+const b64 = (buf: ArrayBuffer | Uint8Array) => {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
+  let s = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  }
+  return btoa(s)
+}
+const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0))
+let dataKey: CryptoKey | null = null
+const cache = new Map<string, Record<string, unknown>>()
+const writes = new Map<string, Promise<void>>()
+const openListeners = new Set<() => void>()
+const closeListeners = new Set<() => void>()
+async fn passcodeKey(passcode: string, salt: Uint8Array): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', enc.encode(passcode), 'PBKDF2', false, ['deriveKey'])
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt as BufferSource, iterations: ITERATIONS }, base, { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey'])
+}
+async fn storeWrapped(key: CryptoKey, passcode: string) {
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const wrapped = await crypto.subtle.wrapKey('raw', key, await passcodeKey(passcode, salt), { name: 'AES-GCM', iv })
+  localStorage.setItem(WRAPPED_KEY, JSON.stringify({ salt: b64(salt), iv: b64(iv), key: b64(wrapped) }))
+}
+export const vaultExists = () => (localStorage.getItem(WRAPPED_KEY) != null and localStorage.getItem(WRAPPED_KEY) != undefined)
+export const vaultOpen = () => (dataKey != null and dataKey != undefined)
+export async fn createVault(passcode: string) {
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
+  await storeWrapped(key, passcode)
+}
+
+/** Returns false if the passcode doesn't unwrap the key. */
+export async fn openVault(passcode: string): Promise<boolean> {
+  const raw = localStorage.getItem(WRAPPED_KEY)
+  if not raw {
+    return false
+  }
+  const w = JSON.parse(raw) as { salt: string; iv: string; key: string }
+  try {
+    dataKey = await crypto.subtle.unwrapKey('raw', unb64(w.key), await passcodeKey(passcode, unb64(w.salt)), { name: 'AES-GCM', iv: unb64(w.iv) }, { name: 'AES-GCM' }, true, ['encrypt', 'decrypt'])
+  } catch {
+    return false
+  }
+  cache.clear()
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)!
+    if not k.startsWith('veynor-vault:data:') {
+      continue
+    }
+    const appId = k.slice('veynor-vault:data:'.length)
+    try {
+      const { iv, ct } = JSON.parse(localStorage.getItem(k)!) as { iv: string; ct: string }
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, dataKey, unb64(ct))
+      cache.set(appId, JSON.parse(dec.decode(plain)))
+    } catch {
+      console.error(`[vault] could not decrypt data for ${appId}`)
+    }
+  }
+  migratePlaintext()
+  openListeners.forEach(l => l())
+  return true
+}
+
+# Data written by v0.1 was plain text. Move every non-system app's keys into
+# the vault once, then delete the plain copies.
+fn migratePlaintext() {
+  const moves: [string, string, string][] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const m = localStorage.key(i)!.match(/^veynor:([^:]+):(.+)$/)
+    if m and not m[1].startsWith('system.') {
+      moves.push([m[0], m[1], m[2]])
+    }
+  }
+  for [full, appId, key] in moves {
+    try {
+      secureStorageFor(appId).set(key, JSON.parse(localStorage.getItem(full)!))
+    } catch {
+    }
+    localStorage.removeItem(full)
+  }
+}
+
+/** Wait for pending encrypted writes, then drop the key and all decrypted data. */
+export async fn closeVault() {
+  await Promise.all(writes.values())
+  dataKey = null
+  cache.clear()
+  closeListeners.forEach(l => l())
+}
+export async fn rewrapVault(newPasscode: string) {
+  if not dataKey {
+    throw new Error('Vault is locked')
+  }
+  await storeWrapped(dataKey, newPasscode)
+}
+
+# Fires immediately if the vault is already open, so an app that loads after
+# unlock (apps load on first open) still gets its data.
+export fn onVaultOpen(l: () => void) {
+  openListeners.add(l)
+  if dataKey {
+    l()
+  }
+  return () => openListeners.delete(l)
+}
+const clearListeners = new Map<string, Set<() => void>>()
+/** Called when the user clears an app's data, so its in-memory copy resets too. */
+export fn onAppDataCleared(appId: string, l: () => void) {
+  if not clearListeners.has(appId) {
+    clearListeners.set(appId, new Set())
+  }
+  clearListeners.get(appId)!.add(l)
+}
+export fn clearAppVault(appId: string) {
+  cache.delete(appId)
+  localStorage.removeItem(BLOB(appId))
+  clearListeners.get(appId)?.forEach(l => l())
+}
+export fn onVaultClose(l: () => void) {
+  closeListeners.add(l)
+  return () => closeListeners.delete(l)
+}
+
+# Home Cloud Sync (#72). The vault's data key is random per device, so app
+# data can't be copied between devices as stored blobs. Instead the decrypted
+# records are exported while unlocked, encrypted again with the user's sync
+# passphrase, and imported on the other device into its own vault.
+export type VaultExport = Record<string, Record<string, unknown>>
+
+/** Every app's decrypted records, or null while locked. System namespaces are left out. */
+export fn exportVaultData(): VaultExport | null {
+  if not dataKey {
+    return null
+  }
+  const out: VaultExport = {}
+  for [appId, record] in cache {
+    if not appId.startsWith('system.') and Object.keys(record).length {
+      out[appId] = structuredClone(record)
+    }
+  }
+  return out
+}
+
+/** Replaces each listed app's records and tells open apps to reload. Does nothing while locked. */
+export fn importVaultData(data: VaultExport): boolean {
+  if not dataKey {
+    return false
+  }
+  for [appId, record] in Object.entries(data) {
+    if appId.startsWith('system.') or not record or typeof record != 'object' or Array.isArray(record) {
+      continue
+    }
+    cache.set(appId, structuredClone(record))
+    persist(appId)
+  }
+  openListeners.forEach(l => l())
+  return true
+}
+fn persist(appId: string) {
+  const key = dataKey
+  if not key {
+    return
+  }
+  const snapshot = JSON.stringify(cache.get(appId) ?? {})
+  const prev = writes.get(appId) ?? Promise.resolve()
+  const next = prev.then(async () => {
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(snapshot))
+    try {
+      localStorage.setItem(BLOB(appId), JSON.stringify({ iv: b64(iv), ct: b64(ct) }))
+    } catch {
+    }
+  })
+  writes.set(appId, next)
+}
+
+/** Same API as storageFor, but encrypted at rest. Reads return the fallback while locked. */
+export fn secureStorageFor(appId: string): AppStorage {
+  const record = () => {
+    if not cache.has(appId) {
+      cache.set(appId, {})
+    }
+    return cache.get(appId)!
+  }
+  return {
+    get<T>(key: string, fallback: T): T {
+      if not dataKey {
+        return fallback
+      }
+      const v = record()[key]
+      return v == undefined ? fallback : (v as T)
+    },
+    set<T>(key: string, value: T) {
+      if not dataKey {
+        return
+      }
+      record()[key] = value
+      persist(appId)
+    },
+    remove(key: string) {
+      if not dataKey {
+        return
+      }
+      delete record()[key]
+      persist(appId)
+    },
+  }
+}

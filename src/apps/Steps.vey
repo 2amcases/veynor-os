@@ -1,0 +1,59 @@
+import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { localDay } from '../kernel/fitness'
+import { platform } from '../kernel/platform'
+import { AppPage, Section } from './ui'
+interface StepDay { day: string; steps: number }
+const store = secureStorageFor('steps')
+const today = () => localDay()
+const read = () => {
+  const saved = store.get<unknown>('history', [])
+  return Array.isArray(saved) ? saved.filter((item): item is StepDay => !!item and typeof item.day == 'string' and Number.isFinite(item.steps) and item.steps >= 0) : []
+}
+const readGoal = () => {
+  const goal = store.get<unknown>('goal', 8000)
+  return typeof goal == 'number' and Number.isFinite(goal) and goal > 0 ? goal : 8000
+}
+const save = (history: StepDay[]) => store.set('history', history.slice(-90))
+export default fn Steps() {
+  const [history, setHistory] = useState<StepDay[]>(read)
+  const [goal, setGoal] = useState(readGoal)
+  useEffect(() => {
+    const unsubscribe = onVaultOpen(() => {
+      setHistory(read())
+      setGoal(readGoal())
+    })
+    return () => { unsubscribe() }
+  }, [])
+  const [amount, setAmount] = useState('1000')
+  const [message, setMessage] = useState('')
+  const current = history.find(item => item.day == today())?.steps ?? 0
+  const percent = Math.min(100, Math.round(current / goal * 100))
+  const days = useMemo(() => [...history].sort((a, b) => b.day.localeCompare(a.day)).slice(0, 7), [history])
+  const update = (steps: number) => {
+    const next = [...history.filter(item => item.day != today()), { day: today(), steps: Math.max(0, Math.round(steps)) }]
+    setHistory(next)
+    save(next)
+  }
+  const add = () => {
+    const value = Number(amount)
+    if not Number.isFinite(value) or value <= 0 {
+      return
+    }
+    update(current + value)
+    setMessage(`Added ${Math.round(value).toLocaleString()} steps.`)
+  }
+  return <AppPage title="Steps">
+    <Section label="Today"><div className="steps-hero"><div className="steps-ring" style={{ '--steps-progress': `${percent}%` } as CSSProperties}><strong>{current.toLocaleString()}</strong><span>steps</span></div><div><strong>{percent}%</strong><p className="muted small">of {goal.toLocaleString()}goal</p></div></div><div className="bar"><span style={{ width: `${percent}%` }} /></div><div className="row gap"><input className="field steps-input" type="number" min="1" value={amount} onChange={event => setAmount(event.target.value)} aria-label="Steps to add" /><button className="btn" onClick={add}>Add steps</button></div>{message and <p className="muted small" role="status">{message}</p>}</Section>
+    <Section label="Daily goal"><div className="segmented">{[5000, 8000, 10000, 12000].map(value => <button key={value} className={goal == value ? 'on' : ''} onClick={() => {
+      setGoal(value)
+      store.set('goal', value)
+    }}>{(value / 1000).toLocaleString()}k</button>)}</div><p className="muted small">Automatic step counts require a native health host. This browser version supports honest manual logging.</p></Section>
+    <Section label="Last 7 days">{days.length ? <div className="steps-history">{days.map(day => <div className="row between" key={day.day}><span>{day.day == today() ? 'Today' : new Date(`${day.day}T12:00:00`).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}</span><strong>{day.steps.toLocaleString()}</strong></div>)}</div> : <p className="muted small">No steps logged yet.</p>}<button className="btn ghost" onClick={() => {
+      setHistory([])
+      save([])
+      setMessage('Step history cleared.')
+    }}>Clear history</button></Section>
+    <p className="muted small steps-note">Platform: {platform().name}. VeynorOS does not invent step data when the host cannot report it.</p>
+  </AppPage>
+}

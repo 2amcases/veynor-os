@@ -1,0 +1,95 @@
+import { useEffect, useRef, useState } from 'react'
+import { AppPage, EmptyState, Section } from './ui'
+import { filesStore } from '../kernel/files'
+import { fileKind } from '../kernel/fileFinder'
+import type { AppProps } from '../kernel/system'
+import { Icon } from '../shell/icons'
+interface ScannedFile { id: string; file: File; hash: string; downloadUrl?: string }
+interface DuplicateGroup { hash: string; files: ScannedFile[] }
+const sizeLabel = (bytes: number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
+export default fn DuplicateFinder({ photosOnly = false }: AppProps & { photosOnly?: boolean }) {
+  const files = filesStore.use(state => state.files)
+  const imported = photosOnly ? files.filter(item => fileKind(item.file) == 'photo') : files
+  const generation = useRef(0)
+  const input = useRef<HTMLInputElement>(null)
+  const [groups, setGroups] = useState<DuplicateGroup[]>([])
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState('Choose photos or files to scan.')
+  const [error, setError] = useState('')
+  const downloadUrls = useRef(new Map<string, string>())
+  useEffect(() => () => {
+    generation.current++
+    downloadUrls.current.forEach(url => URL.revokeObjectURL(url))
+  }, [])
+  const scan = async (files: FileList | File[]) => {
+    const selected = [...files].filter(file => not photosOnly or fileKind(file) == 'photo')
+    if not selected.length {
+      return
+    }
+    const run = ++generation.current
+    downloadUrls.current.forEach(url => URL.revokeObjectURL(url))
+    downloadUrls.current.clear()
+    setBusy(true)
+    setError('')
+    setGroups([])
+    setStatus(`Hashing ${selected.length} files…`)
+    try {
+      const scanned: ScannedFile[] = []
+      for (let index = 0; index < selected.length; index++) {
+        const file = selected[index]
+        const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].map(byte => byte.toString(16).padStart(2, '0')).join('')
+        if run != generation.current {
+          return
+        }
+        scanned.push({ id: `${file.name}-${file.lastModified}-${index}`, file, hash })
+      }
+      const byHash = new Map<string, ScannedFile[]>()
+      scanned.forEach(file => byHash.set(file.hash, [...(byHash.get(file.hash) ?? []), file]))
+      const duplicateGroups = [...byHash.entries()].filter(([, filesInGroup]) => filesInGroup.length > 1).map(([hash, filesInGroup]) => ({ hash, files: filesInGroup.map(file => {
+        const downloadUrl = URL.createObjectURL(file.file)
+        downloadUrls.current.set(file.id, downloadUrl)
+        return { ...file, downloadUrl }
+      }) }))
+      setGroups(duplicateGroups)
+      const duplicateCount = duplicateGroups.reduce((count, group) => count + group.files.length - 1, 0)
+      setStatus(`${selected.length} scanned · ${duplicateCount} duplicate${duplicateCount == 1 ? '' : 's'} found`)
+    } catch {
+      if run != generation.current {
+        return
+      }
+      setError('A file could not be read. Try selecting the files again.')
+      setStatus('Scan failed.')
+    } finally {
+      if run == generation.current {
+        setBusy(false)
+      }
+    }
+  }
+  return <AppPage title={photosOnly ? 'Duplicate Photos' : 'Duplicate Finder'}>
+    <Section label={photosOnly ? 'Scan your photo library' : 'Scan files and photos'}>
+      {!!imported.length and <button className="btn" disabled={busy} onClick={() => void scan(imported.map(item => item.file))}>Scan {imported.length} imported {photosOnly ? 'photos' : 'files'}</button>}
+      <label className="duplicate-drop">
+        <span className="unzip-glyph" aria-hidden="true"><Icon name="duplicates" size={40} weight={1.5} /></span>
+        <strong>{photosOnly ? 'Choose photos' : 'Choose files or photos'}</strong>
+        <span className="muted small">Files are hashed locally and never uploaded.</span>
+        <input ref={input} type="file" multiple accept={photosOnly ? 'image/*' : 'image/*,.pdf,.zip,.txt,.doc,.docx,.mov,.mp4,.mp3'} disabled={busy} onChange={event => {
+          if event.target.files {
+            void scan(event.target.files)
+          }
+          event.target.value = ''
+        }} />
+      </label>
+      <p className="muted small" role="status">{status}</p>
+      {error and <p className="error" role="alert">{error}</p>}
+      {busy and <div className="row gap"><span className="spinner" /></div>}
+    </Section>
+    {groups.length > 0 and <Section label="Exact duplicates">
+      <div className="list duplicate-list">{groups.map(group => <div className="glass-card" key={group.hash}>
+        <div className="row between"><strong>{group.files.length}identical files</strong><span className="muted small">{sizeLabel(group.files[0].file.size)}each</span></div>
+        {group.files.map(file => <a className="duplicate-file" key={file.id} href={file.downloadUrl} download={file.file.name}>{file.file.name}<span className="muted small">{file.file.type or 'Unknown type'}· Download</span></a>)}
+      </div>)}</div>
+      <p className="muted small duplicate-note">Only exact byte-for-byte matches are grouped. Similar photos with different edits are not treated as duplicates.</p>
+    </Section>}
+    {not busy and status.includes('0 duplicates') and <EmptyState icon="check" title="No exact duplicates">Everything in that selection is unique.</EmptyState>}
+  </AppPage>
+}

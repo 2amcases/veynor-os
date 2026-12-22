@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { adviseFace } from '../src/kernel/framingCoach.vey'
+
+test('framing coach asks user to enter view when no face is found', () => {
+  assert.equal(adviseFace(null, 640, 480).found, false)
+})
+test('framing coach uses normalized position to guide a face toward the center', () => {
+  assert.match(adviseFace({ originX: 10, originY: 100, width: 100, height: 100 }, 640, 480).text, /right/)
+  assert.match(adviseFace({ originX: 500, originY: 100, width: 100, height: 100 }, 640, 480).text, /left/)
+})
+test('framing coach gives conservative vertical and distance guidance', () => {
+  assert.match(adviseFace({ originX: 220, originY: 0, width: 120, height: 120 }, 640, 480).text, /space above/)
+  assert.match(adviseFace({ originX: 220, originY: 120, width: 120, height: 380 }, 640, 480).text, /farther away/)
+})
+test('framing coach clamps malformed boxes to the frame', () => {
+  const advice = adviseFace({ originX: -20, originY: 700, width: 900, height: 900 }, 640, 480)
+  assert.equal(advice.x, 0)
+  assert.equal(advice.y, 1)
+  assert.equal(advice.width, 1)
+  assert.equal(advice.height, 1)
+})

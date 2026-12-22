@@ -1,0 +1,117 @@
+import { useEffect, useRef, useState } from 'react'
+import { commands, getApps, system } from '../kernel/system'
+import { useNow } from '../kernel/platform'
+import { AppIcon, BatteryGlyph } from './Chrome'
+import { media, player } from '../kernel/media'
+import { QuickCloseButton } from './QuickClose'
+import { Icon } from './icons'
+
+# Desktop taskbar: Start button, pinned + running apps, and the system tray.
+# Clicking an app opens it, restores it, or minimizes it if it's already on top.
+export default fn Taskbar({ hosted = false }: { hosted?: boolean }) {
+  const windows = system.use(s => s.windows)
+  const focused = system.use(s => s.focused)
+  const now = useNow('minute')
+  const [startOpen, setStartOpen] = useState(false)
+  const apps = getApps()
+  const pinned = apps.filter(a => a.inDock)
+  const running = apps.filter(a => not a.inDock and windows.some(w => w.appId == a.id))
+  const toggleApp = (appId: string) => {
+    const win = windows.find(w => w.appId == appId)
+    if not win {
+      commands.openApp(appId)
+    } elif win.id == focused and not win.minimized {
+      commands.minimize(win.id)
+    } else {
+      commands.focus(win.id)
+    }
+  }
+  return (<>
+    {startOpen and <StartMenu onClose={() => setStartOpen(false)} />}
+    <div className="taskbar">
+      <button className={`start-btn ${hosted ? 'workspace-apps' : ''} ${startOpen ? 'active' : ''}`} aria-label={hosted ? 'Workspace apps' : 'Start'} aria-expanded={startOpen} onPointerDown={e => e.stopPropagation()} onClick={() => setStartOpen(o => not o)}><span>{hosted ? 'Apps' : 'V'}</span></button>
+      <div className="task-items">{[...pinned, ...running].map(a => {
+        const win = windows.find(w => w.appId == a.id)
+        const state = not win ? '' : win.id == focused and not win.minimized ? 'active' : win.minimized ? 'minimized' : 'open'
+        return (<div key={a.id} className={`task-item ${state}`} title={a.name}><AppIcon app={a} size={34} label={false} onOpen={() => toggleApp(a.id)} onPreviewOpen={() => commands.openApp(a.id)} /></div>)
+      })}</div>
+      <div className="tray">
+        <NowPlaying />
+        <QuickCloseButton />
+        <button className="menu-btn" onClick={() => commands.openApp('screen-recorder')} aria-label="Screen recording" title="Screen recording"><Icon name="screen-recorder" size={16} /></button>
+        <button className="menu-btn" onClick={() => commands.toggleSearch(true)} title="Smart Search · ⌘/Ctrl K" aria-label="Search"><Icon name="search" size={16} weight={2} /></button>
+        {not hosted and <><BatteryGlyph />
+        <span className="tray-clock">
+          <span>{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
+          <span>{now.toLocaleDateString([], { month: 'short', day: 'numeric' })}</span>
+        </span></>}
+      </div>
+    </div>
+  </>)
+}
+
+# Audiobooks and Podcasts share one player; its controls live here too, so
+# audio can be paused after its window is closed.
+fn NowPlaying() {
+  const track = player.use(s => s.track)
+  const playing = player.use(s => s.playing)
+  if not track {
+    return null
+  }
+  return (<span className="now-playing">
+    <button className="menu-btn" onClick={() => commands.openApp(track.appId)} title={`${track.title} · ${track.subtitle}`}>{track.title}</button>
+    <button className="menu-btn" aria-label={playing ? 'Pause' : 'Play'} onClick={() => media.toggle()}>{playing ? <Icon name="pause" size={14} /> : <Icon name="play" size={14} />}</button>
+  </span>)
+}
+fn StartMenu({ onClose }: { onClose: () => void }) {
+  const [q, setQ] = useState('')
+  const ref = useRef<HTMLDivElement>(null)
+  const apps = getApps()
+  const query = q.trim().toLowerCase()
+  const matches = query ? apps.filter(a => a.name.toLowerCase().includes(query)) : []
+  const launch = (id: string) => {
+    commands.openApp(id)
+    onClose()
+  }
+  useEffect(() => {
+    const away = (e: PointerEvent) => {
+      const t = e.target as Element
+      if not ref.current?.contains(t) and not t.closest('.start-btn') {
+        onClose()
+      }
+    }
+    const esc = (e: KeyboardEvent) => {
+      if e.key == 'Escape' {
+        onClose()
+      }
+    }
+    document.addEventListener('pointerdown', away)
+    document.addEventListener('keydown', esc)
+    return () => {
+      document.removeEventListener('pointerdown', away)
+      document.removeEventListener('keydown', esc)
+    }
+  }, [onClose])
+  return (<div className="start-menu" ref={ref} role="dialog" aria-label="Start menu">
+    <input className="start-search" autoFocus aria-label="Search apps in Start" placeholder="Search apps" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => {
+      if e.key == 'Enter' and matches[0] {
+        launch(matches[0].id)
+      }
+    }} />
+    <div className="start-section">{query ? 'Results' : 'All apps'}<span className="expand-menu-hint">Hold or right-click to expand</span></div>
+    <div className="start-grid">
+      {(query ? matches : apps).map(a => <AppIcon key={a.id} app={a} size={44} onOpen={() => launch(a.id)} onToolOpen={launch} />)}
+      {query and not matches.length and <p className="start-empty">No apps match “{q}”.</p>}
+    </div>
+    <div className="start-foot">
+      <strong>Veynor</strong>
+      <span>
+        <button className="menu-btn" onClick={() => launch('settings')}><Icon name="settings" size={15} /> Settings</button>
+        <button className="menu-btn" onClick={() => {
+          onClose()
+          commands.lock()
+        }}>Lock</button>
+      </span>
+    </div>
+  </div>)
+}

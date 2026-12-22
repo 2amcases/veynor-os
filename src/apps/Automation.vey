@@ -1,0 +1,149 @@
+import { useState } from 'react'
+import { getRegisteredApps, type AppProps, type Perf, type TuningProfile, type WallpaperId } from '../kernel/system'
+import { automation, describeAction, describeTrigger, routines, runRoutine, TEMPLATES, type Action, type Routine, type Trigger } from '../kernel/automation'
+import { WALLPAPERS } from '../shell/wallpapers'
+import { AppPage, Section } from './ui'
+import { Icon } from '../shell/icons'
+const DAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
+const blankAction = (type: Action['type']): Action => {
+  switch type {
+    case 'openApp':
+      return { type, appId: 'notes' }
+    case 'perf':
+      return { type, key: 'lowPower', on: true }
+    case 'eink':
+      return { type, on: true }
+    case 'profile':
+      return { type, profile: 'balanced' }
+    case 'wallpaper':
+      return { type, id: 'midnight' }
+    case 'timer':
+      return { type, minutes: 25 }
+    case 'toast':
+    case 'speak':
+      return { type, text: '' }
+    default:
+      return { type } as Action
+  }
+}
+const blankTrigger = (type: Trigger['type']): Trigger => {
+  switch type {
+    case 'time':
+      return { type, at: '08:00', days: [1, 2, 3, 4, 5] }
+    case 'battery':
+      return { type, below: 20 }
+    case 'appOpen':
+      return { type, appId: 'notes' }
+    default:
+      return { type } as Trigger
+  }
+}
+export default fn Automation({ target }: AppProps) {
+  const list = automation.use(s => s.routines)
+  const log = automation.use(s => s.log)
+  const [editing, setEditing] = useState<Routine | null>(null)
+  const [result, setResult] = useState('')
+  const missing = TEMPLATES.filter(t => not list.some(r => r.name == t.name))
+  if editing {
+    return <Editor routine={editing} onDone={() => setEditing(null)} />
+  }
+  return (<AppPage title="Routines" reveal={target} actions={<button className="btn" onClick={() => setEditing({ id: '', name: '', enabled: true, trigger: { type: 'manual' }, actions: [] })}>New</button>}>
+    <Section label={`${list.length} routine${list.length == 1 ? '' : 's'}`}>
+      {not list.length and <p className="muted small">No routines yet. Start from one below, or tap New.</p>}
+      <div className="list">{list.map(r => (<div className="list-row" key={r.id} data-search-id={r.id} tabIndex={-1}>
+        <div className="row between">
+          <div className="list-title">{r.name}</div>
+          <label className="switch"><input type="checkbox" checked={r.enabled} onChange={e => routines.update(r.id, { enabled: e.target.checked })} /><span /></label>
+        </div>
+        <div className="muted small">{describeTrigger(r.trigger)}</div>
+        <div className="small auto-actions">{r.actions.map(describeAction).join(' → ') or 'No actions'}</div>
+        {r.lastRun and <div className="muted small">Last ran {new Date(r.lastRun).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</div>}
+        <div className="row gap">
+          <button className="btn" onClick={() => setResult(runRoutine(r.id))}>Run</button>
+          <button className="btn ghost" onClick={() => setEditing(r)}>Edit</button>
+          <button className="btn danger" onClick={() => routines.remove(r.id)}>Delete</button>
+        </div>
+      </div>))}</div>
+      {result and <p className="small auto-result" role="status">{result}</p>}
+    </Section>
+    {!!missing.length and (<Section label="Starter routines"><div className="list">{missing.map(t => (<div className="list-row" key={t.name}>
+      <div className="list-title">{t.name}</div>
+      <div className="muted small">{describeTrigger(t.trigger)}· {t.actions.map(describeAction).join(' → ')}</div>
+      <div className="row gap"><button className="btn ghost" onClick={() => routines.add(t)}>Add</button></div>
+    </div>))}</div></Section>)}
+    {!!log.length and (<Section label="Recent runs">
+      <div className="list">{log.slice(0, 10).map((l, i) => <div key={i} className="small"><strong>{new Date(l.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</strong>· {l.why}· <span className="muted">{l.result}</span></div>)}</div>
+      <div className="row gap"><button className="btn ghost" onClick={routines.clearLog}>Clear history</button></div>
+    </Section>)}
+    <p className="muted small auto-note">Routines run while Veynor is unlocked and open. Ask the Assistant "run Coach called" to start one by voice or text. Times are checked every 15 seconds.</p>
+  </AppPage>)
+}
+fn Editor({ routine, onDone }: { routine: Routine; onDone: () => void }) {
+  const [r, setR] = useState(routine)
+  const apps = getRegisteredApps()
+  const t = r.trigger
+  const setTrigger = (trigger: Trigger) => setR({ ...r, trigger })
+  const setAction = (i: number, a: Action) => setR({ ...r, actions: r.actions.map((x, j) => j == i ? a : x) })
+  const valid = r.name.trim() and r.actions.length and r.actions.every(a => (a.type != 'toast' and a.type != 'speak') or a.text.trim())
+  const save = () => {
+    if not valid {
+      return
+    }
+    const clean = { ...r, name: r.name.trim().slice(0, 40) }
+    if r.id {
+      routines.update(r.id, clean)
+    } else {
+      routines.add(clean)
+    }
+    onDone()
+  }
+  return (<AppPage title={r.id ? 'Edit routine' : 'New routine'} actions={<><button className="btn ghost" onClick={onDone}>Cancel</button><button className="btn" disabled={not valid} onClick={save}>Save</button></>}>
+    <Section label="Name"><input className="field" placeholder="e.g. Homework mode" value={r.name} maxLength={40} onChange={e => setR({ ...r, name: e.target.value })} /></Section>
+    <Section label="When">
+      <select className="field" value={t.type} onChange={e => setTrigger(blankTrigger(e.target.value as Trigger['type']))}>
+        <option value="manual">Only when I run it</option>
+        <option value="time">At a time</option>
+        <option value="unlock">When I unlock</option>
+        <option value="battery">When battery is low</option>
+        <option value="charging">When I plug in</option>
+        <option value="appOpen">When I open an app</option>
+      </select>
+      {t.type == 'time' and <>
+        <input className="field" type="time" value={t.at} onChange={e => setTrigger({ ...t, at: e.target.value })} />
+        <div className="day-picker">{DAYS.map((d, i) => <button key={i} className={t.days.includes(i) ? 'on' : ''} aria-pressed={t.days.includes(i)} onClick={() => setTrigger({ ...t, days: t.days.includes(i) ? t.days.filter(x => x != i) : [...t.days, i].sort() })}>{d}</button>)}</div>
+      </>}
+      {t.type == 'battery' and <label className="small">Below <input className="field" type="number" min={5} max={95} value={t.below} onChange={e => setTrigger({ ...t, below: Math.max(5, Math.min(95, Number(e.target.value) or 20)) })} />%</label>}
+      {t.type == 'appOpen' and <select className="field" value={t.appId} onChange={e => setTrigger({ ...t, appId: e.target.value })}>{apps.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select>}
+    </Section>
+    <Section label="Do">
+      {not r.actions.length and <p className="muted small">Add at least one action.</p>}
+      {r.actions.map((a, i) => (<div className="auto-action" key={i}>
+        <div className="row between"><strong className="small">{i + 1}. {describeAction(a)}</strong><button className="btn ghost" aria-label="Remove action" onClick={() => setR({ ...r, actions: r.actions.filter((_, j) => j != i) })}><Icon name="close" size={14} weight={2.25} /></button></div>
+        {a.type == 'openApp' and <select className="field" value={a.appId} onChange={e => setAction(i, { ...a, appId: e.target.value })}>{apps.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</select>}
+        {a.type == 'perf' and <div className="row gap-sm"><select className="field" value={a.key} onChange={e => setAction(i, { ...a, key: e.target.value as keyof Perf })}><option value="lowPower">Low Power</option><option value="reduceMotion">Reduce Motion</option><option value="reduceTransparency">Reduce Transparency</option></select><select className="field" value={a.on ? 'on' : 'off'} onChange={e => setAction(i, { ...a, on: e.target.value == 'on' })}><option value="on">On</option><option value="off">Off</option></select></div>}
+        {a.type == 'eink' and <select className="field" value={a.on ? 'on' : 'off'} onChange={e => setAction(i, { ...a, on: e.target.value == 'on' })}><option value="on">On</option><option value="off">Off</option></select>}
+        {a.type == 'profile' and <select className="field" value={a.profile} onChange={e => setAction(i, { ...a, profile: e.target.value as TuningProfile })}><option value="battery">Battery saver</option><option value="balanced">Balanced</option><option value="performance">Performance</option></select>}
+        {a.type == 'wallpaper' and <select className="field" value={a.id} onChange={e => setAction(i, { ...a, id: e.target.value as WallpaperId })}>{Object.keys(WALLPAPERS).map(w => <option key={w} value={w}>{w}</option>)}</select>}
+        {a.type == 'timer' and <input className="field" type="number" min={1} max={600} value={a.minutes} onChange={e => setAction(i, { ...a, minutes: Math.max(1, Math.min(600, Number(e.target.value) or 1)) })} />}
+        {(a.type == 'toast' or a.type == 'speak') and <input className="field" placeholder="Message" maxLength={120} value={a.text} onChange={e => setAction(i, { ...a, text: e.target.value })} />}
+      </div>))}
+      <select className="field" value="" onChange={e => {
+        if e.target.value {
+          setR({ ...r, actions: [...r.actions, blankAction(e.target.value as Action['type'])] })
+        }
+      }}>
+        <option value="">+ Add action…</option>
+        <option value="openApp">Open an app</option>
+        <option value="closeAll">Close all apps</option>
+        <option value="perf">Change a setting</option>
+        <option value="eink">E-ink mode</option>
+        <option value="profile">Performance profile</option>
+        <option value="wallpaper">Change wallpaper</option>
+        <option value="timer">Start a timer</option>
+        <option value="toast">Show a message</option>
+        <option value="speak">Say something out loud</option>
+        <option value="lock">Lock the device</option>
+      </select>
+    </Section>
+  </AppPage>)
+}

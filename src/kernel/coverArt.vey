@@ -1,0 +1,133 @@
+import { artHue } from './musicLogic'
+
+# Album art for the music-reactive wallpaper. The cover is read out of the song file itself (MP3 ID3 tag, FLAC picture block, or M4A
+# cover atom), shrunk to a few pixels, and only its two main colours are kept. Nothing leaves the device and the picture is not saved.
+export interface Cover { mime: string; data: Uint8Array }
+export const MAX_HEAD_BYTES = 4 * 1024 * 1024
+const u32 = (b: Uint8Array, at: number): number => at + 4 <= b.length ? ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0 : 0
+const syncsafe = (b: Uint8Array, at: number): number => at + 4 <= b.length ? ((b[at] & 0x7f) << 21) | ((b[at + 1] & 0x7f) << 14) | ((b[at + 2] & 0x7f) << 7) | (b[at + 3] & 0x7f) : 0
+const text = (b: Uint8Array, from: number, to: number): string => { let s = ''; for i in from..to { s += String.fromCharCode(b[i]) }; return s }
+const imageMime = (b: Uint8Array): string | null => {
+  if b.length > 3 and b[0] == 0xff and b[1] == 0xd8 and b[2] == 0xff { return 'image/jpeg' }
+  if b.length > 8 and b[0] == 0x89 and b[1] == 0x50 and b[2] == 0x4e and b[3] == 0x47 { return 'image/png' }
+  return null
+}
+fn picture(data: Uint8Array): Cover | null {
+  // The bytes decide what a picture is, never the label in the tag.
+  const mime = imageMime(data)
+  return mime ? { mime, data } : null
+}
+
+fn id3(b: Uint8Array): Cover | null {
+  if b.length < 10 or text(b, 0, 3) != 'ID3' { return null }
+  const version = b[3]
+  if version != 3 and version != 4 { return null }
+  const total = Math.min(syncsafe(b, 6) + 10, b.length)
+  let at = 10
+  if (b[5] & 0x40) != 0 { at += version == 4 ? syncsafe(b, at) : u32(b, at) + 4 }
+  while at + 10 <= total {
+    const id = text(b, at, at + 4)
+    if not /^[A-Z0-9]{4}$/.test(id) { break }
+    const size = version == 4 ? syncsafe(b, at + 4) : u32(b, at + 4)
+    const body = at + 10
+    if size <= 0 or body + size > b.length { break }
+    if id == 'APIC' {
+      const encoding = b[body]
+      let p = body + 1
+      while p < body + size and b[p] != 0 { p += 1 }      // mime, ends at a zero byte
+      p += 2                                               // the zero, then the picture type
+      if encoding == 1 or encoding == 2 { while p + 1 < body + size and not (b[p] == 0 and b[p + 1] == 0) { p += 2 }; p += 2 }
+      else { while p < body + size and b[p] != 0 { p += 1 }; p += 1 }
+      if p < body + size { return picture(b.subarray(p, body + size)) }
+    }
+    at = body + size
+  }
+  return null
+}
+
+fn flac(b: Uint8Array): Cover | null {
+  if b.length < 8 or text(b, 0, 4) != 'fLaC' { return null }
+  let at = 4
+  while at + 4 <= b.length {
+    const last = (b[at] & 0x80) != 0
+    const type = b[at] & 0x7f
+    const size = (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
+    const body = at + 4
+    if body + size > b.length { return null }
+    if type == 6 {
+      let p = body + 4
+      p += 4 + u32(b, p)           // mime
+      p += 4 + u32(b, p)           // description
+      p += 16                      // width, height, depth, colours
+      const length = u32(b, p)
+      p += 4
+      if length > 0 and p + length <= body + size { return picture(b.subarray(p, p + length)) }
+    }
+    if last { break }
+    at = body + size
+  }
+  return null
+}
+
+// M4A: boxes inside boxes. moov > udta > meta > ilst > covr > data. `meta` has 4 extra bytes (version and flags) before its children.
+fn boxes(b: Uint8Array, from: number, to: number, path: string[]): Uint8Array | null {
+  let at = from
+  while at + 8 <= to {
+    const size = u32(b, at)
+    const name = text(b, at + 4, at + 8)
+    if size < 8 or at + size > to { return null }
+    if name == path[0] {
+      if path.length == 1 { return b.subarray(at + 8, at + size) }
+      const inner = name == 'meta' ? at + 12 : at + 8
+      return boxes(b, inner, at + size, path.slice(1))
+    }
+    at += size
+  }
+  return null
+}
+fn mp4(b: Uint8Array): Cover | null {
+  if b.length < 16 or text(b, 4, 8) != 'ftyp' { return null }
+  const data = boxes(b, 0, b.length, ['moov', 'udta', 'meta', 'ilst', 'covr', 'data'])
+  return data and data.length > 8 ? picture(data.subarray(8)) : null
+}
+
+/** The embedded cover of a song file's first bytes, or null. Never throws on damaged files. */
+export fn findCover(bytes: Uint8Array): Cover | null {
+  try { return id3(bytes) ?? flac(bytes) ?? mp4(bytes) } catch { return null }
+}
+
+const css = (h: number, s: number, l: number): string => `hsl(${Math.round(((h % 360) + 360) % 360)} ${Math.round(s)}% ${Math.round(l)}%)`
+/** The colour pair a song gets when it has no usable cover: steady for the same song (same as the cover tile in the Music app). */
+export fn fallbackColors(key: string): [string, string] {
+  const h = artHue(key)
+  return [css(h, 70, 56), css(h + 55, 70, 42)]
+}
+/**
+ * The two main colours of a small picture (RGBA pixels), as CSS colours, or null when it is grey, nearly black or nearly white.
+ * Pixels are sorted into twelve hue groups, weighted by how colourful they are, so a bright cover with a white border still
+ * gives its real colours. The second colour is a different hue; when the cover has only one, it is a shifted partner.
+ */
+export fn dominantColors(pixels: ArrayLike<number>): [string, string] | null {
+  const weight = new Array(12).fill(0)
+  const sum = Array.from({ length: 12 }, () => [0, 0, 0])
+  for i in 0..Math.floor(pixels.length / 4) {
+    const r = pixels[i * 4] / 255, g = pixels[i * 4 + 1] / 255, b = pixels[i * 4 + 2] / 255, a = pixels[i * 4 + 3] / 255
+    const max = Math.max(r, g, b), min = Math.min(r, g, b)
+    const l = (max + min) / 2, d = max - min
+    if a < 0.5 or d < 0.12 or l < 0.12 or l > 0.92 { continue }
+    const s = d / (1 - Math.abs(2 * l - 1))
+    let h = max == r ? ((g - b) / d) % 6 : max == g ? (b - r) / d + 2 : (r - g) / d + 4
+    h = ((h * 60) + 360) % 360
+    const bucket = Math.min(11, Math.floor(h / 30))
+    const w = s * (1 - Math.abs(2 * l - 1) * 0.6)
+    weight[bucket] += w; sum[bucket][0] += h * w; sum[bucket][1] += s * w; sum[bucket][2] += l * w
+  }
+  const order = weight.map((w, i) => [w, i]).sort((x, y) => y[0] - x[0])
+  if order[0][0] < 0.5 { return null }
+  const at = (bucket: number): [number, number, number] => [sum[bucket][0] / weight[bucket], sum[bucket][1] / weight[bucket], sum[bucket][2] / weight[bucket]]
+  const [h1, s1, l1] = at(order[0][1])
+  const second = order.slice(1).find(([w, i]) => w > order[0][0] * 0.25 and Math.min(Math.abs(at(i)[0] - h1), 360 - Math.abs(at(i)[0] - h1)) >= 30)
+  const [h2, s2, l2] = second ? at(second[1]) : [h1 + 45, s1, l1]
+  // Bright enough to glow on a dark wallpaper, never washed out.
+  return [css(h1, Math.max(55, s1 * 100), Math.min(62, Math.max(46, l1 * 100))), css(h2, Math.max(55, s2 * 100), Math.min(62, Math.max(44, l2 * 100)))]
+}

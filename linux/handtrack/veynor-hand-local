@@ -1,0 +1,11 @@
+#!/bin/sh
+# Webcam hand tracking on this PC: tracker.py -> vhand-send -> vhand, all on 127.0.0.1.
+# veynor-workspace starts this when Gesture Control is turned on and stops it (SIGTERM) when it is
+# turned off. Stopping also stops the tracker, which releases the camera.
+H="$HOME/.local/share/veynor-hand"
+SEND="$HOME/.local/bin/vhand-send"
+[ -x "$SEND" ] && [ -x "$H/venv/bin/python" ] && [ -f "$H/tracker.py" ] || { echo "Webcam tracking is not installed (run veynor-install.sh --webcam)"; exit 1; }
+"$SEND" --to 127.0.0.1:5005 -- "$H/venv/bin/python" -u "$H/tracker.py" &
+P=$!
+trap 'pkill -TERM -P "$P" 2>/dev/null; kill "$P" 2>/dev/null; exit 0' TERM INT HUP
+wait "$P"

@@ -1,0 +1,395 @@
+import assert from 'node:assert/strict'
+import { after, before, beforeEach, test } from 'node:test'
+
+# Real client contracts, isolated from production accounts, storage and AI.
+const values = new Map<string, string>([
+  ['veynor:system.prefs:analytics', 'false'],
+  ['veynor:system.prefs:assistant', JSON.stringify({ online: true, endpoint: 'https://mega-backend-production.up.railway.app/api/assistant/chat' })],
+])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+const previousFetch = globalThis.fetch
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, value),
+  removeItem: (key: string) => values.delete(key),
+} })
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } })
+const unexpectedFetch = async (): Promise<Response> => { throw new Error('Unexpected network call in isolated test') }
+globalThis.fetch = unexpectedFetch
+const { commands, registerApps } = await import('../src/kernel/system.vey')
+const { createVault, openVault, closeVault, vaultOpen, secureStorageFor } = await import('../src/kernel/vault.vey')
+const { nightAccount, nightSession, nightSignedIn, nightFetch, nightCloudFetch } = await import('../src/kernel/nightCloud.vey')
+const { cloud, homeCloud, cloudFetch, syncNow, buildSnapshot, sealSnapshot, openSnapshot } = await import('../src/kernel/homeCloud.vey')
+const { DEFAULT_ENDPOINT, assistantConfig, assistantSettings, askOnline } = await import('../src/kernel/assistant.vey')
+const { NIGHT_BACKEND_URL, NIGHT_CHAT_ENDPOINT, isNightChatEndpoint } = await import('../src/kernel/nightBackend.vey')
+const migratedEndpoint = assistantConfig.get().endpoint
+const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+const PASSCODE = 'test-local-passcode'
+const TOKEN = 'test-account-token'
+registerApps(['notes', 'settings'].map(id => ({ id, name: id, icon: '', tint: ['#000', '#000'], component: () => null })))
+before(async () => {
+  await createVault(PASSCODE)
+  await openVault(PASSCODE)
+})
+beforeEach(async () => {
+  if not vaultOpen() { await openVault(PASSCODE) }
+  commands.unlock()
+  nightSession.signOut()
+  homeCloud.forget()
+  assistantSettings.set({ online: true, endpoint: DEFAULT_ENDPOINT })
+  globalThis.fetch = unexpectedFetch
+})
+after(async () => {
+  await closeVault()
+  globalThis.fetch = previousFetch
+  if previousStorage { Object.defineProperty(globalThis, 'localStorage', previousStorage) }
+  else { Reflect.deleteProperty(globalThis, 'localStorage') }
+  if previousNavigator { Object.defineProperty(globalThis, 'navigator', previousNavigator) }
+  else { Reflect.deleteProperty(globalThis, 'navigator') }
+})
+async fn signIn() {
+  globalThis.fetch = async () => response({ token: TOKEN, account: { email: 'founder@example.test', display_name: 'Founder' } })
+  await nightSession.authenticate('login', 'founder@example.test', 'test-account-password')
+  globalThis.fetch = unexpectedFetch
+}
+
+test('Night Inc defaults use the real existing chat route and migrate the old unsupported URL', () => {
+  assert.equal(DEFAULT_ENDPOINT, NIGHT_CHAT_ENDPOINT)
+  assert.equal(migratedEndpoint, NIGHT_CHAT_ENDPOINT)
+  assert.equal(cloud.get().provider, 'night')
+  assert.equal(cloud.get().url, NIGHT_BACKEND_URL)
+  assert.equal(cloud.get().enabled, false, 'sync stays opt-in')
+  assert.equal(isNightChatEndpoint(NIGHT_CHAT_ENDPOINT), true)
+  assert.equal(isNightChatEndpoint('https://other.example/api/chat'), false)
+  assert.equal(isNightChatEndpoint(`${NIGHT_BACKEND_URL}/api/assistant/chat`), false)
+})
+
+test('Assistant sends the Mambru chat contract and displays the reply instead of raw JSON', async () => {
+  assistantSettings.setToken('custom-server-secret')
+  let sent: { system: string; context?: string; messages: { role: string; content: string }[] } | null = null
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), NIGHT_CHAT_ENDPOINT)
+    assert.equal(init?.method, 'POST')
+    assert.equal(new Headers(init?.headers).get('accept'), 'application/json')
+    assert.equal(new Headers(init?.headers).get('authorization'), null, 'a custom server secret is never sent to Night Inc')
+    sent = JSON.parse(String(init?.body))
+    return response({ reply: 'Ready.\n/run open notes' })
+  }
+  const tokens: string[] = []
+  const reply = await askOnline([{ role: 'user', text: 'Open Notes' }], { signal: new AbortController().signal, onToken: t => tokens.push(t) })
+  assert.equal(reply, 'Ready.\n/run open notes')
+  assert.deepEqual(tokens, [reply])
+  assert.ok(sent!.system.includes('Veynor OS'))
+  assert.ok(sent!.system.includes('Device facts:'))
+  assert.equal(sent!.context, undefined)
+  assert.deepEqual(sent!.messages, [{ role: 'user', content: 'Open Notes' }])
+  globalThis.fetch = async () => response({ error: 'The daily AI limit has been reached.' }, 429)
+  await assert.rejects(askOnline([{ role: 'user', text: 'Explain this' }], { signal: new AbortController().signal, onToken: () => {} }), /daily AI limit/)
+})
+
+test('a signed-in Veynor assistant uses the account-scoped route without sending its token to the public chat endpoint', async () => {
+  await signIn()
+  let seen = ''
+  globalThis.fetch = async (url, init) => {
+    seen = String(url)
+    assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${TOKEN}`)
+    return response({ reply: 'Account-backed answer.' })
+  }
+  const reply = await askOnline([{ role: 'user', text: 'Help me plan.' }], { signal: new AbortController().signal, onToken: () => {} })
+  assert.equal(reply, 'Account-backed answer.')
+  assert.equal(seen, `${NIGHT_BACKEND_URL}/api/veynor/premium/chat`)
+})
+
+test('an aborted Night Inc answer cannot publish a late reply', async () => {
+  const controller = new AbortController()
+  globalThis.fetch = async () => {
+    const result = response({ reply: 'Late answer\n/run open notes' })
+    const read = result.json.bind(result)
+    result.json = async () => {
+      const value = await read()
+      controller.abort()
+      return value
+    }
+    return result
+  }
+  const tokens: string[] = []
+  await assert.rejects(askOnline([{ role: 'user', text: 'Hello' }], { signal: controller.signal, onToken: t => tokens.push(t) }), error => (error as Error).name == 'AbortError')
+  assert.deepEqual(tokens, [])
+})
+
+test('custom streaming Assistant servers retain their original request and reply contract', async () => {
+  assistantSettings.set({ endpoint: 'https://custom.example/chat' })
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    assert.equal(typeof body.context, 'string')
+    assert.equal(body.system, undefined)
+    return new Response('data: {"t":"Hello "}\n\ndata: {"t":"there"}\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
+  }
+  const tokens: string[] = []
+  assert.equal(await askOnline([{ role: 'user', text: 'Hello' }], { signal: new AbortController().signal, onToken: t => tokens.push(t) }), 'Hello there')
+  assert.deepEqual(tokens, ['Hello ', 'there'])
+})
+
+test('account tokens survive unlock in encrypted storage and account passwords are never stored', async () => {
+  let sent: { email: string; password: string; device_id: string; device_name: string } | null = null
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), `${NIGHT_BACKEND_URL}/api/veynor/account/login`)
+    sent = JSON.parse(String(init?.body))
+    return response({ token: TOKEN, account: { email: 'founder@example.test', display_name: 'Founder' } })
+  }
+  await nightSession.authenticate('login', ' founder@example.test ', 'test-account-password')
+  assert.equal(sent!.email, 'founder@example.test')
+  assert.ok(sent!.device_id and sent!.device_name)
+  assert.equal(nightSignedIn(), true)
+  await closeVault()
+  assert.equal(nightSignedIn(), false)
+  assert.equal(nightAccount.get().account, null)
+  const disk = [...values.values()].join('\n')
+  assert.ok(not disk.includes(TOKEN))
+  assert.ok(not disk.includes('test-account-password'))
+  assert.ok(not disk.includes('founder@example.test'))
+  await openVault(PASSCODE)
+  assert.equal(nightSignedIn(), true)
+  assert.equal(nightAccount.get().account?.email, 'founder@example.test')
+  nightSession.signOut()
+  assert.equal(nightSignedIn(), false)
+})
+
+test('locking during account login discards the late response and cannot reopen the session', async () => {
+  let deliver: ((value: Response) => void) | undefined
+  globalThis.fetch = () => new Promise(resolve => { deliver = resolve })
+  const login = nightSession.authenticate('login', 'founder@example.test', 'test-account-password')
+  await closeVault()
+  deliver!(response({ token: TOKEN, account: { email: 'founder@example.test', display_name: 'Founder' } }))
+  await assert.rejects(login, /locked before sign-in finished/)
+  assert.equal(nightAccount.get().account, null)
+  await openVault(PASSCODE)
+  assert.equal(nightSignedIn(), false)
+})
+
+test('account requests stop while locked and an expired session is cleared', async () => {
+  await signIn()
+  globalThis.fetch = async (_url, init) => {
+    assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${TOKEN}`)
+    return response({ error: 'Invalid token' }, 401)
+  }
+  await assert.rejects(nightFetch('/api/veynor/account/devices'), /session expired/)
+  assert.equal(nightSignedIn(), false)
+  await signIn()
+  await closeVault()
+  globalThis.fetch = unexpectedFetch
+  await assert.rejects(nightFetch('/api/veynor/account/devices'), /Sign in to Night Inc/)
+  await assert.rejects(nightSession.authenticate('login', 'founder@example.test', 'test-account-password'), /Unlock Veynor/)
+})
+
+test('Night sync uses existing account storage, sends ciphertext and pulls another device snapshot', async () => {
+  await signIn()
+  homeCloud.configure({ provider: 'night', enabled: true })
+  homeCloud.setSecrets('test-sync-passphrase', '')
+  const notes = secureStorageFor('notes')
+  notes.set('items', [{ id: 'note-1', text: 'Private first note' }])
+  let stored: { updatedAt: number; device: string; envelope: Parameters<typeof openSnapshot>[0] } | null = null
+  let uploads = 0
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), `${NIGHT_BACKEND_URL}/api/veynor/sync/universal-os-snapshot`)
+    assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${TOKEN}`)
+    if init?.method == 'PUT' {
+      const body = String(init.body)
+      assert.ok(not body.includes('Private first note'))
+      assert.ok(not body.includes('test-sync-passphrase'))
+      assert.ok(not body.includes(TOKEN))
+      stored = JSON.parse(body).value
+      uploads++
+      return response({ success: true })
+    }
+    return stored ? response({ key: 'universal-os-snapshot', value: stored, updated_at: new Date().toISOString() }) : response({ error: 'No synced data' }, 404)
+  }
+  assert.ok((await syncNow()).includes('pushed'))
+  assert.equal(uploads, 1)
+  const decoded = await openSnapshot(stored!.envelope, 'test-sync-passphrase')
+  assert.equal(decoded?.apps?.notes.items[0].text, 'Private first note')
+  assert.equal(decoded?.apps?.['system.night-account'], undefined, 'credentials never enter synced app data')
+  const remote = buildSnapshot('Other device', true, Date.now() + 1000)
+  remote.prefs.eink = true
+  remote.apps!.notes = { items: [{ id: 'remote-note', text: 'Private remote note' }] }
+  stored = { updatedAt: remote.at, device: remote.device, envelope: await sealSnapshot(remote, 'test-sync-passphrase') }
+  assert.ok((await syncNow()).includes('Other device'))
+  assert.equal(uploads, 2)
+  assert.equal(notes.get<{ text: string }[]>('items', [])[0].text, 'Private remote note')
+})
+
+test('Night ecosystem uses only account-linked device records and supports handoff and forget', async () => {
+  await signIn()
+  const records = new Map<string, unknown>()
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname
+    assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${TOKEN}`)
+    if path == '/api/veynor/account/devices' {
+      return response({ devices: [{ device_id: 'phone-a' }, { device_id: 'phone-b' }] })
+    }
+    const key = decodeURIComponent(path.slice('/api/veynor/sync/'.length))
+    if init?.method == 'PUT' {
+      records.set(key, JSON.parse(String(init.body)).value)
+      return response({ success: true })
+    }
+    return records.has(key) ? response({ value: records.get(key) }) : response({}, 404)
+  }
+  const handoff = { appId: 'notes', appName: 'Notes', targetId: 'note-1', at: Date.now() }
+  await nightCloudFetch('/v1/devices/phone-a', { method: 'PUT', body: JSON.stringify({ name: 'Phone A', platform: 'browser', formFactor: 'phone', handoff }) })
+  records.set('universal-os-device-unlinked', { name: 'Unlinked device' })
+  let list = await (await nightCloudFetch('/v1/devices')).json()
+  assert.equal(list.devices.length, 1)
+  assert.equal(list.devices[0].id, 'phone-a')
+  assert.deepEqual(list.devices[0].handoff, handoff)
+  await nightCloudFetch('/v1/devices/phone-a', { method: 'DELETE' })
+  list = await (await nightCloudFetch('/v1/devices')).json()
+  assert.deepEqual(list.devices, [])
+})
+
+test('signing out during snapshot decryption cannot replace local notes or upload old account data', async () => {
+  await signIn()
+  homeCloud.configure({ provider: 'night', enabled: true })
+  homeCloud.setSecrets('test-sync-passphrase', '')
+  const notes = secureStorageFor('notes')
+  notes.set('items', [{ id: 'local', text: 'Keep this local note' }])
+  const snapshot = buildSnapshot('Other device', true, Date.now() + 1000)
+  snapshot.apps!.notes = { items: [{ id: 'remote', text: 'Do not apply this after sign-out' }] }
+  const envelope = await sealSnapshot(snapshot, 'test-sync-passphrase')
+  let uploads = 0
+  globalThis.fetch = async (_url, init) => {
+    if init?.method == 'PUT' { uploads++ }
+    return response({ value: { updatedAt: snapshot.at, device: snapshot.device, envelope } })
+  }
+  const originalDecrypt = crypto.subtle.decrypt
+  crypto.subtle.decrypt = async (algorithm, key, data) => {
+    const plain = await originalDecrypt.call(crypto.subtle, algorithm, key, data)
+    nightSession.signOut()
+    return plain
+  }
+  try {
+    assert.ok((await syncNow()).includes('account changed'))
+    assert.equal(notes.get<{ text: string }[]>('items', [])[0].text, 'Keep this local note')
+    assert.equal(uploads, 0)
+  } finally {
+    crypto.subtle.decrypt = originalDecrypt
+  }
+})
+
+test('own-server mode remains available and never receives the Night Inc account token', async () => {
+  await signIn()
+  homeCloud.configure({ provider: 'home', url: 'https://home.example.test', enabled: true })
+  homeCloud.setSecrets('test-sync-passphrase', 'test-home-token')
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), 'https://home.example.test/v1/snapshot')
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer test-home-token')
+    assert.ok(not JSON.stringify(init).includes(TOKEN))
+    return response({ envelope: {} })
+  }
+  assert.equal((await cloudFetch('/v1/snapshot')).status, 200)
+  homeCloud.configure({ provider: 'night' })
+  assert.equal(cloud.get().url, NIGHT_BACKEND_URL)
+  assert.equal(cloud.get().enabled, false)
+  homeCloud.configure({ provider: 'home' })
+  assert.equal(cloud.get().url, 'https://home.example.test', 'the existing home server address is preserved')
+})
+
+test('password reset uses the real forgot-password route and never needs a session', async () => {
+  const calls: { url: string; body: string }[] = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: String(init?.body) })
+    return response({ success: true, message: 'If an account exists for that email, a reset link is on its way.' })
+  }
+  const message = await nightSession.requestPasswordReset('  founder@example.test ')
+  assert.match(message, /reset link/)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, `${NIGHT_BACKEND_URL}/api/veynor/account/forgot-password`)
+  assert.deepEqual(JSON.parse(calls[0].body), { email: 'founder@example.test' })
+  await assert.rejects(() => nightSession.requestPasswordReset('not-an-email'), /email address/)
+  assert.equal(calls.length, 1, 'invalid addresses are rejected before any request')
+})
+
+test('sign out other devices swaps in the fresh token and keeps this device signed in', async () => {
+  await signIn()
+  let auth = ''
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), `${NIGHT_BACKEND_URL}/api/veynor/account/sessions/revoke-all`)
+    auth = new Headers(init?.headers).get('authorization') ?? ''
+    return response({ success: true, token: 'fresh-token', message: 'Every other device has been signed out.' })
+  }
+  assert.match(await nightSession.signOutEverywhere(), /other device/)
+  assert.equal(auth, `Bearer ${TOKEN}`)
+  let next = ''
+  globalThis.fetch = async (_url, init) => {
+    next = new Headers(init?.headers).get('authorization') ?? ''
+    return response({ devices: [] })
+  }
+  await nightFetch('/api/veynor/account/devices')
+  assert.equal(next, 'Bearer fresh-token')
+  assert.equal(nightSignedIn(), true)
+})
+
+test('sign out other devices needs a signed-in account and surfaces backend errors', async () => {
+  await assert.rejects(() => nightSession.signOutEverywhere(), /Sign in to Night Inc/)
+  await signIn()
+  globalThis.fetch = async () => response({ error: 'Too many requests' }, 429)
+  await assert.rejects(() => nightSession.signOutEverywhere(), /Too many requests/)
+  assert.equal(nightSignedIn(), true)
+})
+
+const { veynorPay, dollarsToCents, formatCents } = await import('../src/kernel/veynorPay.vey')
+
+test('Veynor Pay amounts are exact cents and bad input is rejected instead of rounded', () => {
+  assert.equal(dollarsToCents('12'), 1200)
+  assert.equal(dollarsToCents('$12.5'), 1250)
+  assert.equal(dollarsToCents('0.07'), 7)
+  assert.equal(dollarsToCents('1000000'), null, 'above the backend ceiling')
+  assert.equal(dollarsToCents('1000.001'), null)
+  assert.equal(dollarsToCents('0'), null)
+  assert.equal(dollarsToCents('-5'), null)
+  assert.equal(dollarsToCents('5 dollars'), null)
+  assert.match(formatCents(1250), /12\.50/)
+})
+
+test('Veynor Pay sends the real request contract and never calls anything but Night Inc routes', async () => {
+  await signIn()
+  const urls: string[] = []
+  let sent: Record<string, unknown> = {}
+  globalThis.fetch = async (url, init) => {
+    urls.push(String(url))
+    sent = JSON.parse(String(init?.body))
+    return response({ success: true, request: { id: 7, direction: 'sent', amount_cents: 1250, memo: 'lunch', status: 'pending', created_at: 'now', resolved_at: null, counterpart_email: 'friend@example.test', counterpart_display_name: null } }, 201)
+  }
+  const request = await veynorPay.send(' Friend@Example.test ', 1250, ' lunch ')
+  assert.deepEqual(sent, { to_email: 'friend@example.test', amount_cents: 1250, memo: 'lunch' })
+  assert.deepEqual(urls, [`${NIGHT_BACKEND_URL}/api/veynor/pay/send`])
+  assert.equal(request.status, 'pending')
+  const calls = urls.length
+  await assert.rejects(() => veynorPay.send('nope', 100), /email/)
+  await assert.rejects(() => veynorPay.send('a@b.co', 0), /amount/i)
+  assert.equal(urls.length, calls, 'invalid requests never reach the network')
+})
+
+test('Veynor Pay lists skip malformed rows and accept/decline use the id routes', async () => {
+  await signIn()
+  const paths: string[] = []
+  globalThis.fetch = async (url, init) => {
+    paths.push(`${init?.method ?? 'GET'} ${String(url).replace(NIGHT_BACKEND_URL, '')}`)
+    if String(url).endsWith('/inbox') {
+      return response({ requests: [{ id: 1, direction: 'inbox', amount_cents: 500, status: 'pending', counterpart_email: 'a@b.co' }, { id: 'bad', amount_cents: 1 }, { id: 2, amount_cents: 9, status: 'weird' }] })
+    }
+    return response({ success: true })
+  }
+  const inbox = await veynorPay.inbox()
+  assert.equal(inbox.length, 1)
+  assert.equal(inbox[0].amountCents, 500)
+  await veynorPay.resolve(1, 'accept')
+  await veynorPay.resolve(1, 'decline')
+  assert.deepEqual(paths, ['GET /api/veynor/pay/inbox', 'POST /api/veynor/pay/1/accept', 'POST /api/veynor/pay/1/decline'])
+  globalThis.fetch = async () => response({ error: 'No pending request with that id' }, 404)
+  await assert.rejects(() => veynorPay.resolve(9, 'accept'), /No pending request/)
+  nightSession.signOut()
+  await assert.rejects(() => veynorPay.inbox(), /Sign in to Night Inc/)
+})

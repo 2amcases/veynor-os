@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { dominantColors, fallbackColors, findCover } from '../src/kernel/coverArt'
+
+const JPEG = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5]
+const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9]
+const ascii = (s: string) => [...s].map(c => c.charCodeAt(0))
+const be32 = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]
+const ss32 = (n: number) => [(n >> 21) & 127, (n >> 14) & 127, (n >> 7) & 127, n & 127]
+fn id3(version: number, frames: number[][], flags = 0): Uint8Array {
+  const body = frames.flat()
+  return new Uint8Array([...ascii('ID3'), version, 0, flags, ...ss32(body.length), ...body])
+}
+fn apic(version: number, encoding: number, image: number[], mime = 'image/jpeg', desc = 'cover'): number[] {
+  const descBytes = encoding == 1 ? [0xff, 0xfe, ...ascii(desc).flatMap(c => [c, 0]), 0, 0] : [...ascii(desc), 0]
+  const content = [encoding, ...ascii(mime), 0, 3, ...descBytes, ...image]
+  return [...ascii('APIC'), ...(version == 4 ? ss32(content.length) : be32(content.length)), 0, 0, ...content]
+}
+test('an MP3 cover is found in ID3 v2.3 and v2.4, with either text encoding, after other frames', () => {
+  const other = [...ascii('TIT2'), ...be32(6), 0, 0, 0, ...ascii('Song'), 0].slice(0, 16)
+  for [version, enc] in [[3, 0], [4, 0], [3, 1], [4, 1]] {
+    const tag = version == 4 ? id3(4, [[...ascii('TIT2'), ...ss32(6), 0, 0, 0, ...ascii('Song'), 0], apic(4, enc, JPEG)]) : id3(3, [[...ascii('TIT2'), ...be32(6), 0, 0, 0, ...ascii('Song'), 0], apic(3, enc, JPEG)])
+    const found = findCover(tag)
+    assert.equal(found?.mime, 'image/jpeg', `v2.${version} enc ${enc}`); assert.deepEqual([...found!.data], JPEG)
+  }
+  assert.equal(findCover(id3(3, [apic(3, 0, PNG, 'image/png')]))?.mime, 'image/png')
+  void other
+})
+test('the picture bytes decide what a cover is, not the tag, and anything else is ignored', () => {
+  assert.equal(findCover(id3(3, [apic(3, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'image/jpeg')])), null, 'not a JPEG or PNG')
+  assert.equal(findCover(id3(3, [apic(3, 0, PNG, 'image/jpeg')]))?.mime, 'image/png', 'the label said jpeg, the bytes said png')
+  assert.equal(findCover(id3(2, [apic(3, 0, JPEG)])), null, 'ID3 v2.2 is not read')
+  assert.equal(findCover(id3(3, [])), null)
+})
+test('a damaged or truncated file never throws', () => {
+  const good = id3(3, [apic(3, 0, JPEG)])
+  for cut in [0, 1, 5, 9, 10, 14, 20, good.length - 3] { assert.doesNotThrow(() => findCover(good.subarray(0, cut)), `cut ${cut}`) }
+  assert.equal(findCover(new Uint8Array([])), null); assert.equal(findCover(new Uint8Array(500).fill(255)), null)
+  const lying = id3(3, [apic(3, 0, JPEG)]); lying[10 + 4] = 0x7f
+  assert.doesNotThrow(() => findCover(lying))
+})
+test('a FLAC cover is found, even after other metadata blocks', () => {
+  const pic = [...be32(3), ...be32(9), ...ascii('image/png'), ...be32(2), ...ascii('hi'), ...be32(1), ...be32(1), ...be32(24), ...be32(0), ...be32(PNG.length), ...PNG]
+  const block = (type: number, last: boolean, body: number[]) => [(last ? 0x80 : 0) | type, (body.length >> 16) & 255, (body.length >> 8) & 255, body.length & 255, ...body]
+  const file = new Uint8Array([...ascii('fLaC'), ...block(0, false, new Array(34).fill(0)), ...block(4, false, [1, 2, 3]), ...block(6, true, pic), 0xff, 0xf8])
+  assert.deepEqual([...findCover(file)!.data], PNG)
+  assert.equal(findCover(new Uint8Array([...ascii('fLaC'), ...block(0, true, new Array(34).fill(0))])), null)
+})
+test('an M4A cover is found inside moov > udta > meta > ilst > covr > data', () => {
+  const box = (name: string, body: number[]) => [...be32(body.length + 8), ...ascii(name), ...body]
+  const data = box('data', [0, 0, 0, 13, 0, 0, 0, 0, ...JPEG])
+  const tree = box('moov', box('udta', box('meta', [0, 0, 0, 0, ...box('ilst', box('covr', data))])))
+  const file = new Uint8Array([...box('ftyp', [...ascii('M4A '), 0, 0, 0, 0]), ...tree, ...box('mdat', [1, 2, 3])])
+  assert.deepEqual([...findCover(file)!.data], JPEG)
+  const noCover = new Uint8Array([...box('ftyp', [...ascii('M4A '), 0, 0, 0, 0]), ...box('moov', box('udta', box('meta', [0, 0, 0, 0, ...box('ilst', [])]))), ...box('mdat', [1])])
+  assert.equal(findCover(noCover), null)
+})
+fn image(colors: number[][]): Uint8ClampedArray {
+  const out: number[] = []
+  for c in colors { out.push(c[0], c[1], c[2], 255) }
+  return new Uint8ClampedArray(out)
+}
+test('the two main colours come from the colourful pixels, ignoring white borders, black and grey', () => {
+  const reds = Array.from({ length: 40 }, () => [220, 40, 50]); const blues = Array.from({ length: 30 }, () => [40, 80, 220])
+  const border = Array.from({ length: 100 }, () => [250, 250, 250]); const dark = Array.from({ length: 100 }, () => [10, 10, 10]); const grey = Array.from({ length: 50 }, () => [128, 128, 128])
+  const [a, b] = dominantColors(image([...border, ...dark, ...grey, ...reds, ...blues]))!
+  const hue = (c: string) => Number(/hsl\((\d+)/.exec(c)![1])
+  assert.ok(hue(a) < 15 or hue(a) > 345, `main colour is red, got ${a}`)
+  assert.ok(hue(b) > 210 and hue(b) < 250, `second colour is blue, got ${b}`)
+  assert.match(a, /^hsl\(\d+ \d+% \d+%\)$/)
+})
+test('one colour gets a partner of a different hue, and grey or empty pictures give nothing', () => {
+  const [a, b] = dominantColors(image(Array.from({ length: 60 }, () => [30, 200, 60])))!
+  assert.notEqual(a, b)
+  assert.equal(dominantColors(image(Array.from({ length: 80 }, () => [128, 128, 128]))), null)
+  assert.equal(dominantColors(image([])), null)
+  assert.equal(dominantColors(new Uint8ClampedArray([255, 0, 0, 0, 255, 0, 0, 0])), null, 'see-through pixels are ignored')
+})
+test('a song without a cover gets the same steady colours every time', () => {
+  assert.deepEqual(fallbackColors('abc'), fallbackColors('abc')); assert.notDeepEqual(fallbackColors('abc'), fallbackColors('xyz'))
+  assert.match(fallbackColors('abc')[0], /^hsl\(/)
+})

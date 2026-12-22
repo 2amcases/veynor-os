@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { applyNoteList, flatNotes, isFlat, noteFromPage, startingPages } from '../src/kernel/pagesCompat'
+import { addColumn, addRow, makeDatabase } from '../src/kernel/databases'
+import { binned, deletePage, migrateNotes, newBlock, setBlockType, textFromBlocks, type Page } from '../src/kernel/pages'
+
+# Invented data only.
+const page = (id: string, title: string, text = '', updated = 100, parentId: string | null = null, order = 0): Page => ({ id, parentId, order, title, blocks: [newBlock('text', text, `${id}-b`)], updated, rev: 1 })
+const stroke = { id: 's', color: '#000', width: 4, tool: 'pen' as const, points: [{ x: 1, y: 2 }] }
+
+test('the old screen sees live pages as flat notes, newest first, and never sees databases, their rows or the bin', () => {
+  let pages = [page('a', 'A', 'one', 100), page('b', 'B', 'two', 300), page('c', 'C', 'three', 200), page('sub', 'Sub', 'in a', 250, 'a'), page('db', 'Table', '', 50, null, 5), page('gone', 'Gone', '', 400)]
+  pages = addRow(addRow(makeDatabase(pages, 'db', 60), 'db', 'Row', 70), 'db', 'Row2', 80)
+  pages = deletePage(pages, 'gone', 500)
+  assert.deepEqual(flatNotes(pages).map(n => n.id), ['b', 'sub', 'c', 'a'])
+  assert.equal(isFlat(pages, pages.find(p => p.id == 'db')!), false)
+  assert.equal(isFlat(pages, pages.find(p => p.parentId == 'db')!), false)
+  assert.equal(isFlat(pages, pages.find(p => p.id == 'gone')!), false)
+  assert.equal(isFlat(pages, pages.find(p => p.id == 'sub')!), true, 'a sub-page of a normal page still shows')
+})
+
+test('a page becomes a flat note with its text, pin, tags and ink', () => {
+  const full: Page = { ...page('a', 'Shopping', 'milk'), blocks: [newBlock('text', 'milk', 'x'), newBlock('text', 'eggs', 'y')], pinned: true, tags: ['home'], strokes: [stroke] }
+  assert.deepEqual(noteFromPage(full), { id: 'a', title: 'Shopping', body: 'milk\neggs', updated: 100, pinned: true, tags: ['home'], strokes: [stroke] })
+  assert.deepEqual(noteFromPage(page('b', 'Plain')), { id: 'b', title: 'Plain', body: '', updated: 100 })
+})
+
+test('changing nothing returns the very same pages', () => {
+  const pages = migrateNotes([{ id: 'a', title: 'A', body: 'x', updated: 100, tags: ['t'], strokes: [stroke] }, { id: 'b', title: 'B', body: '', updated: 90 }])
+  assert.equal(applyNoteList(pages, flatNotes(pages), 999), pages)
+})
+
+test('editing a note updates its page, and a title or tag change keeps headings and to-dos', () => {
+  let pages: Page[] = [{ ...page('a', 'A', 'plan', 100), blocks: [newBlock('h1', 'Big', 'h'), newBlock('todo', 'milk', 't')] }, page('b', 'B', 'two', 90)]
+  const notes = flatNotes(pages)
+  const retitled = applyNoteList(pages, notes.map(n => n.id == 'a' ? { ...n, title: 'A2', tags: ['x'], pinned: true, updated: 500 } : n), 999)
+  const a = retitled.find(p => p.id == 'a')!
+  assert.deepEqual([a.title, a.tags, a.pinned, a.updated, a.rev], ['A2', ['x'], true, 500, 2])
+  assert.deepEqual(a.blocks.map(b => b.type), ['h1', 'todo'], 'the block types survive')
+  assert.equal(retitled.find(p => p.id == 'b'), pages.find(p => p.id == 'b'), 'untouched pages are the same objects')
+  const rewritten = applyNoteList(pages, notes.map(n => n.id == 'a' ? { ...n, body: 'new\ntext', updated: 600 } : n), 999)
+  assert.equal(textFromBlocks(rewritten.find(p => p.id == 'a')!.blocks), 'new\ntext')
+  const unpinned = applyNoteList(retitled, flatNotes(retitled).map(n => n.id == 'a' ? { id: n.id, title: n.title, body: n.body, updated: 700 } : n), 999)
+  const a2 = unpinned.find(p => p.id == 'a')!
+  assert.equal('pinned' in a2, false)
+  assert.equal('tags' in a2, false)
+  assert.deepEqual(pages[0].blocks.map(b => b.type), ['h1', 'todo'], 'the old list is not changed')
+})
+
+test('a new note becomes a new top-level page after the others', () => {
+  const pages = [page('a', 'A', 'x', 100, null, 3)]
+  const next = applyNoteList(pages, [...flatNotes(pages), { id: 'n', title: 'New', body: 'hi\nthere', updated: 800, tags: ['t'] }], 900)
+  const added = next.find(p => p.id == 'n')!
+  assert.deepEqual([added.parentId, added.order, added.title, added.tags, added.rev], [null, 4, 'New', ['t'], 1])
+  assert.equal(textFromBlocks(added.blocks), 'hi\nthere')
+})
+
+test('a note taken out of the list goes in the bin and can come back; databases, rows and sub-pages of a database are left alone', () => {
+  let pages = [page('a', 'A', 'x'), page('b', 'B', 'y'), page('db', 'Table', '', 50)]
+  pages = addRow(addColumn(makeDatabase(pages, 'db', 60), 'db', 'Author', 70), 'db', 'Dune', 80)
+  const kept = applyNoteList(pages, flatNotes(pages).filter(n => n.id != 'b'), 900)
+  assert.deepEqual(binned(kept).map(p => p.id), ['b'])
+  assert.equal(kept.find(p => p.id == 'db')!.deleted, undefined)
+  assert.equal(kept.find(p => p.parentId == 'db')!.deleted, undefined)
+  const cleared = applyNoteList(pages, [], 900)
+  assert.deepEqual(binned(cleared).map(p => p.id).sort(), ['a', 'b'], 'an empty list bins every flat note, nothing else')
+  const back = applyNoteList(kept, flatNotes(kept), 950)
+  assert.deepEqual(binned(back).map(p => p.id), ['b'], 'a note that is not in the list stays binned')
+})
+
+test('a note whose page is in the bin is not brought back by accident', () => {
+  const pages = deletePage([page('a', 'A', 'x')], 'a', 500)
+  const next = applyNoteList(pages, [{ id: 'a', title: 'A', body: 'x', updated: 100 }], 900)
+  assert.equal(next, pages)
+})
+
+test('first unlock after the upgrade turns every old note into a page and leaves the old list alone', () => {
+  const legacy = [{ id: 'n1', title: 'Shopping', body: 'milk\n\neggs', updated: 500, pinned: true, tags: ['home'], strokes: [stroke] }, { id: 'n2', title: '', body: '', updated: 400 }]
+  const copy = JSON.parse(JSON.stringify(legacy))
+  const first = startingPages(null, legacy)
+  assert.equal(first.migrated, true)
+  assert.deepEqual(first.pages.map(p => p.id), ['n1', 'n2'])
+  assert.deepEqual(flatNotes(first.pages).map(n => ({ ...n })).sort((a, b) => a.id.localeCompare(b.id)), copy.map((n: any) => ({ ...n })).sort((a: any, b: any) => a.id.localeCompare(b.id)), 'every note comes back exactly')
+  assert.deepEqual(legacy, copy, 'the old list is not changed')
+  assert.deepEqual(startingPages(undefined, []).pages, [])
+  assert.equal(startingPages(null, 'nonsense' as any).migrated, true)
+  assert.deepEqual(startingPages(null, 'nonsense' as any).pages, [])
+})
+
+test('after the upgrade, saved pages are used as they are and damaged entries are dropped', () => {
+  const good = page('a', 'A', 'x')
+  const saved = [good, null, { id: 5 }, { id: 'x', title: 't', blocks: 'no', updated: 1, rev: 1 }, { id: 'y', title: 't', blocks: [], updated: 1 }, 'text']
+  const result = startingPages(saved, [{ id: 'old', title: 'Old', body: '', updated: 1 }])
+  assert.equal(result.migrated, false)
+  assert.deepEqual(result.pages, [good])
+  assert.deepEqual(startingPages([], [{ id: 'old', title: 'Old', body: '', updated: 1 }]), { pages: [], migrated: false }, 'saved but empty means the user cleared everything: do not bring the old notes back')
+})
+
+test('old notes API: the flat list follows the pages, and edits through it reach the pages', async () => {
+  const { notesStore, addNote, saveNote, deleteNote } = await import('../src/apps/NoteEditor')
+  const { pagesStore } = await import('../src/kernel/pagesStore')
+  notesStore.set({ notes: [] })
+  assert.deepEqual(pagesStore.get().pages.filter(p => not p.deleted), [])
+  const note = addNote('Plan', 'step one\nstep two')
+  assert.equal(pagesStore.get().pages.find(p => p.id == note.id)!.title, 'Plan')
+  assert.equal(textFromBlocks(pagesStore.get().pages.find(p => p.id == note.id)!.blocks), 'step one\nstep two')
+  const pages = pagesStore.get().pages.map(p => p.id == note.id ? { ...p, blocks: [newBlock('h2', 'step one', 'h'), newBlock('todo', 'step two', 't')] } : p)
+  pagesStore.set({ pages })
+  assert.equal(notesStore.get().notes.find(n => n.id == note.id)!.body, 'step one\nstep two', 'a page edit shows up in the flat list')
+  saveNote({ ...notesStore.get().notes.find(n => n.id == note.id)!, title: 'Plan v2', tags: ['work'] })
+  const page = pagesStore.get().pages.find(p => p.id == note.id)!
+  assert.deepEqual([page.title, page.tags, page.blocks.map(b => b.type)], ['Plan v2', ['work'], ['h2', 'todo']], 'a title edit through the old API keeps the block types')
+  deleteNote(note.id)
+  assert.equal(pagesStore.get().pages.find(p => p.id == note.id)!.deleted != undefined, true, 'deleting bins the page instead of destroying it')
+  assert.equal(notesStore.get().notes.some(n => n.id == note.id), false)
+  const a = addNote('Keep', 'x')
+  const b = addNote('Also', 'y')
+  assert.deepEqual(notesStore.get().notes.map(n => n.id).sort(), [a.id, b.id].sort())
+})

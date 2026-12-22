@@ -1,0 +1,21 @@
+# Gesture Lab speed audit (synthetic, no camera): node --experimental-strip-types --no-warnings --import ./lang/register.ts tools/gesture-perf-audit.vey
+# Before the frame-cap fix this printed: 60 Hz 20.75 fps, 60 Hz+jitter 23, 120 Hz 26.5, 144 Hz 28.5, 30 Hz 20. After: 30 on every screen.
+import { makeFrameLoop } from '../src/kernel/handTracker'
+import { smooth } from '../src/kernel/gestures'
+# Synthetic 60 Hz display with jitter (seeded), 4 seconds. Count analysed frames per second.
+const run = (hz: number, jitter: number, fps: number | undefined) => {
+  let seed = 7
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296 }
+  let queued: ((n: number) => void) | null = null
+  let frames = 0
+  const loop = makeFrameLoop({ detect: () => null, onFrame: () => { frames += 1 }, schedule: (r) => { queued = r; return 1 }, cancel: () => {}, fps })
+  loop.start()
+  const step = 1000 / hz
+  for (let k = 0; k < hz * 4; k++) { const f = queued; queued = null; if f { f(k * step + (rnd() - 0.5) * 2 * jitter) } }
+  return frames / 4
+}
+for (const [hz, j] of [[60, 0], [60, 0.5], [60, 2], [120, 1], [144, 1], [30, 0]] as number[][]) console.log(`display ${hz} Hz jitter ${j} ms -> analysed ${run(hz, j, undefined)} fps (cap 30)`)
+# smoothing step response: frames to reach 90 percent of a jump
+let p: any = { x: 0, y: 0, z: 0 }; let n = 0
+while (p.x < 0.9) { p = smooth(p, { x: 1, y: 0, z: 0 }); n += 1 }
+console.log(`smoothing alpha 0.55: ${n} frames to 90 percent = ${(n * 1000 / 30).toFixed(0)} ms at 30 fps, ${(n * 1000 / 20).toFixed(0)} ms at 20 fps`)

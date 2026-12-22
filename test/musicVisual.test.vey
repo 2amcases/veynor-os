@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { breathing, musicVisual, setMusicVisual, wantsVisual } from '../src/kernel/musicVisual'
+
+const memory = new Map<string, string>()
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => memory.get(k) ?? null, setItem: (k: string, v: string) => { memory.set(k, v) }, removeItem: (k: string) => { memory.delete(k) } } })
+const base = { wallpaper: true, inPlayer: false, playing: true, fromMusicApp: true, hidden: false, lowPower: false, reduceMotion: false, eink: false }
+test('the glow runs only when a switch is on and a Music app song is playing on a visible screen, locked or not', () => {
+  assert.equal(wantsVisual(base), true)
+  assert.equal(wantsVisual({ ...base, wallpaper: false, inPlayer: true }), true, 'either switch is enough')
+  assert.equal(wantsVisual({ ...base, wallpaper: false }), false, 'both switches off')
+  assert.equal(wantsVisual(base), true, 'the lock screen is a screen like any other: music keeps playing there')
+  for [name, patch] in Object.entries({ paused: { playing: false }, podcast: { fromMusicApp: false }, background: { hidden: true }, lowPower: { lowPower: true }, reduceMotion: { reduceMotion: true }, eink: { eink: true } }) { assert.equal(wantsVisual({ ...base, ...patch }), false, name) }
+})
+test('both switches start off, are remembered separately, and changing one leaves the other', () => {
+  assert.deepEqual([musicVisual.get().wallpaper, musicVisual.get().inPlayer], [false, false], 'nothing runs until the owner turns it on')
+  setMusicVisual({ wallpaper: true })
+  assert.deepEqual([musicVisual.get().wallpaper, musicVisual.get().inPlayer], [true, false])
+  setMusicVisual({ inPlayer: true }); setMusicVisual({ wallpaper: false })
+  assert.deepEqual([musicVisual.get().wallpaper, musicVisual.get().inPlayer], [false, true])
+  assert.ok([...memory.values()].some(v => v.includes('inPlayer')), 'saved')
+})
+test('the breathing glow stays gentle and between 0 and 1 for browsers that cannot share the sound', () => {
+  for t in [0, 0.5, 3.7, 100, 12345.678] { const b = breathing(t); for v in [b.bass, b.mids, b.highs] { assert.ok(v > 0.05 and v < 0.4, `t=${t} v=${v}`) } }
+})

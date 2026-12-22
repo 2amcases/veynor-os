@@ -1,0 +1,254 @@
+# Notes workspace, stage 2: databases (tables).
+# A database is a page that has a `database` setting. Its rows are its
+# sub-pages, and each row keeps its cell text in `cells`, keyed by column id.
+# Only text columns exist for now; ColumnType is where number, date and choice
+# columns get added later. Pure functions on plain data, like pages.vey.
+import { childrenOf, newBlock, type Column, type DatabaseDef, type Filter, type FilterOp, type Page, type Sort } from './pages'
+
+# The row's own title is always the first column. Filters and sorts use this id for it.
+export const TITLE_COLUMN = 'title'
+export const MAX_COLUMNS = 20
+export const MAX_CELL = 2000
+export const MAX_NAME = 40
+
+const makeId = (): string => crypto.randomUUID()
+const clean = (text: string, max: number): string => text.trim().slice(0, max)
+
+const emptyDatabase = (): DatabaseDef => ({ columns: [], filters: [], sort: null })
+
+export fn isDatabase(page: Page | undefined): boolean {
+  return not not page and not not page.database and not page.deleted
+}
+
+# Turns a page into a database (its blocks stay as the description above the table).
+export fn makeDatabase(pages: Page[], id: string, now = Date.now()): Page[] {
+  const page = pages.find(p => p.id == id)
+  if not page or page.deleted or page.database {
+    return pages
+  }
+  return pages.map(p => p.id == id ? { ...p, database: emptyDatabase(), updated: now, rev: p.rev + 1 } : p)
+}
+
+# Back to a normal page. The rows stay as ordinary sub-pages, and their cell text is kept.
+export fn unmakeDatabase(pages: Page[], id: string, now = Date.now()): Page[] {
+  const page = pages.find(p => p.id == id)
+  if not page or not page.database {
+    return pages
+  }
+  const next: Page = { ...page, updated: now, rev: page.rev + 1 }
+  delete next.database
+  return pages.map(p => p.id == id ? next : p)
+}
+
+fn changeDatabase(pages: Page[], id: string, now: number, change: (db: DatabaseDef) => DatabaseDef): Page[] {
+  const page = pages.find(p => p.id == id)
+  if not page or page.deleted or not page.database {
+    return pages
+  }
+  const next = change(page.database)
+  if next == page.database {
+    return pages
+  }
+  return pages.map(p => p.id == id ? { ...p, database: next, updated: now, rev: p.rev + 1 } : p)
+}
+
+# ---------- columns ----------
+
+export fn columnsOf(page: Page | undefined): Column[] {
+  return page?.database?.columns ?? []
+}
+
+export fn addColumn(pages: Page[], id: string, name = '', now = Date.now()): Page[] {
+  return changeDatabase(pages, id, now, db => {
+    if db.columns.length >= MAX_COLUMNS {
+      return db
+    }
+    const label = clean(name, MAX_NAME) or `Column ${db.columns.length + 1}`
+    return { ...db, columns: [...db.columns, { id: makeId(), name: label, type: 'text' }] }
+  })
+}
+
+export fn renameColumn(pages: Page[], id: string, columnId: string, name: string, now = Date.now()): Page[] {
+  const label = clean(name, MAX_NAME)
+  return changeDatabase(pages, id, now, db => {
+    const column = db.columns.find(c => c.id == columnId)
+    if not column or not label or column.name == label {
+      return db
+    }
+    return { ...db, columns: db.columns.map(c => c.id == columnId ? { ...c, name: label } : c) }
+  })
+}
+
+export fn moveColumn(pages: Page[], id: string, columnId: string, toIndex: number, now = Date.now()): Page[] {
+  return changeDatabase(pages, id, now, db => {
+    const from = db.columns.findIndex(c => c.id == columnId)
+    if from < 0 {
+      return db
+    }
+    const rest = db.columns.filter(c => c.id != columnId)
+    const at = Math.max(0, Math.min(rest.length, toIndex))
+    if at == from {
+      return db
+    }
+    return { ...db, columns: [...rest.slice(0, at), db.columns[from], ...rest.slice(at)] }
+  })
+}
+
+# Removing a column also removes its text from every row, and any filter or
+# sort that used it, so nothing is left pointing at a column that is gone.
+export fn removeColumn(pages: Page[], id: string, columnId: string, now = Date.now()): Page[] {
+  const db = pages.find(p => p.id == id)?.database
+  if not db or not db.columns.some(c => c.id == columnId) {
+    return pages
+  }
+  const changed = changeDatabase(pages, id, now, d => ({
+    columns: d.columns.filter(c => c.id != columnId),
+    filters: d.filters.filter(f => f.columnId != columnId),
+    sort: d.sort and d.sort.columnId == columnId ? null : d.sort,
+  }))
+  return changed.map(p => {
+    if p.parentId != id or not p.cells or not (columnId in p.cells) {
+      return p
+    }
+    const cells = { ...p.cells }
+    delete cells[columnId]
+    return { ...p, cells, updated: now, rev: p.rev + 1 }
+  })
+}
+
+# ---------- rows and cells ----------
+
+export fn addRow(pages: Page[], id: string, title = '', now = Date.now()): Page[] {
+  const db = pages.find(p => p.id == id)
+  if not db or db.deleted or not db.database {
+    return pages
+  }
+  const last = childrenOf(pages, id).reduce((m, p) => Math.max(m, p.order), -1)
+  const row: Page = { id: makeId(), parentId: id, order: last + 1, title: clean(title, 200), blocks: [newBlock()], updated: now, rev: 1, cells: {} }
+  return [...pages, row]
+}
+
+export fn cellOf(row: Page, columnId: string): string {
+  if columnId == TITLE_COLUMN {
+    return row.title
+  }
+  return row.cells?.[columnId] ?? ''
+}
+
+# Sets one cell. Writing to the title column sets the row's title. Cells only
+# exist for columns the database really has, so nothing stray gets stored.
+export fn setCell(pages: Page[], rowId: string, columnId: string, value: string, now = Date.now()): Page[] {
+  const row = pages.find(p => p.id == rowId)
+  if not row or row.deleted or not row.parentId {
+    return pages
+  }
+  const parent = pages.find(p => p.id == row.parentId)
+  if not parent or not parent.database or parent.deleted {
+    return pages
+  }
+  if columnId == TITLE_COLUMN {
+    const title = clean(value, 200)
+    return title == row.title ? pages : pages.map(p => p.id == rowId ? { ...p, title, updated: now, rev: p.rev + 1 } : p)
+  }
+  if not parent.database.columns.some(c => c.id == columnId) {
+    return pages
+  }
+  const text = value.slice(0, MAX_CELL)
+  if (row.cells?.[columnId] ?? '') == text {
+    return pages
+  }
+  const cells = { ...(row.cells ?? {}) }
+  if text {
+    cells[columnId] = text
+  } else {
+    delete cells[columnId]
+  }
+  return pages.map(p => p.id == rowId ? { ...p, cells, updated: now, rev: p.rev + 1 } : p)
+}
+
+# ---------- filters, sort, and the rows to show ----------
+
+export fn setFilters(pages: Page[], id: string, filters: Filter[], now = Date.now()): Page[] {
+  return changeDatabase(pages, id, now, db => {
+    const known = new Set<string>([TITLE_COLUMN, ...db.columns.map(c => c.id)])
+    const ops: FilterOp[] = ['contains', 'is', 'empty', 'filled']
+    const valid = filters.filter(f => known.has(f.columnId) and ops.includes(f.op)).slice(0, 10).map(f => ({ columnId: f.columnId, op: f.op, value: f.value.slice(0, 200) }))
+    return JSON.stringify(valid) == JSON.stringify(db.filters) ? db : { ...db, filters: valid }
+  })
+}
+
+export fn setSort(pages: Page[], id: string, sort: Sort | null, now = Date.now()): Page[] {
+  return changeDatabase(pages, id, now, db => {
+    const known = new Set<string>([TITLE_COLUMN, ...db.columns.map(c => c.id)])
+    const next = sort and known.has(sort.columnId) and (sort.dir == 'asc' or sort.dir == 'desc') ? { columnId: sort.columnId, dir: sort.dir } : null
+    return JSON.stringify(next) == JSON.stringify(db.sort) ? db : { ...db, sort: next }
+  })
+}
+
+export fn matchesFilter(row: Page, filter: Filter): boolean {
+  const text = cellOf(row, filter.columnId).trim().toLowerCase()
+  const want = filter.value.trim().toLowerCase()
+  if filter.op == 'empty' {
+    return text == ''
+  }
+  if filter.op == 'filled' {
+    return text != ''
+  }
+  if filter.op == 'is' {
+    return text == want
+  }
+  return want == '' or text.includes(want)
+}
+
+# Empty cells always go last, whichever way the sort runs.
+fn compareCells(a: string, b: string, dir: 'asc' | 'desc'): number {
+  if a == '' and b == '' {
+    return 0
+  }
+  if a == '' {
+    return 1
+  }
+  if b == '' {
+    return -1
+  }
+  const result = a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+  return dir == 'asc' ? result : -result
+}
+
+# The rows a screen shows: live sub-pages, every filter applied (all must match),
+# then the sort. With no sort, rows keep the order they were added in.
+export fn rowsOf(pages: Page[], id: string): Page[] {
+  const db = pages.find(p => p.id == id)
+  if not db or db.deleted or not db.database {
+    return []
+  }
+  const { filters, sort } = db.database
+  const rows = childrenOf(pages, id).filter(row => filters.every(f => matchesFilter(row, f)))
+  if not sort {
+    return rows
+  }
+  const column = sort.columnId
+  return rows.map((row, index) => ({ row, index })).sort((a, b) => compareCells(cellOf(a.row, column), cellOf(b.row, column), sort.dir) or a.index - b.index).map(item => item.row)
+}
+
+# ---------- words for the screen ----------
+
+export const FILTER_OPS: { op: FilterOp; label: string }[] = [
+  { op: 'contains', label: 'contains' },
+  { op: 'is', label: 'is exactly' },
+  { op: 'empty', label: 'is empty' },
+  { op: 'filled', label: 'is not empty' },
+]
+
+# "is empty" and "is not empty" need no typed value.
+export fn needsValue(op: FilterOp): boolean {
+  return op == 'contains' or op == 'is'
+}
+
+# The name to show for a column id, including the built-in title column.
+export fn columnName(page: Page | undefined, columnId: string): string {
+  if columnId == TITLE_COLUMN {
+    return 'Name'
+  }
+  return columnsOf(page).find(c => c.id == columnId)?.name ?? 'Missing column'
+}

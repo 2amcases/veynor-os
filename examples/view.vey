@@ -1,0 +1,17 @@
+# A small web view with its own styles. Compiles to React elements; import it from any app.
+import { useState } from "react"
+
+export style "counter" {
+  .counter { display: flex; gap: 8px; align-items: center; font: 16px system-ui }
+  .counter button { padding: 6px 12px; border-radius: 8px }
+}
+
+export fn Counter({ start = 0 }: { start?: number }) {
+  const [n, setN] = useState(start)
+  return <div class="counter">
+    <button onClick={() => setN(n - 1)} aria-label="less">−</button>
+    <strong>{n}</strong>
+    <button onClick={() => setN(n + 1)} aria-label="more">+</button>
+    {n > 9 and <span>that's a lot</span>}
+  </div>
+}

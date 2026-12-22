@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/google-chrome-stable --user-data-dir="${XDG_CONFIG_HOME:-$HOME/.config}/veynor-chrome-stable" --no-first-run --no-default-browser-check --new-window "$@"

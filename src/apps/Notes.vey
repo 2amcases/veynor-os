@@ -1,0 +1,12 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+export { notesStore, saveNote, addNote, deleteNote, type Note } from './NoteEditor'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Notes', component: lazy(() => import('./PagesScreen')) },
+  { id: 'journal', label: 'Journal', component: lazy(() => import('./JournalEntries')) },
+  { id: 'voice-journal', label: 'Voice journal', component: lazy(() => import('./VoiceJournal')) },
+]
+export default fn Notes(props: AppProps) {
+  return <Workspace {...props} title="Notes" sections={sections} />
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Smart Search
+Comment=Find apps, settings, notes and files
+Exec=/home/veynor/.local/bin/veynor-workspace search
+Icon=/home/veynor/.local/share/veynor-linux/mark.png
+Terminal=false
+Categories=Utility;
+StartupNotify=true
+StartupWMClass=VeynorSmartSearch

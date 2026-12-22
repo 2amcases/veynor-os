@@ -1,0 +1,3 @@
+mediapipe==1.4.0
+python-xlib==0.33
+# mediapipe brings opencv-contrib-python and numpy itself (do not also install opencv-python: they conflict)

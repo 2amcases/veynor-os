@@ -1,0 +1,17 @@
+import type { WallpaperId } from '../kernel/system'
+
+# Quiet tonal backgrounds: the wallpaper supports home content rather than competing with it.
+export const WALLPAPERS: Record<WallpaperId, string> = {
+  aurora: 'radial-gradient(ellipse at 85% 5%, #55232955, transparent 60%), radial-gradient(ellipse at 5% 95%, #25233855, transparent 65%), linear-gradient(145deg, #101015, #09090c)',
+  ember: 'radial-gradient(ellipse at 90% 15%, #66252a55, transparent 65%), linear-gradient(145deg, #1b1113, #0b0a0c)',
+  tide: 'radial-gradient(ellipse at 90% 10%, #18405266, transparent 65%), linear-gradient(145deg, #101820, #0a0e12)',
+  midnight: 'radial-gradient(ellipse at 85% 10%, #282d4666, transparent 65%), linear-gradient(145deg, #12121c, #08090d)',
+}
+
+# Veynor Classic light desktops: quiet matte colors with no moving or layered artwork.
+export const LIGHT_WALLPAPERS: Record<WallpaperId, string> = {
+  aurora: '#d9ddd2',
+  ember: '#ded5ca',
+  tide: '#d1dcda',
+  midnight: '#d5d7d2',
+}

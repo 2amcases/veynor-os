@@ -1,0 +1,243 @@
+import { commands, getApp, getApps, getRegisteredApps, system, type WallpaperId } from '../kernel/system'
+import { WALLPAPERS } from '../shell/wallpapers'
+import { addNote, notesStore } from './Notes'
+import { evaluate } from './calculatorMath'
+import { handoff } from './handoff'
+import { cleanNumber } from '../kernel/platform'
+import { formatBytes, optimizeNow, storageReport } from '../kernel/optimize'
+import { automation, findRoutine, PROFILE_NAMES, runRoutine } from '../kernel/automation'
+import { checkDrivers } from '../kernel/drivers'
+import { syncNow } from '../kernel/homeCloud'
+import { ecosystem, ecosystemControls } from '../kernel/ecosystem'
+import { findFileByName, fileToPdfFile, notesToPdfFile } from './pdfExport'
+import { cleanStatus, focus, isFocusOn, turnFocusOff, turnFocusOn } from '../kernel/focus'
+import { describeWhen, parseReminder, reminders, remindersStore } from '../kernel/reminders'
+
+# Offline command understanding. Every action calls the same command bus the
+# shell uses. Anything it doesn't understand returns null, so an online model
+# (the Railway backend) can be plugged in later as the fallback.
+export fn interpret(input: string): string | null {
+  const text = input.trim().replace(/^(?:hey|ok|okay)\s+veynor[,!]?\s*/i, '').replace(/^please\s+/i, '').replace(/[,.]?\s*please[.!]?$/i, '').trim()
+  const t = text.toLowerCase().replace(/[?.!]+$/, '')
+  const appName = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  const findApp = (q: string) => getRegisteredApps().find(a => appName(a.name) == appName(q) or appName(a.id) == appName(q))
+  let m: RegExpMatchArray | null
+  # Markdown to PDF (roadmap #139): "make a pdf of my notes", "convert note Shopping to pdf", "convert plan.md to pdf".
+  const pdfTo = '(?:to|into|as)\\s+(?:a\\s+)?pdf'
+  const pdfOf = '(?:make|create)\\s+(?:a\\s+)?pdf\\s+(?:of|from)\\s+'
+  if new RegExp(`^(?:convert|export|turn|save|make)\\s+(?:all\\s+)?(?:of\\s+)?(?:my\\s+)?notes\\s+${pdfTo}$`).test(t) or new RegExp(`^${pdfOf}(?:all\\s+)?(?:of\\s+)?(?:my\\s+)?notes$`).test(t) {
+    const all = notesStore.get().notes
+    const made = notesToPdfFile(all.map(n => ({ title: n.title, body: n.body })), 'notes')
+    return not all.length ? 'You have no notes to convert.' : made ? `Made ${made.name}: ${all.length} note${all.length > 1 ? 's' : ''}, ${made.pages} page${made.pages > 1 ? 's' : ''}. It's in Files.` : "I couldn't make that PDF."
+  }
+  if (m = t.match(new RegExp(`^(?:convert|export|turn|save|make)\\s+(?:the\\s+)?note\\s+(.+?)\\s+${pdfTo}$`)) or t.match(new RegExp(`^${pdfOf}(?:the\\s+)?note\\s+(.+)$`))) {
+    const query = m[1].trim()
+    const notes = notesStore.get().notes
+    const note = notes.find(n => n.title.trim().toLowerCase() == query) ?? notes.find(n => n.title.toLowerCase().startsWith(query)) ?? notes.find(n => n.title.toLowerCase().includes(query))
+    if not note {
+      return `I couldn't find a note called "${query}".`
+    }
+    const made = notesToPdfFile([{ title: note.title, body: note.body }], note.title or 'note')
+    return made ? `Made ${made.name}: ${made.pages} page${made.pages > 1 ? 's' : ''}. It's in Files.` : "I couldn't make that PDF."
+  }
+  if (m = t.match(new RegExp(`^(?:convert|turn|make|export)\\s+(.+?\\.(?:md|markdown))\\s+${pdfTo}$`)) or t.match(new RegExp(`^${pdfOf}(.+?\\.(?:md|markdown))$`))) {
+    const item = findFileByName(m[1])
+    if not item {
+      return `I couldn't find ${m[1]} in Files. Add it in Files first.`
+    }
+    void fileToPdfFile(item)
+    return `Converting ${item.file.name}. The PDF will appear in Files in a moment.`
+  }
+  # Focus: "focus at school for 2 hours", "do not disturb", "turn off focus".
+  if /^(?:turn off|stop|end|disable)\s+(?:focus|do not disturb|dnd)$|^(?:focus|do not disturb|dnd)\s+off$/.test(t) {
+    const was = isFocusOn()
+    turnFocusOff()
+    return was ? 'Focus is off.' : 'Focus was already off.'
+  }
+  m = text.match(/^(turn on |start |set |enable )?(focus|do not disturb|dnd)\b(\s+(?:at|to)\b|\s*:)?\s*(.*)$/i)
+  # A bare "focus on math" is just a sentence: only an explicit command, "at/to/:", or "for 2 hours" starts Focus.
+  if m and (m[1] or m[3] or m[4] == '' or /^for\s/i.test(m[4])) {
+    let rest = m[4].trim()
+    let minutes: number | null = null
+    const span = rest.match(/(?:^|\s)for\s+(\d+(?:\.\d+)?)\s*(minutes?|mins?|hours?|hrs?|h)\s*$/i)
+    if span {
+      const amount = Number(span[1])
+      minutes = /^h/i.test(span[2]) ? Math.round(amount * 60) : Math.round(amount)
+      rest = rest.slice(0, span.index).trim()
+    }
+    # "focus at school" means the status is "At school", so keep the word at.
+    const status = cleanStatus(rest and m[3] and /^\s*at\b/i.test(m[3]) ? `At ${rest}` : rest)
+    turnFocusOn({ ...(status ? { status } : {}), minutes })
+    return `Focus on: ${focus.get().status}${minutes ? ` for ${minutes} minute${minutes == 1 ? '' : 's'}` : ' until you turn it off'}.`
+  }
+  if (m = t.match(/^(?:open|launch|start|show)\s+(.+)$/)) {
+    const app = findApp(m[1])
+    if not app {
+      return `I couldn't find an app called "${m[1]}".`
+    }
+    commands.openApp(app.id)
+    return `Opened ${app.name}.`
+  }
+  # #74 Quick tab closer
+  if /^(?:close|quit)\s+(?:the\s+)?(?:others?|other apps|everything else|all others|background apps|background)$/.test(t) {
+    const n = commands.closeOthers()
+    return n ? `Closed ${n} other app${n == 1 ? '' : 's'}. Say "reopen" to bring them back.` : 'Nothing else is open.'
+  }
+  if /^(?:close|quit)\s+(?:the\s+)?(?:minimi[sz]ed|hidden)(?: apps)?$/.test(t) {
+    const n = commands.closeMinimized()
+    return n ? `Closed ${n} minimized app${n == 1 ? '' : 's'}.` : 'No apps are minimized.'
+  }
+  if /^(reopen|undo|undo close|bring (them|it) back|reopen (closed|those|them))$/.test(t) {
+    const n = commands.reopenClosed()
+    return n ? `Reopened ${n} app${n == 1 ? '' : 's'}.` : 'Nothing to reopen.'
+  }
+  if /^(what(?:'s| is) open|open apps|what apps are open|which apps are open)$/.test(t) {
+    const open = system.get().windows.map(w => getApp(w.appId)?.name).filter(Boolean)
+    return open.length ? `Open: ${open.join(', ')}. Say "close others" or "close everything".` : 'Nothing is open.'
+  }
+  # #75 Reminders
+  if (m = text.match(/^(?:remind me|reminder|set a reminder|add a reminder)\b(.*)$/i)) or (m = text.match(/^(.+?)\s*[—-]\s*remind me$/i)) {
+    const parsed = parseReminder(text)
+    if not parsed.title {
+      return 'What should I remind you about? For example: "remind me to call mom tomorrow at 9".'
+    }
+    const r = reminders.add(parsed)
+    if not r {
+      return 'Unlock Veynor first, then I can save reminders.'
+    }
+    return `Reminder set: ${r.title} · ${describeWhen(r)}${parsed.at == null ? ' (no time; open Reminders to add one)' : ''}.`
+  }
+  if /^(my reminders|reminders|what(?:'s| is) due|what do i have (?:today|due|coming up)|list reminders)$/.test(t) {
+    const list = remindersStore.get().items.filter(r => not r.done).sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity))
+    return list.length ? `${list.length} reminder${list.length == 1 ? '' : 's'}: ${list.slice(0, 5).map(r => `${r.title} (${describeWhen(r)})`).join('; ')}.` : 'No reminders. Say "remind me to…" to add one.'
+  }
+  if (m = t.match(/^(?:close|quit)\s+(.+)$/)) {
+    if /^(everything|all|all apps)$/.test(m[1]) {
+      commands.closeAll()
+      return 'Closed all apps.'
+    }
+    const app = findApp(m[1])
+    if not app {
+      return `I couldn't find an app called "${m[1]}".`
+    }
+    commands.closeApp(app.id)
+    return `Closed ${app.name}.`
+  }
+  # Calls and texts are only set up here. The user taps Call or Send, so the
+  # Assistant can never place a call or send a text on its own.
+  if (m = text.match(/^(?:call|dial|ring)\s+([+\d][\d\s().+-]*)$/i)) {
+    const n = cleanNumber(m[1])
+    handoff.set({ dial: n })
+    commands.closeApp('phone')
+    commands.openApp('phone')
+    return `Ready to call ${n}. Tap the green button to place the call.`
+  }
+  if (m = text.match(/^(?:text|message|sms)\s+([+\d][\d().+-]*)\s+(?:saying\s+|that\s+)?(.+)$/i)) {
+    const n = cleanNumber(m[1])
+    handoff.set({ compose: { to: n, body: m[2].trim() } })
+    commands.closeApp('messages')
+    commands.openApp('messages')
+    return `Drafted a text to ${n}. Check it and tap Send.`
+  }
+  if /^(optimi[sz]e|optimi[sz]e (the )?(os|system|device|phone)|speed (it |things )?up|free up (space|memory))$/.test(t) {
+    const r = optimizeNow()
+    return r.closedApps or r.freedBytes ? `Optimized: closed ${r.closedApps} background app${r.closedApps == 1 ? '' : 's'}${r.freedBytes ? ` and freed ${formatBytes(r.freedBytes)}` : ''}.` : 'Already optimized. Nothing to free.'
+  }
+  if (m = t.match(/^(?:turn )?(low power|reduce motion|reduce transparency)(?: mode)? (on|off)$/)) or (m = t.match(/^(?:turn )?(on|off) (low power|reduce motion|reduce transparency)(?: mode)?$/)) {
+    const [feature, state] = /on|off/.test(m[1]) and m[1].length <= 3 ? [m[2], m[1]] : [m[1], m[2]]
+    const key = feature == 'low power' ? 'lowPower' : feature == 'reduce motion' ? 'reduceMotion' : 'reduceTransparency'
+    commands.setPerf({ [key]: state == 'on' })
+    return `${feature[0].toUpperCase() + feature.slice(1)} is ${state}.`
+  }
+  if (m = t.match(/^(?:turn |switch )?(e-?ink|eink|e-ink mode|eink mode|e-ink display)(?: mode)? (on|off)$/)) or (m = t.match(/^(?:turn |switch )?(on|off) (e-?ink|eink)(?: mode| display)?$/)) {
+    const on = (m[1] == 'on' or m[2] == 'on')
+    commands.setEink(on)
+    return on ? 'E-ink mode is on: high contrast, no motion, no blur. Sync to your home cloud and your other devices pick it up.' : 'E-ink mode is off.'
+  }
+  if /^(bottleneck check|run a bottleneck check|check (for )?bottlenecks|what(?:'s| is) slowing (?:things |it |this |everything |my (?:phone|device|laptop|computer|pc) )?down|why is (?:it|this|everything|my (?:phone|device|laptop|computer|pc)) (?:so )?slow)$/.test(t) {
+    commands.openApp('maintenance', { id: 'Bottleneck check' })
+    return 'Running a bottleneck check in Maintenance. It measures frames, the processor, memory, storage and the network, then names what to fix.'
+  }
+  if /^(check (?:for )?(?:driver )?updates|driver updates?|update (?:the )?drivers|any driver updates)$/.test(t) {
+    void checkDrivers()
+    commands.openApp('settings', { id: 'Driver updates' })
+    return 'Checking for driver updates. The result is in Settings → Driver updates.'
+  }
+  if (m = t.match(/^(?:set |switch |use |change )?(?:the )?(?:performance )?(?:profile|limits?|mode)(?: to)? (battery(?: saver)?|balanced|performance)$/)) or (m = t.match(/^(battery saver|balanced|performance) (?:profile|mode|limits)$/)) {
+    const profile = m[1].startsWith('battery') ? 'battery' : m[1] == 'balanced' ? 'balanced' : 'performance'
+    commands.setTuningProfile(profile)
+    return `${PROFILE_NAMES[profile]} profile is on.`
+  }
+  if /^(sync|sync now|sync (?:to |with )?(?:my |the )?(?:home )?cloud|home cloud sync|back ?up to (?:my |the )?(?:home )?cloud)$/.test(t) {
+    void syncNow('Assistant').then(result => commands.toast(result))
+    return 'Syncing with your home cloud. I\'ll show the result when it finishes.'
+  }
+  if (m = t.match(/^(?:turn |switch )?(handoff|hand-off|handoff mode) (on|off)$/)) or (m = t.match(/^(?:turn |switch )?(on|off) (handoff|hand-off)$/)) {
+    const on = m[1] == 'on' or m[2] == 'on'
+    ecosystemControls.set({ handoff: on })
+    return on ? 'Handoff is on. Your other devices can continue what you\'re doing here.' : 'Handoff is off.'
+  }
+  if /^(my devices|list (?:my )?devices|which devices|what devices)$/.test(t) {
+    const list = ecosystem.get().devices
+    return list.length ? `Your devices: ${list.map(d => d.name).join(', ')}.` : 'No other devices have checked in. Turn on Presence in Settings → Ecosystem on each device.'
+  }
+  if /^(storage|how much storage|storage used|how much space)$/.test(t) {
+    const r = storageReport()
+    const top = r.apps.slice(0, 3).map(a => `${a.name} ${formatBytes(a.bytes)}`).join(', ')
+    return `Veynor OS is using ${formatBytes(r.total)}${top ? `. Most: ${top}` : ''}.`
+  }
+  if (m = t.match(/^(?:run|start|do|trigger)\s+(?:the\s+|my\s+)?(.+?)(?:\s+routine)?$/)) {
+    const r = findRoutine(m[1])
+    if r {
+      return runRoutine(r.id, 'Asked the Assistant')
+    }
+    if /routine/.test(t) {
+      return `I couldn't find a routine called "${m[1]}".`
+    }
+  }
+  if /^(list |my |what )?(routines|automations)( do i have)?$/.test(t) {
+    const list = automation.get().routines
+    return list.length ? `Your routines: ${list.map(r => r.name).join(', ')}. Say "run" and a name to start one.` : 'You have no routines yet. Open Routines to make one.'
+  }
+  if /^(lock|lock (the )?(phone|device|screen))$/.test(t) {
+    setTimeout(commands.lock, 600)
+    return 'Locking.'
+  }
+  if /^(go )?home$/.test(t) {
+    commands.goHome()
+    return 'Home.'
+  }
+  if (m = t.match(/^(?:set |change )?(?:the )?wallpaper(?: to)? (\w+)$/)) {
+    const id = m[1] as WallpaperId
+    if not (id in WALLPAPERS) {
+      return `Wallpapers: ${Object.keys(WALLPAPERS).join(', ')}.`
+    }
+    commands.setWallpaper(id)
+    return `Wallpaper set to ${id}.`
+  }
+  if (m = text.match(/^(?:new note|note|take a note|remember)[:\s]+(.+)$/i)) {
+    addNote(m[1].trim())
+    return `Saved a note: "${m[1].trim()}".`
+  }
+  if /^(how many notes|list (my )?notes|my notes)$/.test(t) {
+    const n = notesStore.get().notes
+    return n.length ? `You have ${n.length} note${n.length > 1 ? 's' : ''}: ${n.slice(0, 5).map(x => x.title or 'Untitled').join(', ')}.` : 'You have no notes.'
+  }
+  if /^what(?:'s| is) the time|^time$/.test(t) {
+    return `It's ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`
+  }
+  if /^what(?:'s| is) the date|^(date|what day is it)$/.test(t) {
+    return `It's ${new Date().toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}.`
+  }
+  if (m = t.match(/^(?:what(?:'s| is)\s+|calculate\s+)?([\d\s.+\-*/x×÷]+)$/)) and /[+\-*/x×÷]/.test(m[1]) {
+    const r = evaluate(m[1].replace(/[x×]/g, '*').replace(/÷/g, '/').replace(/\s/g, ''))
+    return r == 'Error' ? "I couldn't work that out." : `${r}.`
+  }
+  if /^(what apps|list apps|apps)$/.test(t) {
+    return `Installed: ${getApps().map(a => a.name).join(', ')}.`
+  }
+  if /^(help|what can you do)$/.test(t) {
+    return 'I can open or close apps ("close others", "reopen"), set reminders ("remind me to call mom tomorrow at 9"), run your routines ("run Coach called"), set up a call ("call 5551234") or a text ("text 5551234 on my way"), lock the device, go home, change the wallpaper, take and list notes, turn Focus on with your own status ("focus at school for 2 hours") or off, make PDFs of your notes or Markdown files, optimize the OS, switch Low Power or E-ink mode on or off, run a bottleneck check, check for driver updates, set a performance profile ("battery saver"), sync to your home cloud, turn handoff on or off, list your devices, report storage, tell the time and date, and do maths.'
+  }
+  return null
+}

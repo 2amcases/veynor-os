@@ -1,0 +1,190 @@
+# Second Screen: use another Veynor laptop or tablet as a screen for this one. This file is the pure part
+# (pairing codes, the checked words two devices say to each other, the maths for touch). It touches no
+# network, no camera and no page, so every rule here can be tested on its own.
+#
+# How two devices meet, with no server: the host makes a pairing code, the other device pastes it and
+# makes an answer code, the host pastes that back. Both then show the SAME six numbers. If they match,
+# nobody sat in the middle. Only then does the host pick what to share.
+export const CODE_PREFIX = 'VSS1.'          # plain text inside
+export const CODE_PREFIX_PACKED = 'VSS2.'   # the same, squeezed smaller so it is easier to copy
+export const CODE_MAX_AGE_MS = 10 * 60_000
+export const CODE_MAX_CHARS = 14_000
+export const MAX_MESSAGE_CHARS = 4_000
+export type CodeKind = 'offer' | 'answer'
+export type Unpacked = { ok: true; kind: CodeKind; sdp: string } | { ok: false; reason: 'empty' | 'format' | 'check' | 'expired' | 'too-long' }
+
+# ---- Pairing codes ---------------------------------------------------------
+fn bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for i in 0..bytes.length { binary += String.fromCharCode(bytes[i]) }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+fn base64UrlToBytes(text: string): Uint8Array | null {
+  try {
+    const binary = atob(text.replace(/-/g, '+').replace(/_/g, '/'))
+    const bytes = new Uint8Array(binary.length)
+    for i in 0..binary.length { bytes[i] = binary.charCodeAt(i) }
+    return bytes
+  } catch { return null }
+}
+const canSqueeze = () => typeof CompressionStream != 'undefined' and typeof DecompressionStream != 'undefined'
+async fn squeeze(bytes: Uint8Array, direction: 'deflate' | 'inflate'): Promise<Uint8Array> {
+  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(direction == 'deflate' ? new CompressionStream('deflate-raw') : new DecompressionStream('deflate-raw'))
+  return new Uint8Array(await new Response(stream).arrayBuffer())
+}
+# A short typo check (not a secret): catches a code that was cut off or mis-typed.
+export fn checksum(text: string): string {
+  let h = 0x811c9dc5
+  for i in 0..text.length { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 }
+  return h.toString(36).padStart(7, '0').slice(-6)
+}
+export async fn packCode(kind: CodeKind, sdp: string, now: number): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify({ k: kind, t: now, s: sdp }))
+  if canSqueeze() {
+    try { const body = bytesToBase64Url(await squeeze(bytes, 'deflate')); return `${CODE_PREFIX_PACKED}${body}.${checksum(body)}` } catch { }
+  }
+  const body = bytesToBase64Url(bytes)
+  return `${CODE_PREFIX}${body}.${checksum(body)}`
+}
+export async fn unpackCode(raw: string, now: number): Promise<Unpacked> {
+  const text = (raw || '').replace(/\s+/g, '')
+  if not text { return { ok: false, reason: 'empty' } }
+  if text.length > CODE_MAX_CHARS { return { ok: false, reason: 'too-long' } }
+  const packed = text.startsWith(CODE_PREFIX_PACKED)
+  if not packed and not text.startsWith(CODE_PREFIX) { return { ok: false, reason: 'format' } }
+  const rest = text.slice(CODE_PREFIX.length)
+  const dot = rest.lastIndexOf('.')
+  if dot < 1 { return { ok: false, reason: 'check' } }   # starts like a code but the end is missing: it was cut off
+  const body = rest.slice(0, dot)
+  if checksum(body) != rest.slice(dot + 1) { return { ok: false, reason: 'check' } }
+  let json: string
+  try {
+    let bytes = base64UrlToBytes(body)
+    if not bytes { return { ok: false, reason: 'format' } }
+    if packed { if not canSqueeze() { return { ok: false, reason: 'format' } }; bytes = await squeeze(bytes, 'inflate') }
+    json = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch { return { ok: false, reason: 'format' } }
+  let value: any
+  try { value = JSON.parse(json) } catch { return { ok: false, reason: 'format' } }
+  if not value or (value.k != 'offer' and value.k != 'answer') or typeof value.s != 'string' or typeof value.t != 'number' or not value.s.startsWith('v=0') { return { ok: false, reason: 'format' } }
+  if now - value.t > CODE_MAX_AGE_MS or value.t - now > 60_000 { return { ok: false, reason: 'expired' } }
+  return { ok: true, kind: value.k, sdp: value.s }
+}
+export fn codeProblem(reason: Extract<Unpacked, { ok: false }>['reason']): string {
+  if reason == 'empty' { return 'Paste the code first.' }
+  if reason == 'too-long' { return 'That is too long to be a pairing code.' }
+  if reason == 'check' { return 'The code looks cut off or mistyped. Copy it again, all of it.' }
+  if reason == 'expired' { return 'That code is too old. Start again to make a new one.' }
+  return 'That is not a Second Screen code.'
+}
+
+# ---- The "do these match" numbers ------------------------------------------
+# Every connection has a secret fingerprint per device inside its code. Both devices hash the two
+# fingerprints the same way and show six numbers; matching numbers prove the two ends are the two devices.
+export fn fingerprintOf(sdp: string): string | null {
+  const found = /^a=fingerprint:\s*(\S+)\s+([0-9A-Fa-f:]+)\s*$/m.exec(sdp)
+  return found ? `${found[1].toLowerCase()} ${found[2].toUpperCase()}` : null
+}
+export async fn verificationCode(offerSdp: string, answerSdp: string): Promise<string | null> {
+  const a = fingerprintOf(offerSdp), b = fingerprintOf(answerSdp)
+  if not a or not b { return null }
+  const data = new TextEncoder().encode(`veynor-second-screen\n${a}\n${b}`)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
+  const number = ((digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0
+  const six = String(number % 1_000_000).padStart(6, '0')
+  return `${six.slice(0, 3)} ${six.slice(3)}`
+}
+
+# ---- Messages between the two devices --------------------------------------
+# The screen device sends touch, mouse, wheel, key and text messages; the host sends hello/size/bye.
+# Everything is checked: wrong shapes and out-of-range numbers are dropped, never half-applied.
+export type Mods = { shift: boolean; ctrl: boolean; alt: boolean; meta: boolean }
+export type InputMessage =
+  | { t: 'ptr'; a: 'down' | 'move' | 'up' | 'cancel'; x: number; y: number; id: number; kind: 'touch' | 'mouse' | 'pen' }
+  | { t: 'wheel'; x: number; y: number; dx: number; dy: number }
+  | { t: 'key'; a: 'down' | 'up'; key: string; mods: Mods }
+  | { t: 'text'; s: string }
+export type HostMessage =
+  | { t: 'hello'; name: string; width: number; height: number }
+  | { t: 'size'; width: number; height: number }
+  | { t: 'bye' }
+export type Message = InputMessage | HostMessage
+
+const unit = (v: unknown): v is number => typeof v == 'number' and Number.isFinite(v) and v >= 0 and v <= 1
+const whole = (v: unknown, max: number): v is number => typeof v == 'number' and Number.isInteger(v) and v >= 0 and v <= max
+const delta = (v: unknown): v is number => typeof v == 'number' and Number.isFinite(v) and Math.abs(v) <= 5000
+const KEY_NAME = /^[\p{L}\p{N}\p{P}\p{S} ]{1,1}$|^[A-Za-z][A-Za-z0-9]{1,11}$/u
+export const MAX_TEXT = 200
+
+export fn readMessage(raw: unknown): Message | null {
+  if typeof raw != 'string' or raw.length == 0 or raw.length > MAX_MESSAGE_CHARS { return null }
+  let v: any
+  try { v = JSON.parse(raw) } catch { return null }
+  if not v or typeof v != 'object' { return null }
+  if v.t == 'ptr' {
+    if (v.a == 'down' or v.a == 'move' or v.a == 'up' or v.a == 'cancel') and unit(v.x) and unit(v.y) and whole(v.id, 20) and (v.kind == 'touch' or v.kind == 'mouse' or v.kind == 'pen') { return { t: 'ptr', a: v.a, x: v.x, y: v.y, id: v.id, kind: v.kind } }
+    return null
+  }
+  if v.t == 'wheel' { return unit(v.x) and unit(v.y) and delta(v.dx) and delta(v.dy) ? { t: 'wheel', x: v.x, y: v.y, dx: v.dx, dy: v.dy } : null }
+  if v.t == 'key' {
+    const m = v.mods
+    if (v.a == 'down' or v.a == 'up') and typeof v.key == 'string' and KEY_NAME.test(v.key) and m and typeof m == 'object' {
+      return { t: 'key', a: v.a, key: v.key, mods: { shift: m.shift == true, ctrl: m.ctrl == true, alt: m.alt == true, meta: m.meta == true } }
+    }
+    return null
+  }
+  if v.t == 'text' { return typeof v.s == 'string' and v.s.length >= 1 and v.s.length <= MAX_TEXT ? { t: 'text', s: v.s } : null }
+  if v.t == 'hello' { return typeof v.name == 'string' and whole(v.width, 16_000) and whole(v.height, 16_000) and v.width > 0 and v.height > 0 ? { t: 'hello', name: v.name.slice(0, 40), width: v.width, height: v.height } : null }
+  if v.t == 'size' { return whole(v.width, 16_000) and whole(v.height, 16_000) and v.width > 0 and v.height > 0 ? { t: 'size', width: v.width, height: v.height } : null }
+  if v.t == 'bye' { return { t: 'bye' } }
+  return null
+}
+export fn writeMessage(message: Message): string { return JSON.stringify(message) }
+# The host only accepts input messages from the screen device; the screen only accepts host messages.
+export const isInput = (m: Message): m is InputMessage => m.t == 'ptr' or m.t == 'wheel' or m.t == 'key' or m.t == 'text'
+
+# A flood guard: a plain token bucket (messages per second, with a small burst).
+export fn createLimiter(perSecond: number, burst: number, now: () => number = Date.now) {
+  let tokens = burst
+  let last = now()
+  return (): boolean => {
+    const t = now()
+    tokens = Math.min(burst, tokens + ((t - last) / 1000) * perSecond)
+    last = t
+    if tokens < 1 { return false }
+    tokens -= 1
+    return true
+  }
+}
+
+# ---- Touch maths ------------------------------------------------------------
+# The shared picture is shown "contain" inside the tablet's box, so there can be black bars. A touch
+# on a bar is ignored; a touch on the picture becomes 0..1 positions on the host's screen.
+export type Box = { width: number; height: number }
+export fn pictureRect(box: Box, picture: Box): { left: number; top: number; width: number; height: number } | null {
+  if not (box.width > 0 and box.height > 0 and picture.width > 0 and picture.height > 0) { return null }
+  const scale = Math.min(box.width / picture.width, box.height / picture.height)
+  const width = picture.width * scale, height = picture.height * scale
+  return { left: (box.width - width) / 2, top: (box.height - height) / 2, width, height }
+}
+export fn toNormalized(x: number, y: number, box: Box, picture: Box): { x: number; y: number } | null {
+  const r = pictureRect(box, picture)
+  if not r { return null }
+  if x < r.left or y < r.top or x > r.left + r.width or y > r.top + r.height { return null }
+  return { x: (x - r.left) / r.width, y: (y - r.top) / r.height }
+}
+export fn toHostPixels(x: number, y: number, viewport: Box): { x: number; y: number } {
+  return { x: Math.min(viewport.width - 1, Math.max(0, Math.round(x * viewport.width))), y: Math.min(viewport.height - 1, Math.max(0, Math.round(y * viewport.height))) }
+}
+
+# ---- Where this stands ------------------------------------------------------
+export type LinkState = 'idle' | 'making' | 'waiting' | 'verify' | 'sharing' | 'ended' | 'failed'
+export fn stateText(role: 'host' | 'screen', state: LinkState): string {
+  if state == 'idle' { return role == 'host' ? 'Not sharing.' : 'Not connected.' }
+  if state == 'making' { return 'Getting ready…' }
+  if state == 'waiting' { return role == 'host' ? 'Waiting for the other device’s answer code.' : 'Waiting for the host to paste your answer code.' }
+  if state == 'verify' { return 'Connected. Check that both devices show the same six numbers.' }
+  if state == 'sharing' { return role == 'host' ? 'Your screen is being shown on the other device.' : 'Showing the other device’s screen.' }
+  if state == 'ended' { return 'Stopped.' }
+  return 'The connection did not work. Both devices need to be on the same Wi-Fi.'
+}

@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { parseMarkdown } from '../src/apps/markdownDoc'
+import { blocksToPdf, pdfString, textWidth } from '../src/apps/pdfWriter'
+
+const render = (markdown: string, options = {}) => new TextDecoder('latin1').decode(blocksToPdf(parseMarkdown(markdown), options))
+const pageCount = (pdf: string) => Number(/\/Type \/Pages \/Kids \[[^\]]*\] \/Count (\d+)/.exec(pdf)?.[1])
+
+test('a PDF has a header, an end marker and an xref table whose offsets all point at the right objects', () => {
+  const pdf = render('# Title\n\nHello **world** with a [link](https://example.com).\n\n- a\n- b\n\n| A | B |\n| - | - |\n| 1 | 2 |')
+  assert.ok(pdf.startsWith('%PDF-1.4\n'))
+  assert.ok(pdf.trimEnd().endsWith('%%EOF'))
+  const startxref = Number(/startxref\n(\d+)\n%%EOF/.exec(pdf)![1])
+  assert.equal(pdf.slice(startxref, startxref + 4), 'xref')
+  const size = Number(/\/Size (\d+)/.exec(pdf)![1])
+  const entries = pdf.slice(startxref).split('\n').slice(3, 3 + size - 1)
+  assert.equal(entries.length, size - 1)
+  entries.forEach((entry: string, index: number) => {
+    const offset = Number(entry.slice(0, 10))
+    assert.equal(pdf.slice(offset, offset + `${index + 1} 0 obj`.length), `${index + 1} 0 obj`, `object ${index + 1}`)
+  })
+})
+
+test('stream lengths are exact, so viewers never see a truncated page', () => {
+  const pdf = render('# A\n\ntext\n\n```\ncode\n```')
+  const streams = [...pdf.matchAll(/<< \/Length (\d+) >>\nstream\n([\s\S]*?)\nendstream/g)]
+  assert.ok(streams.length >= 1)
+  streams.forEach((match: RegExpMatchArray) => assert.equal(Number(match[1]), match[2].length))
+})
+
+test('the words you wrote are in the page, in order', () => {
+  const pdf = render('# Hello title\n\nFirst paragraph.\n\nSecond paragraph.')
+  const text = [...pdf.matchAll(/\((.*?)\) Tj/g)].map((m: RegExpMatchArray) => m[1]).join(' ')
+  assert.ok(text.indexOf('Hello title') < text.indexOf('First paragraph.'))
+  assert.ok(text.indexOf('First paragraph.') < text.indexOf('Second paragraph.'))
+})
+
+test('the document title comes from the first heading, or from the options', () => {
+  assert.match(render('# My Doc\n\nx'), /\/Title \(My Doc\)/)
+  assert.match(render('x', { title: 'Custom' }), /\/Title \(Custom\)/)
+  assert.match(render('just text'), /\/Title \(Document\)/)
+})
+
+test('long text wraps onto several lines and long documents flow onto several pages', () => {
+  const short = render('word '.repeat(300))
+  assert.ok((short.match(/\) Tj/g) ?? []).length > 5)
+  const paragraphs = Array.from({ length: 150 }, (_: unknown, i: number) => `Paragraph ${i} ` + 'lorem ipsum dolor sit amet '.repeat(12)).join('\n\n')
+  const pdf = render(paragraphs)
+  assert.ok(pageCount(pdf) > 3)
+  assert.equal((pdf.match(/\/Type \/Page \/Parent/g) ?? []).length, pageCount(pdf))
+  assert.match(pdf, /\(1 \/ \d+\) Tj/)
+})
+
+test('a heading is never left alone at the bottom of a page, wherever the page happens to end', () => {
+  # Sweep the heading through every position near the bottom of the first page.
+  for count in 20..40 {
+    const filler = Array.from({ length: count }, () => 'line').join('\n\n')
+    const pdf = render(`${filler}\n\n## Heading near the end\n\nBody under the heading.`)
+    const pages = pdf.split('/Type /Page /Parent').slice(1)
+    const withHeading = pages.findIndex((p: string) => p.includes('Heading near the end'))
+    const withBody = pages.findIndex((p: string) => p.includes('Body under the heading'))
+    assert.ok(withHeading >= 0 and withHeading == withBody, `${count} lines of filler: heading on page ${withHeading + 1}, body on page ${withBody + 1}`)
+  }
+})
+
+test('links become clickable annotations and only safe addresses get one', () => {
+  const pdf = render('[ok](https://example.com/a) and [bad](javascript:alert(1))')
+  assert.equal((pdf.match(/\/Subtype \/Link/g) ?? []).length, 1)
+  assert.match(pdf, /\/URI \(https:\/\/example\.com\/a\)/)
+  assert.ok(!pdf.includes('javascript:'))
+})
+
+test('special characters are escaped and unsupported ones become a question mark', () => {
+  assert.equal(pdfString('a (b) \\ c'), '(a \\(b\\) \\\\ c)')
+  assert.equal(pdfString('日'), '(?)')
+  assert.equal(pdfString('café'), '(caf\\351)')
+  assert.equal(pdfString('“hi” — ok'), '(\\223hi\\224 \\227 ok)')
+  const pdf = render('unbalanced ( paren and a \\ backslash')
+  assert.match(pdf, /unbalanced \\\( paren and a \\\\ backslash/)
+})
+
+test('the file is plain ASCII, so byte offsets equal character offsets', () => {
+  const pdf = render('# Ünïcödé 日本語 😀\n\n“quotes” and — dashes … and € and ™')
+  assert.ok(!/[^\x00-\x7f]/.test(pdf))
+})
+
+test('empty or odd input still gives a valid one-page PDF', () => {
+  for (const input of ['', '   ', '```', '| |', '> ', '*'.repeat(300)]) {
+    const pdf = render(input)
+    assert.ok(pdf.startsWith('%PDF-1.4'))
+    assert.ok(pageCount(pdf) >= 1)
+  }
+})
+
+test('A4 and Letter use different page sizes, and page numbers can be turned off', () => {
+  assert.match(render('x', { pageSize: 'a4' }), /\/MediaBox \[0 0 595\.28 841\.89\]/)
+  assert.match(render('x'), /\/MediaBox \[0 0 612 792\]/)
+  assert.ok(!/\(1 \/ 1\) Tj/.test(render('x', { pageNumbers: false })))
+})
+
+test('text widths use real font metrics: bold is wider, monospace is 0.6 em', () => {
+  assert.ok(textWidth('Hello', 1, 12) > textWidth('Hello', 0, 12))
+  assert.equal(textWidth('abcd', 4, 10), 24)
+  assert.equal(textWidth('', 0, 12), 0)
+})
+
+test('a 20,000-line document converts in under three seconds', () => {
+  const big = Array.from({ length: 20000 }, (_: unknown, i: number) => `Line ${i} with **bold** and \`code\``).join('\n\n')
+  const started = performance.now()
+  const pdf = render(big)
+  assert.ok(performance.now() - started < 3000, `${Math.round(performance.now() - started)} ms`)
+  assert.ok(pageCount(pdf) > 100)
+})

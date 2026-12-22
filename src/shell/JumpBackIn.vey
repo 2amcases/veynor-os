@@ -1,0 +1,30 @@
+import { useId } from 'react'
+import { commands, getApp, system } from '../kernel/system'
+import { recentActivity, recentApps } from '../kernel/recentApps'
+import { AppGlyph, Icon } from './icons'
+
+export default fn JumpBackIn() {
+  const heading = useId()
+  const locked = system.use(s => s.locked)
+  const windows = system.use(s => s.windows)
+  const recent = recentApps.use(s => s.items)
+  if locked { return null }
+  const items = recent.filter(item => !!getApp(item.appId)).slice(0, 3)
+  return <section className="jump-back-in" aria-labelledby={heading}>
+    <header className="jump-heading"><div><span>YOUR WORKSPACE</span><h2 id={heading}>Jump back in</h2></div>{items.length > 0 and <button className="jump-clear" onClick={() => recentActivity.clear()} aria-label="Clear recent app history">Clear</button>}</header>
+    {items.length == 0 ? <p className="jump-empty">Open an app and it’ll be here when you return.</p> : <div className="jump-list">{items.map(item => {
+      const app = getApp(item.appId)!
+      const running = windows.find(win => win.appId == item.appId)
+      const tool = running ? running.target?.tool : item.target?.tool
+      const section = tool and tool != 'main' ? getApp(tool)?.name : null
+      return <div className="jump-card" key={item.appId}>
+        <button className="jump-resume" onClick={() => commands.resumeRecent(item.appId)} aria-label={`${running ? 'Resume' : 'Reopen'} ${app.name}${section ? ` · ${section}` : ''}`}>
+          <span className="jump-icon" style={{ background: `linear-gradient(145deg, ${app.tint[0]}, ${app.tint[1]})` }}><AppGlyph app={app} size={23} /></span>
+          <span className="jump-copy"><strong>{app.name}</strong><small>{section ? `${section} · ` : ''}{running ? 'Continue where you left off' : 'Open again'}</small></span>
+          <Icon name="arrow-up-right" size={17} />
+        </button>
+        <button className="jump-dismiss" aria-label={`Remove ${app.name} from recent apps`} title="Remove from recent apps" onClick={() => recentActivity.remove(item.appId)}><Icon name="close" size={13} /></button>
+      </div>
+    })}</div>}
+  </section>
+}

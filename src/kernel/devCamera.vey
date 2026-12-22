@@ -1,0 +1,35 @@
+# One photo for a developer's IDE, taken only after the owner tapped Take photo on this device. It goes through the same camera
+# guard as every app, so anti-spy mode blocks it. The picture is shrunk to a small JPEG so it can travel in one message.
+export const MAX_PHOTO_CHARS = 150_000
+export const PHOTO_WIDTH = 320
+const QUALITIES = [0.7, 0.5, 0.35, 0.2]
+
+/** The first quality whose picture fits the limit, or null when even the lowest is too big. */
+export fn fitPhoto(encode: (quality: number) => string, max = MAX_PHOTO_CHARS): string | null {
+  for quality in QUALITIES {
+    const picture = encode(quality)
+    if typeof picture == 'string' and picture.startsWith('data:image/jpeg;base64,') and picture.length <= max { return picture }
+  }
+  return null
+}
+export interface PhotoResult { ok: boolean; photo?: string; reason?: string }
+/** Takes one photo with the front or back camera. Never throws: a refusal comes back as a plain reason. */
+export async fn takePhoto(): Promise<PhotoResult> {
+  let stream: MediaStream | null = null
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640 }, audio: false })
+    const video = document.createElement('video')
+    video.muted = true; video.playsInline = true; video.srcObject = stream
+    await video.play()
+    await new Promise(r => setTimeout(r, 250))
+    const scale = Math.min(1, PHOTO_WIDTH / (video.videoWidth or PHOTO_WIDTH))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale)); canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
+    canvas.getContext('2d')!.drawImage(video, 0, 0, canvas.width, canvas.height)
+    const photo = fitPhoto(q => canvas.toDataURL('image/jpeg', q))
+    return photo ? { ok: true, photo } : { ok: false, reason: 'The photo was too big to send.' }
+  } catch (error) {
+    const name = error instanceof Error ? error.name : ''
+    return { ok: false, reason: name == 'NotAllowedError' ? 'The camera is blocked on this device (anti-spy mode or a permission).' : 'The camera could not be used.' }
+  } finally { stream?.getTracks().forEach(t => t.stop()) }
+}

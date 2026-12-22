@@ -1,0 +1,99 @@
+import { useEffect, useState } from 'react'
+import { commands } from '../kernel/system'
+import { antiTheft } from '../kernel/antiTheft'
+import { lockoutRemainingMs, passcodeLength, verifyPasscode } from '../kernel/security'
+import { useNow } from '../kernel/platform'
+import { SOSButton } from './SOS'
+import { media, player } from '../kernel/media'
+import { musicControls } from '../kernel/music'
+const PAD = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', '⌫']
+// The song playing from the Music app, with the basic controls. It keeps playing when the device locks; the animated glow shows behind it.
+fn LockNowPlaying() {
+  const track = player.use(s => s.track)
+  const playing = player.use(s => s.playing)
+  if not track or track.appId != 'music' { return null }
+  return (<div className="lock-now" role="group" aria-label="Now playing" onClick={e => e.stopPropagation()}>
+    <span className="lock-now-copy"><strong>{track.title}</strong><span className="muted small">{track.subtitle}</span></span>
+    <span className="lock-now-controls">
+      <button className="song-icon big" aria-label="Previous song" onClick={musicControls.previous}>⏮</button>
+      <button className="full-play small" aria-label={playing ? 'Pause' : 'Play'} onClick={() => media.toggle()}>{playing ? '⏸' : '▶'}</button>
+      <button className="song-icon big" aria-label="Next song" onClick={musicControls.next}>⏭</button>
+    </span>
+  </div>)
+}
+export default fn LockScreen() {
+  const now = useNow('minute')
+  const theft = antiTheft.use(s => s)
+  const [entry, setEntry] = useState('')
+  const [open, setOpen] = useState(false)
+  const [shake, setShake] = useState(false)
+  const [wait, setWait] = useState(lockoutRemainingMs())
+  const len = passcodeLength()
+  useEffect(() => {
+    if wait <= 0 {
+      return
+    }
+    const t = setInterval(() => setWait(lockoutRemainingMs()), 500)
+    return () => clearInterval(t)
+  }, [wait])
+  const press = async (k: string) => {
+    if wait > 0 or not k {
+      return
+    }
+    if k == '⌫' {
+      return setEntry(e => e.slice(0, -1))
+    }
+    const next = entry + k
+    setEntry(next)
+    if next.length < len {
+      return
+    }
+    if await verifyPasscode(next) {
+      setEntry('')
+      commands.unlock()
+      return
+    }
+    setShake(true)
+    setTimeout(() => {
+      setShake(false)
+      setEntry('')
+      setWait(lockoutRemainingMs())
+    }, 450)
+  }
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if e.defaultPrevented or (e.target instanceof Element and e.target.closest('.sos-dialog, .sos-button')) { return }
+      if not open and (e.key == 'Enter' or e.key == ' ') {
+        setOpen(true)
+      } elif open and /^\d$/.test(e.key) {
+        press(e.key)
+      } elif open and e.key == 'Backspace' {
+        press('⌫')
+      } elif open and e.key == 'Escape' {
+        setOpen(false)
+        setEntry('')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+  return (<div className="lock" onClick={() => not open and setOpen(true)}>{not open ? (<div className="lock-clock">
+    {theft.lostMode and <div className="lost-device-notice" role="status"><strong>This device is marked as lost</strong>{theft.recoveryMessage and <span>{theft.recoveryMessage}</span>}{theft.recoveryContact and <span>{theft.recoveryContact}</span>}</div>}
+    <div className="lock-date">{now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</div>
+    <div className="lock-time">{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M/i, '')}</div>
+    <LockNowPlaying />
+    <div className="lock-hint">Tap or press Enter to unlock</div>
+  </div>) : (<div className="passcode">
+    <div className="passcode-title">{wait > 0 ? `Try again in ${Math.ceil(wait / 1000)}s` : 'Enter Passcode'}</div>
+    <div className={`dots ${shake ? 'shake' : ''}`}>{Array.from({ length: len }).map((_, i) => <span key={i} className={i < entry.length ? 'on' : ''} />)}</div>
+    <div className="pad">{PAD.map((k, i) => (<button key={i} className={`pad-key ${k ? '' : 'blank'}`} aria-label={k == '⌫' ? 'Delete' : undefined} disabled={not k or wait > 0} onClick={e => {
+      e.stopPropagation()
+      press(k)
+    }}>{k}</button>))}</div>
+    <button className="text-btn" onClick={e => {
+      e.stopPropagation()
+      setOpen(false)
+      setEntry('')
+    }}>Cancel</button>
+  </div>)}<div className="lock-sos"><SOSButton /></div></div>)
+}

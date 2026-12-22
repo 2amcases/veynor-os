@@ -1,0 +1,116 @@
+import { useEffect, useState } from 'react'
+import { AppPage, Section } from './ui'
+import FocusBanner from './FocusBanner'
+import { autoReplyText, cleanStatus, DURATIONS, focus, isFocusOn, isReplyableAddress, MAX_STATUS, PRESETS, refreshFocus, toggleApp, togglePerson, turnFocusOff, turnFocusOn, updateMode } from '../kernel/focus'
+import { getApps, hasPermission, requestPermission } from '../kernel/system'
+import { platform } from '../kernel/platform'
+
+const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
+export default fn FocusSettings() {
+  const state = focus.use(s => s)
+  const [picked, setPicked] = useState(state.mode)
+  const mode = state.modes.find(m => m.id == picked) ?? state.modes[0]
+  const [text, setText] = useState(mode.status)
+  const [minutes, setMinutes] = useState<number | null>(60)
+  const [now, setNow] = useState(() => Date.now())
+  const [smsAllowed, setSmsAllowed] = useState(() => hasPermission('messages', 'sms'))
+  const [contacts, setContacts] = useState<{ name: string; address: string }[]>([])
+  const [newName, setNewName] = useState('')
+  const [newNumber, setNewNumber] = useState('')
+  const sms = platform().sms
+  const hasSms = Boolean(sms)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      refreshFocus()
+      setNow(Date.now())
+    }, 15_000)
+    return () => clearInterval(timer)
+  }, [])
+  useEffect(() => {
+    setText(mode.status)
+  }, [mode.id])
+  useEffect(() => {
+    let alive = true
+    if sms and hasPermission('messages', 'sms') {
+      sms.threads().then(threads => alive and setContacts(threads.filter(t => t.name.trim() and isReplyableAddress(t.address)).map(t => ({ name: t.name, address: t.address })))).catch(() => undefined)
+    }
+    return () => {
+      alive = false
+    }
+  }, [smsAllowed])
+  const on = isFocusOn(state, now)
+  const modeOn = on and state.mode == mode.id
+  const shown = cleanStatus(text) or mode.status
+  const apps = getApps()
+  const people = [...mode.people, ...contacts.filter(c => not mode.people.some(p => p.address == c.address))]
+  const addPerson = () => {
+    if newName.trim() and isReplyableAddress(newNumber) {
+      togglePerson(mode.id, { name: newName.trim(), address: newNumber.trim() })
+      setNewName('')
+      setNewNumber('')
+    }
+  }
+  return <AppPage title="Focus">
+    <Section label="Mode">
+      <p className="muted small">Pick a mode from the swipe-down panel any time (pull down from the top edge). Set up each mode here: what people see, who can still reach you, and which apps can still alert you.</p>
+      <div className="mode-picker" role="group" aria-label="Focus modes">{state.modes.map(m => <button key={m.id} className={`btn ghost compact ${m.id == mode.id ? 'selected' : ''}`} aria-pressed={m.id == mode.id} onClick={() => setPicked(m.id)}>{m.name}{on and state.mode == m.id ? ' · on' : ''}</button>)}</div>
+      <input className="field" aria-label={`${mode.name} status`} placeholder="At school until 3:30" maxLength={MAX_STATUS} value={text} onChange={event => setText(event.target.value)} onBlur={() => updateMode(mode.id, { status: text })} />
+      <div className="focus-presets" role="group" aria-label="Quick wording">{PRESETS.map(preset => <button key={preset} className={`btn ghost compact ${cleanStatus(text) == preset ? 'selected' : ''}`} onClick={() => {
+        setText(preset)
+        updateMode(mode.id, { status: preset })
+      }}>{preset}</button>)}</div>
+      <p className="muted small">{text.length}/{MAX_STATUS} characters. Keep it short; don't put your address or when you're home alone.</p>
+      <label className="md-check"><input type="checkbox" checked={mode.autoReply} onChange={async event => {
+        updateMode(mode.id, { autoReply: event.target.checked })
+        if event.target.checked and hasSms and not hasPermission('messages', 'sms') {
+          setSmsAllowed(await requestPermission('messages', 'sms'))
+        }
+      }} /> Text back my status to people in my contacts</label>
+      {mode.autoReply and not hasSms and <p className="muted small">This device can't send texts, so here Focus only quiets alerts. On the Veynor phone it also texts your status back.</p>}
+      {mode.autoReply and hasSms and not smsAllowed and <p className="error small">Allow Messages to use texts, or the auto-reply can't be sent.</p>}
+      {not modeOn and <label className="focus-field">Turn off after <select className="field" value={String(minutes)} onChange={event => setMinutes(event.target.value == 'null' ? null : Number(event.target.value))}>
+        {DURATIONS.map(item => <option key={item.label} value={String(item.minutes)}>{item.label}</option>)}
+      </select></label>}
+      {modeOn and <p role="status"><strong>{mode.name} is on</strong>{state.until ? ` until ${clock(state.until)}` : ' until you turn it off'}{state.autoReply ? ` · ${state.sent} auto-${state.sent == 1 ? 'reply' : 'replies'} sent` : ''}</p>}
+      <div className="row gap">
+        {modeOn
+          ? <button className="btn" onClick={turnFocusOff}>Turn off {mode.name}</button>
+          : <button className="btn" onClick={() => turnFocusOn({ mode: mode.id, minutes })}>Turn on {mode.name}</button>}
+      </div>
+    </Section>
+    <Section label={`People who can reach you in ${mode.name}`}>
+      <p className="muted small">Texts from these people still come through and they don't get your auto-reply.</p>
+      <div className="allow-list">
+        {people.length == 0 and <div className="allow-row"><span className="muted">No one yet</span></div>}
+        {people.map(p => {
+          const allowed = mode.people.some(x => x.address == p.address)
+          return <button key={p.address} className="allow-row" aria-pressed={allowed} onClick={() => togglePerson(mode.id, p)}><span>{p.name}<small>{p.address}</small></span><span className="allow-check">{allowed ? '✓' : ''}</span></button>
+        })}
+      </div>
+      <div className="allow-add">
+        <input className="field" aria-label="Name" placeholder="Name" maxLength={30} value={newName} onChange={event => setNewName(event.target.value)} />
+        <input className="field" aria-label="Phone number" placeholder="+1 555 123 4567" inputMode="tel" maxLength={20} value={newNumber} onChange={event => setNewNumber(event.target.value)} />
+        <button className="btn ghost" disabled={not newName.trim() or not isReplyableAddress(newNumber)} onClick={addPerson}>Add</button>
+      </div>
+    </Section>
+    <Section label={`Apps that can still alert you in ${mode.name}`}>
+      <p className="muted small">Everything else goes quiet. Alarms and SOS are never silenced.</p>
+      <div className="allow-list">{apps.map(app => {
+        const allowed = mode.apps.includes(app.id)
+        return <button key={app.id} className="allow-row" aria-pressed={allowed} onClick={() => toggleApp(mode.id, app.id)}><span>{app.name}</span><span className="allow-check">{allowed ? '✓' : ''}</span></button>
+      })}</div>
+    </Section>
+    <Section label="What people see">
+      <p className="muted small">Anyone using Veynor OS sees this above your conversation, with a Notify Anyway button:</p>
+      <FocusBanner name="Your name" status={shown} onNotify={() => undefined} busy />
+      <p className="muted small">Everyone else just gets this text:</p>
+      <div className="bubble user sms-out focus-sample">{autoReplyText(shown)}</div>
+      <ul className="muted small focus-notes">
+        <li>Only people saved in your contacts get a reply, and only once per Focus session. Strangers, short codes and other auto-replies never do.</li>
+        <li>If they reply NOTIFY, their next messages come through normally until Focus ends.</li>
+        <li>Auto-replies are sent as normal texts, so they use your plan like any text.</li>
+      </ul>
+    </Section>
+  </AppPage>
+}

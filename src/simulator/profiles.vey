@@ -1,0 +1,14 @@
+export interface DeviceProfile { id: string; name: string; width: number; height: number }
+# CSS viewport sizes for layout testing, not specifications of shipping devices.
+export const DEVICE_PROFILES: DeviceProfile[] = [
+  { id: 'phone', name: 'Phone', width: 390, height: 844 },
+  { id: 'tablet', name: 'Tablet', width: 820, height: 1180 },
+  { id: 'desktop', name: 'Desktop', width: 1440, height: 900 },
+]
+export fn viewportFor(profile: DeviceProfile, rotated: boolean): { width: number; height: number } {
+  return rotated ? { width: profile.height, height: profile.width } : { width: profile.width, height: profile.height }
+}
+export fn fitScale(width: number, height: number, availableWidth: number, availableHeight: number): number {
+  if not [width, height, availableWidth, availableHeight].every(value => Number.isFinite(value) and value > 0) { return 1 }
+  return Math.min(1, availableWidth / width, availableHeight / height)
+}

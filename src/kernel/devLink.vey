@@ -1,0 +1,259 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { secureStorageFor } from './vault'
+import { NIGHT_BACKEND_URL } from './nightBackend'
+import { commands, revokePermission, type Permission } from './system'
+import { DEV_APP_ID, devProgram, type DevProgram } from './devProgram'
+import { deviceMadi, formatMadi } from './deviceIdentity'
+import { takePhoto } from './devCamera'
+import { antiSpy } from './antiSpy'
+
+# Developer mode: lets a developer's IDE send programs to this device. It is off until the owner turns it on in Settings, About, and
+# it can only be turned on when the device has a MADI code. While it is on, the device calls Mega (it never listens for anyone),
+# signs in with its code, and waits for work from the developer the device is paired to. EVERY program is shown to the owner first,
+# with Run and Don't run, and then it runs in the same locked frame as shop apps, asking before the camera, internet or storage.
+export const LINK_API = `${NIGHT_BACKEND_URL}/api/probro`
+export const MAX_PROGRAM_BYTES = 700_000
+const saved = storageFor('system.dev-mode')
+const MODULE = /^veyfile:[A-Za-z0-9_-]{1,36}$/
+export type LinkStatus = 'off' | 'connecting' | 'listening' | 'error'
+export interface PendingRun extends DevProgram {}
+export type AskKind = 'mirror-data' | 'camera-photo' | 'mirror-screen' | 'write-data'
+export interface ValueChange { key: string; from: string | null; to: string }
+export interface PendingAsk { requestId: string; kind: AskKind; count: number; values?: Record<string, string>; changes?: ValueChange[] }
+export interface LinkState { on: boolean; status: LinkStatus; message: string; pending: PendingRun | null; ask: PendingAsk | null; camera: boolean; mirror: { runId: string } | null }
+export const devLink = createStore<LinkState>({ on: saved.get<boolean>('on', false) == true, status: 'off', message: '', pending: null, ask: null, camera: false, mirror: null })
+
+/** A question from the developer's IDE, or null: the owner's saved-data copy, one photo, or a live view of the program's screen. Nothing else can be asked. */
+/** Saved values the way the program keeps them: up to 50 short text values. The cleaned copy, or null when anything is off. */
+export fn cleanSavedValues(value: unknown): Record<string, string> | null {
+  if not value or typeof value != 'object' or Array.isArray(value) { return null }
+  const entries = Object.entries(value as Record<string, unknown>)
+  if entries.length < 1 or entries.length > 50 { return null }
+  const out: Record<string, string> = {}
+  for [key, v] in entries { if key.length < 1 or key.length > 80 or typeof v != 'string' or v.length > 10_000 { return null }; out[key] = v }
+  return out
+}
+export fn validateDevAsk(value: unknown): { requestId: string; kind: AskKind; values?: Record<string, string> } | null {
+  if not value or typeof value != 'object' { return null }
+  const v = value as Record<string, unknown>
+  if v.type != 'ask' or typeof v.requestId != 'string' or not /^[0-9a-f]{12}$/.test(v.requestId) or (v.kind != 'mirror-data' and v.kind != 'camera-photo' and v.kind != 'mirror-screen' and v.kind != 'write-data') { return null }
+  // Only a write question carries values, and they must be well-formed; a copy question that sneaks values in is stripped of them.
+  if v.kind == 'write-data' {
+    const values = cleanSavedValues(v.values)
+    return values ? { requestId: v.requestId, kind: v.kind, values } : null
+  }
+  return { requestId: v.requestId, kind: v.kind }
+}
+/** The saved data of the developer's program on this device, as short text values (what the server accepts). */
+export fn savedValues(): Record<string, string> {
+  // Kept in the encrypted vault, like any app's data, so it is readable only while the device is unlocked.
+  const all = secureStorageFor(DEV_APP_ID).get<Record<string, unknown>>('values', {})
+  const out: Record<string, string> = {}
+  if not all or typeof all != 'object' { return out }
+  for [key, value] in Object.entries(all).slice(0, 50) { if typeof value == 'string' and key.length <= 80 and value.length <= 10_000 { out[key] = value } }
+  return out
+}
+
+/** A program sent by the server, or null. Anything that is not exactly the expected shape is dropped. */
+export fn validateDevProgram(value: unknown): DevProgram | null {
+  if not value or typeof value != 'object' { return null }
+  const v = value as Record<string, unknown>
+  if v.type != 'run' or typeof v.runId != 'string' or v.runId.length > 40 or typeof v.name != 'string' or typeof v.entry != 'string' or typeof v.runtime != 'string' or not v.modules or typeof v.modules != 'object' or Array.isArray(v.modules) { return null }
+  const name = v.name.trim().slice(0, 40)
+  if not name or not MODULE.test(v.entry) { return null }
+  const modules: Record<string, string> = {}
+  let bytes = v.runtime.length
+  for [key, code] in Object.entries(v.modules as Record<string, unknown>) {
+    if not MODULE.test(key) or typeof code != 'string' { return null }
+    bytes += code.length
+    modules[key] = code
+  }
+  if bytes > MAX_PROGRAM_BYTES or not Object.hasOwn(modules, v.entry) or Object.keys(modules).length > 20 { return null }
+  return { runId: v.runId, name, entry: v.entry, modules, runtime: v.runtime }
+}
+export fn statusText(state: Pick<LinkState, 'on' | 'status' | 'message'>, hasCode: boolean): string {
+  if not hasCode { return 'This device has no MADI code, so Developer mode is unavailable.' }
+  if not state.on { return 'Off. Turn it on to let your developer account send programs here.' }
+  if state.status == 'listening' { return 'On. Waiting for your IDE. Each program asks you before it runs.' }
+  if state.status == 'error' { return state.message or 'Could not reach Veynor. Trying again.' }
+  return 'Connecting…'
+}
+
+export type Request = (path: string, token: string, body?: unknown) => Promise<any>
+export const realRequest: Request = async (path, token, body) => {
+  const response = await fetch(`${LINK_API}${path}`, { method: body == undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body == undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(40_000), credentials: 'omit', referrerPolicy: 'no-referrer' })
+  const value = await response.json().catch(() => ({}))
+  if not response.ok { const error = new Error(typeof value.error == 'string' ? value.error : 'The link is unavailable.') as Error & { status: number }; error.status = response.status; throw error }
+  return value
+}
+
+let generation = 0
+let token = ''
+let requestFn: Request = realRequest
+
+/**
+ * The calling loop. It runs until `isCurrent()` says it is stale, signs in, then asks for work again and again. Anything that goes wrong
+ * is shown in `onState` and tried again after a pause: a wrong code (404) pauses longer, because trying faster cannot fix it.
+ */
+export async fn runLoop({ code, request, isCurrent, onState, onRun, onAsk = (_: { requestId: string; kind: AskKind; values?: Record<string, string> }) => {}, onStopMirror = () => {}, onCancelAsk = (_: string) => {}, sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms)), setToken = (_: string) => {} }: { code: string; request: Request; isCurrent: () => boolean; onState: (status: LinkStatus, message: string) => void; onRun: (program: DevProgram) => void; onAsk?: (ask: { requestId: string; kind: AskKind; values?: Record<string, string> }) => void; onStopMirror?: () => void; onCancelAsk?: (requestId: string) => void; sleep?: (ms: number) => Promise<void>; setToken?: (t: string) => void }) {
+  let session = ''
+  let until = 0
+  onState('connecting', '')
+  while isCurrent() {
+    try {
+      if not session or Date.now() > until - 30_000 {
+        const hello = await request('/devlink/hello', '', { madi: formatMadi(code) })
+        session = String(hello.token); until = Date.now() + Number(hello.expiresIn or 600_000); setToken(session)
+        onState('listening', '')
+      }
+      const answer = await request('/devlink/poll?wait=25000', session)
+      if not isCurrent() { return }
+      for message in Array.isArray(answer?.messages) ? answer.messages : [] {
+        if (message as { type?: unknown } | null)?.type == 'stop-mirror' { onStopMirror(); continue }
+        // The IDE withdrew a question (its run ended): drop the prompt if it is still the one on screen.
+        const withdrawn = message as { type?: unknown; requestId?: unknown } | null
+        if withdrawn?.type == 'cancel-ask' { if typeof withdrawn.requestId == 'string' and /^[0-9a-f]{12}$/.test(withdrawn.requestId) { onCancelAsk(withdrawn.requestId) }; continue }
+        const program = validateDevProgram(message)
+        if program { onRun(program); continue }
+        const question = validateDevAsk(message)
+        if question { onAsk(question) }
+      }
+    } catch (error) {
+      if not isCurrent() { return }
+      const status = (error as { status?: number }).status
+      session = ''; setToken('')
+      onState('error', status == 404 ? 'This device is not paired to a developer yet. Pair it from the IDE.' : 'Could not reach Veynor. Trying again.')
+      await sleep(status == 404 ? 30_000 : 10_000)
+    }
+  }
+}
+
+/** Starts or stops the loop to match the switch. Safe to call again at any time. */
+export async fn syncDevLink(): Promise<void> {
+  generation += 1
+  const mine = generation
+  const state = devLink.get()
+  if not state.on { devLink.set({ status: 'off', message: '', pending: null }); return }
+  const code = await deviceMadi()
+  if mine != generation { return }
+  if not code { devLink.set({ on: false, status: 'off', message: '' }); saved.set('on', false); return }
+  void runLoop({ code, request: requestFn, isCurrent: () => mine == generation and devLink.get().on, setToken: t => { token = t },
+    onState: (status, message) => devLink.set({ status, message }),
+    onRun: program => { if devLink.get().pending or devProgram.get().program?.runId == program.runId { return }; devLink.set({ pending: program }) },
+    onStopMirror: () => stopMirror(false),
+    onCancelAsk: requestId => { if devLink.get().ask?.requestId == requestId { devLink.set({ ask: null }) } },
+    onAsk: question => {
+      // One question at a time: a second one is refused politely instead of piling up on the owner's screen.
+      if devLink.get().ask { void sendReply({ requestId: question.requestId, ok: false, reason: 'Another question is waiting on the device.' }); return }
+      const have = savedValues()
+      const changes = question.values ? Object.entries(question.values).map(([key, to]) => ({ key, from: Object.hasOwn(have, key) ? have[key] : null, to })) : undefined
+      devLink.set({ ask: { ...question, count: question.kind == 'mirror-data' ? Object.keys(have).length : 0, changes } })
+    } })
+}
+export async fn setDeveloperMode(on: boolean): Promise<{ ok: boolean; reason?: string }> {
+  if on and not await deviceMadi() { return { ok: false, reason: 'This device has no MADI code, so Developer mode cannot be turned on.' } }
+  saved.set('on', on)
+  devLink.set({ on })
+  if not on { stopProgram(); stopMirror(true) }
+  await syncDevLink()
+  return { ok: true }
+}
+/** Tells the developer's IDE what happened. Best effort: a failure here never stops the program. */
+export fn reportToDeveloper(runId: string, type: 'log' | 'warn' | 'error' | 'status', text: string) {
+  if not token { return }
+  void requestFn('/devlink/event', token, { runId, type, text: text.slice(0, 2000) }).catch(() => {})
+}
+export fn allowRun() {
+  const pending = devLink.get().pending
+  if not pending { return }
+  # Each run starts with a clean slate: nothing a previous program was allowed to do carries over.
+  for permission in ['camera', 'network', 'storage'] { revokePermission(DEV_APP_ID, permission as Permission) }
+  devProgram.set({ program: pending })
+  devLink.set({ pending: null })
+  reportToDeveloper(pending.runId, 'status', 'The owner allowed it. Running.')
+  commands.openApp(DEV_APP_ID)
+}
+export fn denyRun() {
+  const pending = devLink.get().pending
+  if not pending { return }
+  devLink.set({ pending: null })
+  reportToDeveloper(pending.runId, 'status', 'The owner said no.')
+}
+export fn stopProgram() {
+  if devProgram.get().program { commands.closeApp(DEV_APP_ID) }
+  devProgram.set({ program: null })
+  stopMirror(true)
+}
+/** Sends the owner's answer to the IDE. Best effort. */
+export async fn sendReply(body: Record<string, unknown>): Promise<boolean> {
+  if not token { return false }
+  try { await requestFn('/devlink/reply', token, body); return true } catch { return false }
+}
+export async fn allowAsk() {
+  const ask = devLink.get().ask
+  if not ask { return }
+  devLink.set({ ask: null })
+  if ask.kind == 'write-data' {
+    const result = writeSavedValues(ask.values ?? {})
+    await sendReply(result.ok ? { requestId: ask.requestId, ok: true, kind: 'written', count: result.count } : { requestId: ask.requestId, ok: false, reason: result.reason })
+    return
+  }
+  if ask.kind == 'mirror-screen' {
+    const blocked = mirrorBlock()
+    if blocked { await sendReply({ requestId: ask.requestId, ok: false, reason: blocked }); return }
+    const runId = devProgram.get().program!.runId
+    devLink.set({ mirror: { runId } })
+    if not await sendReply({ requestId: ask.requestId, ok: true, kind: 'started' }) { devLink.set({ mirror: null }) }
+    return
+  }
+  if ask.kind == 'mirror-data' { await sendReply({ requestId: ask.requestId, ok: true, kind: 'data', payload: savedValues() }); return }
+  devLink.set({ camera: true })
+  try {
+    const result = await takePhoto()
+    await sendReply(result.ok ? { requestId: ask.requestId, ok: true, kind: 'photo', payload: result.photo } : { requestId: ask.requestId, ok: false, reason: result.reason })
+  } finally { devLink.set({ camera: false }) }
+}
+export async fn denyAsk() {
+  const ask = devLink.get().ask
+  if not ask { return }
+  devLink.set({ ask: null })
+  await sendReply({ requestId: ask.requestId, ok: false, reason: 'The owner said no.' })
+}
+
+/**
+ * Sets the given saved values of the developer program, in the same encrypted vault the program reads. Only these named values change;
+ * the rest stay. It checks the values really landed (a locked vault would not keep them) and never reports success otherwise.
+ */
+export fn writeSavedValues(values: Record<string, string>): { ok: true; count: number } | { ok: false; reason: string } {
+  const clean = cleanSavedValues(values)
+  if not clean { return { ok: false, reason: 'Those are not saved values.' } }
+  const have = savedValues()
+  const merged = { ...have, ...clean }
+  if Object.keys(merged).length > 50 { return { ok: false, reason: 'The program can keep up to 50 saved values.' } }
+  try { secureStorageFor(DEV_APP_ID).set('values', merged) } catch { return { ok: false, reason: 'The device could not save them.' } }
+  const now = savedValues()
+  for [key, value] in Object.entries(clean) { if now[key] != value { return { ok: false, reason: 'The device is locked or could not save them.' } } }
+  return { ok: true, count: Object.keys(clean).length }
+}
+/** Why the screen cannot be shared right now, in plain words, or null. Only the developer's program is ever shared, and never in anti-spy mode. */
+export fn mirrorBlock(): string | null {
+  if antiSpy.get().on { return 'Anti-spy mode is on, so this device will not share its screen.' }
+  if not devProgram.get().program { return 'No developer program is running on this device. Run one from the IDE first.' }
+  return null
+}
+/** Ends the live view. When the owner (or the app) ends it, the IDE is told, so its picture does not freeze unexplained. */
+export fn stopMirror(tellIde: boolean) {
+  if not devLink.get().mirror { return }
+  devLink.set({ mirror: null })
+  if tellIde and token { void requestFn('/devlink/frame', token, { stop: true }).catch(() => {}) }
+}
+/** One frame of the program's screen for the IDE. A refusal from Mega (nobody is looking, or it was stopped) ends the live view here too. */
+export async fn sendFrame(image: string): Promise<void> {
+  if not token or not devLink.get().mirror { return }
+  try { await requestFn('/devlink/frame', token, { image }) } catch (error) { if (error as { status?: number }).status == 409 { stopMirror(false) } }
+}
+/** For tests: swap the network call. */
+export fn useRequest(next: Request) { requestFn = next }
+/** For tests: pretend the device is signed in. */
+export fn useToken(next: string) { token = next }

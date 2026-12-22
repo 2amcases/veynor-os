@@ -1,0 +1,50 @@
+/** Small arithmetic parser; never executes user input as JavaScript. */
+export fn evaluate(expression: string): string {
+  if not expression.trim() {
+    return '0'
+  }
+  const source = expression.replace(/\s/g, '')
+  let position = 0
+  fn number(): number {
+    let sign = 1
+    while source[position] == '+' or source[position] == '-' {
+      if source[position++] == '-' {
+        sign *= -1
+      }
+    }
+    const match = source.slice(position).match(/^(?:\d+(?:\.\d*)?|\.\d+)/)
+    if not match {
+      throw new Error('Expected number')
+    }
+    position += match[0].length
+    let value = sign * Number(match[0])
+    while source[position] == '%' {
+      value /= 100
+      position++
+    }
+    return value
+  }
+  fn product(): number {
+    let value = number()
+    while source[position] == '*' or source[position] == '/' {
+      const operator = source[position++]
+      const right = number()
+      value = operator == '*' ? value * right : value / right
+    }
+    return value
+  }
+  try {
+    let value = product()
+    while source[position] == '+' or source[position] == '-' {
+      const operator = source[position++]
+      const right = product()
+      value = operator == '+' ? value + right : value - right
+    }
+    if position != source.length or not Number.isFinite(value) {
+      return 'Error'
+    }
+    return String(Number(value.toPrecision(12)))
+  } catch {
+    return 'Error'
+  }
+}

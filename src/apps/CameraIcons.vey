@@ -1,0 +1,16 @@
+export type CameraIconName = 'light' | 'timer' | 'grid' | 'framing' | 'exposure' | 'quality' | 'flip' | 'pause' | 'play' | 'gallery'
+
+# Stroke icons drawn from the Figma "Veynor OS Camera" file (24px grid, 1.8 stroke, round caps).
+export fn CameraIcon({ name, size = 24 }: { name: CameraIconName; size?: number }) {
+  const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, 'aria-hidden': true, focusable: false }
+  if name == 'light' { return <svg {...common}><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg> }
+  if name == 'timer' { return <svg {...common}><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/></svg> }
+  if name == 'grid' { return <svg {...common}><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/></svg> }
+  if name == 'framing' { return <svg {...common}><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c1 1.2 2.1 1.8 3.5 1.8s2.5-.6 3.5-1.8M9 9.5h.01M15 9.5h.01"/></svg> }
+  if name == 'exposure' { return <svg {...common}><path d="M4 6h9M19 6h1M4 12h3M13 12h7M4 18h11M21 18h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg> }
+  if name == 'quality' { return <svg {...common}><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M7 9v6M7 12h3M10 9v6M13 9v6h1.5a3 3 0 0 0 0-6z"/></svg> }
+  if name == 'flip' { return <svg {...common}><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/></svg> }
+  if name == 'pause' { return <svg {...common} strokeWidth={3}><path d="M8 5v14M16 5v14"/></svg> }
+  if name == 'play' { return <svg {...common} fill="currentColor"><path d="M8 5v14l11-7z"/></svg> }
+  return <svg {...common}><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="m21 16-5-5-8 8"/></svg>
+}

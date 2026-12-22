@@ -1,0 +1,95 @@
+import type { SearchDocument } from './search'
+
+# The Linux desktop menu and Smart Search, driven by the app registry.
+# Every registry app and embedded tool gets a native menu entry, and native
+# Linux apps show up in Smart Search next to Veynor's own.
+export interface RegistryApp { id: string; name: string; embeddedIn?: string }
+export interface NativeApp { id: string; name: string; description?: string }
+export interface LinuxLauncher { id: string; name: string; comment: string; keywords: string[]; owner?: string; nativeRole?: string }
+
+# Roles a native Linux app already covers. Search offers the native app for the
+# role; the Veynor app stays in the menu and Search for its own features
+# (vault files, unzip, duplicates, background removal, and so on).
+export const NATIVE_ROLES: Record<string, { ids: string[]; keywords: string }> = {
+  files: { ids: ['veynor-native-files.desktop', 'thunar.desktop', 'org.gnome.Nautilus.desktop', 'pcmanfm.desktop'], keywords: 'files folders file manager browse' },
+  browser: { ids: ['veynor-native-browser.desktop', 'firefox-esr.desktop', 'firefox.desktop', 'chromium.desktop', 'org.gnome.Epiphany.desktop'], keywords: 'browser web internet websites' },
+  calculator: { ids: ['org.gnome.Calculator.desktop', 'galculator.desktop', 'mate-calc.desktop', 'qalculate-gtk.desktop'], keywords: 'calculator math' },
+  photos: { ids: ['org.xfce.ristretto.desktop', 'ristretto.desktop', 'org.gnome.eog.desktop', 'org.gnome.Loupe.desktop'], keywords: 'photos images pictures viewer' },
+  media: { ids: ['org.xfce.Parole.desktop', 'parole.desktop', 'vlc.desktop', 'org.gnome.Totem.desktop'], keywords: 'media video player movies' },
+  music: { ids: ['org.gnome.Rhythmbox3.desktop', 'org.gnome.Music.desktop', 'org.xfce.Parole.desktop', 'parole.desktop', 'vlc.desktop'], keywords: 'music songs audio player' },
+  camera: { ids: ['org.gnome.Snapshot.desktop', 'org.gnome.Cheese.desktop', 'cheese.desktop'], keywords: 'camera webcam photo video' },
+  clock: { ids: ['org.gnome.clocks.desktop'], keywords: 'clock alarm timer world' },
+  'screen-recorder': { ids: ['com.obsproject.Studio.desktop', 'simplescreenrecorder.desktop', 'org.gnome.Screenshot.desktop', 'org.xfce.screenshooter.desktop'], keywords: 'screen recorder screenshot capture' },
+}
+
+# Veynor's own menu entries (the Veynor tools themselves). Other veynor-* entries
+# in the guest are real Linux apps (Firefox, Files, Chrome, ProBro) and stay searchable.
+fn isVeynorEntry(id: string): boolean {
+  return id.startsWith('veynor-app-') or id.startsWith('veynor-workspace') or id.startsWith('universal-veynor')
+}
+
+export fn nativeRoleApp(role: string, native: NativeApp[]): NativeApp | undefined {
+  const ids = NATIVE_ROLES[role]?.ids ?? []
+  for (const id of ids) {
+    const app = native.find(a => a.id == id)
+    if app { return app }
+  }
+  return undefined
+}
+
+# One menu entry per registry app and embedded tool, plus Smart Search.
+export fn linuxLaunchers(apps: RegistryApp[], native: NativeApp[] = []): LinuxLauncher[] {
+  const byId = new Map(apps.map(app => [app.id, app]))
+  const launchers: LinuxLauncher[] = [{ id: 'search', name: 'Smart Search', comment: 'Find Veynor and Linux apps, settings, notes and files', keywords: ['search', 'find', 'launcher', 'veynor'] }]
+  for (const app of apps) {
+    if not /^[a-z0-9-]{1,40}$/.test(app.id) { continue }
+    const owner = app.embeddedIn ? byId.get(app.embeddedIn) : undefined
+    let comment = owner ? `Veynor ${app.name}, part of ${owner.name}` : `Veynor ${app.name}`
+    const linux = NATIVE_ROLES[app.id] ? nativeRoleApp(app.id, native) : undefined
+    if linux { comment += `. For everyday use, ${linux.name} is the Linux app` }
+    launchers.push({
+      id: app.id,
+      name: app.id == 'gesture-lab' ? 'Gesture Control' : app.name,
+      comment,
+      keywords: [app.name.toLowerCase(), 'veynor', ...(owner ? [owner.name.toLowerCase()] : []), ...(NATIVE_ROLES[app.id]?.keywords.split(' ') ?? [])],
+      ...(owner ? { owner: owner.id } : {}),
+      ...(NATIVE_ROLES[app.id] ? { nativeRole: app.id } : {}),
+    })
+  }
+  return launchers
+}
+
+export const NATIVE_PREFIX = 'native:'
+
+# Native Linux apps as Smart Search results. An app that covers a Veynor role
+# is found by that role's words too ("files" finds the Linux file manager).
+export fn nativeSearchDocuments(native: NativeApp[]): SearchDocument[] {
+  return native.filter(app => not isVeynorEntry(app.id) and /^[A-Za-z0-9._-]{1,120}\.desktop$/.test(app.id)).map(app => {
+    const roles = Object.entries(NATIVE_ROLES).filter(([, role]) => role.ids.includes(app.id))
+    return {
+      id: NATIVE_PREFIX + app.id,
+      category: 'apps',
+      title: app.name,
+      subtitle: 'Linux app',
+      keywords: [app.description ?? '', ...roles.map(([, role]) => role.keywords)].join(' ').slice(0, 400),
+      icon: '▢',
+      appId: NATIVE_PREFIX + app.id,
+    }
+  })
+}
+
+# Set once by the Linux shell from the host's list; read by Smart Search.
+let nativeApps: NativeApp[] = []
+let nativeOpener: ((desktopId: string) => void) | null = null
+export fn setNativeApps(apps: NativeApp[], opener: (desktopId: string) => void) {
+  nativeApps = apps
+  nativeOpener = opener
+}
+export fn getNativeSearchDocuments(): SearchDocument[] {
+  return nativeOpener ? nativeSearchDocuments(nativeApps) : []
+}
+export fn openNative(appId: string): boolean {
+  if not appId.startsWith(NATIVE_PREFIX) or not nativeOpener { return false }
+  nativeOpener(appId.slice(NATIVE_PREFIX.length))
+  return true
+}

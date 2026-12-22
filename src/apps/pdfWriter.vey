@@ -1,0 +1,415 @@
+/**
+ * A small PDF writer for the Markdown to PDF app (roadmap #139). No libraries, no print dialog, works offline.
+ *
+ * A PDF is plain text: numbered objects (the catalog, the pages, the fonts, one content stream per page) followed
+ * by a table (xref) that lists the byte offset where each object starts. We write the objects in order, remember
+ * each offset as we go, then write the table. The 14 standard fonts (Helvetica, Courier ...) are built into every
+ * PDF viewer, so nothing is embedded; we only need each character's width to wrap lines, which is the tables below.
+ *
+ * Limits (on purpose, for a first version): Latin characters only (anything else prints as "?"), images print as
+ * "[image: description]", nested lists are flat, and a table row taller than a page is not split across pages.
+ */
+import type { Align, Block, Inline } from './markdownDoc'
+
+export interface PdfOptions { pageSize?: 'letter' | 'a4'; title?: string; pageNumbers?: boolean }
+
+// Character widths in 1/1000 of the font size, for ASCII 32..126 (Helvetica and Helvetica-Bold).
+const HELVETICA = [278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584]
+const HELVETICA_BOLD = [278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584]
+
+// Fonts: 0 regular, 1 bold, 2 italic, 3 bold italic, 4 monospace.
+const FONT_NAMES = ['Helvetica', 'Helvetica-Bold', 'Helvetica-Oblique', 'Helvetica-BoldOblique', 'Courier']
+const MONO = 4
+
+// Characters outside ASCII that exist in the PDF "WinAnsi" encoding, with their code and their width.
+const WIN_ANSI: Record<string, [number, number]> = {
+  '•': [0x95, 350], '–': [0x96, 556], '—': [0x97, 1000], '‘': [0x91, 222], '’': [0x92, 222], '“': [0x93, 333], '”': [0x94, 333], '…': [0x85, 1000], '€': [0x80, 556], '™': [0x99, 1000],
+}
+
+/** The byte a character becomes in the PDF, or 63 ("?") when the standard fonts can't show it. */
+const codeOf = (ch: string): number => {
+  const code = ch.charCodeAt(0)
+  if code >= 32 and code <= 126 {
+    return code
+  }
+  if code >= 160 and code <= 255 {
+    return code
+  }
+  const mapped = WIN_ANSI[ch]
+  return mapped ? mapped[0] : 63
+}
+
+/** Width of one character at font size 1 (so multiply by the size). */
+const charWidth = (ch: string, font: number): number => {
+  if font == MONO {
+    return 0.6
+  }
+  const code = ch.charCodeAt(0)
+  if code >= 32 and code <= 126 {
+    return (font == 1 or font == 3 ? HELVETICA_BOLD : HELVETICA)[code - 32] / 1000
+  }
+  const mapped = WIN_ANSI[ch]
+  return mapped ? mapped[1] / 1000 : 0.556
+}
+
+export const textWidth = (text: string, font: number, size: number): number => {
+  let total = 0
+  for ch in text {
+    total += charWidth(ch, font)
+  }
+  return total * size
+}
+
+/** A PDF string literal: (...) with ( ) \ escaped and every non-ASCII byte written as an octal escape. */
+export const pdfString = (text: string): string => {
+  let out = '('
+  for ch in text {
+    const code = codeOf(ch)
+    if ch == '(' or ch == ')' or ch == '\\' {
+      out += '\\' + ch
+    } elif code < 32 or code > 126 {
+      out += '\\' + code.toString(8).padStart(3, '0')
+    } else {
+      out += String.fromCharCode(code)
+    }
+  }
+  return out + ')'
+}
+
+const num = (value: number): string => (Math.round(value * 100) / 100).toString()
+
+// ---- layout ----------------------------------------------------------------------------------------------------
+
+interface Seg { text: string; font: number; w: number; link?: string; gray: boolean }
+interface Line { segs: Seg[]; w: number }
+interface Style { bold: boolean; italic: boolean; gray: boolean; link?: string }
+
+/** Flatten inline nodes into styled words, then wrap them to `maxWidth`. */
+fn layoutInlines(nodes: Inline[], size: number, maxWidth: number, base: Style): Line[] {
+  interface Piece { text: string; font: number; link?: string; gray: boolean }
+  const pieces: Piece[] = []
+  const walk = (list: Inline[], style: Style) => {
+    for node in list {
+      switch node.type {
+        case 'text': pieces.push({ text: node.text, font: (style.bold ? 1 : 0) + (style.italic ? 2 : 0), link: style.link, gray: style.gray }); break
+        case 'code': pieces.push({ text: node.text, font: MONO, link: style.link, gray: style.gray }); break
+        case 'strong': walk(node.children, { ...style, bold: true }); break
+        case 'em': walk(node.children, { ...style, italic: true }); break
+        case 'link': walk(node.children, { ...style, link: node.href }); break
+        case 'image': pieces.push({ text: `[image: ${node.alt || 'picture'}]`, font: 2, link: undefined, gray: true }); break
+      }
+    }
+  }
+  walk(nodes, base)
+  const lines: Line[] = []
+  let line: Line = { segs: [], w: 0 }
+  const push = (text: string, font: number, link: string | undefined, gray: boolean) => {
+    const w = textWidth(text, font, size)
+    const last = line.segs.at(-1)
+    if last and last.font == font and last.link == link and last.gray == gray {
+      last.text += text
+      last.w += w
+    } else {
+      line.segs.push({ text, font, w, link, gray })
+    }
+    line.w += w
+  }
+  const finish = () => {
+    const last = line.segs.at(-1)
+    if last {
+      const trimmed = last.text.replace(/\s+$/, '')
+      if trimmed != last.text {
+        const removed = textWidth(last.text.slice(trimmed.length), last.font, size)
+        last.text = trimmed
+        last.w -= removed
+        line.w -= removed
+      }
+    }
+    lines.push(line)
+    line = { segs: [], w: 0 }
+  }
+  for piece in pieces {
+    const tokens = piece.text.replace(/\t/g, '    ').split(/(\s+)/).filter(Boolean)
+    for token in tokens {
+      const space = /^\s+$/.test(token)
+      if space {
+        if line.segs.length == 0 {
+          continue
+        }
+        push(' ', piece.font, piece.link, piece.gray)
+        continue
+      }
+      let word = token
+      let w = textWidth(word, piece.font, size)
+      if line.w + w > maxWidth and line.segs.length > 0 {
+        finish()
+      }
+      while w > maxWidth and word.length > 1 {
+        # A word wider than the line: cut it where it fits.
+        let cut = 1
+        while cut < word.length and textWidth(word.slice(0, cut + 1), piece.font, size) <= maxWidth {
+          cut++
+        }
+        push(word.slice(0, cut), piece.font, piece.link, piece.gray)
+        finish()
+        word = word.slice(cut)
+        w = textWidth(word, piece.font, size)
+      }
+      push(word, piece.font, piece.link, piece.gray)
+    }
+  }
+  if line.segs.length > 0 or lines.length == 0 {
+    finish()
+  }
+  return lines
+}
+
+interface Page { ops: string[]; links: { x: number; y: number; w: number; h: number; uri: string }[] }
+
+interface Frame { x: number; width: number; style: Style; bars: number[] }
+
+const PAGE_SIZES = { letter: [612, 792], a4: [595.28, 841.89] }
+const MARGIN = 54
+const BODY = 11
+const HEADING_SIZES = [24, 19, 15.5, 13, 12, 11]
+const GRAY = '0.38 g'
+const BLUE = '0.05 0.27 0.76 rg'
+
+/** Blocks to a PDF file: its bytes and how many pages it has. */
+export fn buildPdf(blocks: Block[], options: PdfOptions = {}): { bytes: Uint8Array; pages: number } {
+  const [pageW, pageH] = PAGE_SIZES[options.pageSize ?? 'letter']
+  const pages: Page[] = []
+  let page: Page = { ops: [], links: [] }
+  pages.push(page)
+  let y = MARGIN // distance from the top edge; grows downward
+  const bottom = pageH - MARGIN - (options.pageNumbers == false ? 0 : 10)
+  const newPage = () => {
+    page = { ops: [], links: [] }
+    pages.push(page)
+    y = MARGIN
+  }
+  const ensure = (height: number) => {
+    if y + height > bottom and y > MARGIN {
+      newPage()
+    }
+  }
+  const py = (top: number) => pageH - top // PDF's y axis points up
+
+  const rect = (x: number, top: number, w: number, h: number, fill: string) => {
+    page.ops.push(`${fill} ${num(x)} ${num(py(top + h))} ${num(w)} ${num(h)} re f`)
+  }
+
+  /** Draw wrapped lines inside a frame, moving down and across pages as needed. */
+  const drawLines = (lines: Line[], frame: Frame, size: number, leading: number, indentFirst: number = 0, marker?: string) => {
+    let first = true
+    for line in lines {
+      ensure(leading)
+      const baseline = y + leading * 0.78
+      frame.bars.forEach(barX => rect(barX, y, 2.5, leading, '0.82 g'))
+      if marker and first {
+        page.ops.push(`BT /F${frame.style.bold ? 2 : 1} ${num(size)} Tf 0 g ${num(frame.x)} ${num(py(baseline))} Td ${pdfString(marker)} Tj ET`)
+      }
+      let x = frame.x + (marker ? indentFirst : 0)
+      for seg in line.segs {
+        const color = seg.link ? BLUE : seg.gray ? GRAY : '0 g'
+        const fill = seg.link ? BLUE : color.replace(' g', ' g')
+        page.ops.push(`BT /F${seg.font + 1} ${num(size)} Tf ${seg.link ? BLUE : color} ${num(x)} ${num(py(baseline))} Td ${pdfString(seg.text)} Tj ET`)
+        if seg.link {
+          page.ops.push(`${BLUE.replace(' rg', ' RG')} 0.5 w ${num(x)} ${num(py(baseline + 1.5))} m ${num(x + seg.w)} ${num(py(baseline + 1.5))} l S`)
+          page.links.push({ x, y: py(baseline + size * 0.25), w: seg.w, h: size, uri: seg.link })
+        }
+        x += seg.w
+      }
+      y += leading
+      first = false
+    }
+  }
+
+  const renderBlocks = (list: Block[], frame: Frame) => {
+    for block in list {
+      switch block.type {
+        case 'heading': {
+          const size = HEADING_SIZES[block.level - 1]
+          const lines = layoutInlines(block.inlines, size, frame.width, { ...frame.style, bold: true })
+          y += y > MARGIN ? size * 0.7 : 0
+          ensure(size * 1.3 * Math.min(lines.length, 3) + BODY * 3) // keep a heading together with what follows it
+          drawLines(lines, frame, size, size * 1.3)
+          y += 5
+          break
+        }
+        case 'paragraph': {
+          drawLines(layoutInlines(block.inlines, BODY, frame.width, frame.style), frame, BODY, BODY * 1.45)
+          y += 8
+          break
+        }
+        case 'list': {
+          const indent = 18
+          let n = 1
+          for item in block.items {
+            const marker = block.ordered ? `${n++}.` : '•'
+            const inner: Frame = { ...frame, x: frame.x + indent, width: frame.width - indent }
+            const lines = layoutInlines(item, BODY, inner.width, frame.style)
+            drawLines(lines, { ...inner, x: frame.x }, BODY, BODY * 1.45, indent, marker)
+            y += 2
+          }
+          y += 6
+          break
+        }
+        case 'code': {
+          const size = 9.5
+          const leading = 13
+          const perLine = Math.max(8, Math.floor((frame.width - 16) / (0.6 * size)))
+          const rows: string[] = []
+          for raw in block.text.replace(/\t/g, '    ').split('\n') {
+            if raw.length == 0 {
+              rows.push('')
+            }
+            for start in 0..raw.length step perLine {
+              rows.push(raw.slice(start, start + perLine))
+            }
+          }
+          y += 2
+          ensure(leading * Math.min(rows.length, 3) + 12)
+          rect(frame.x, y, frame.width, 6, '0.95 g')
+          y += 6
+          for row in rows {
+            ensure(leading)
+            rect(frame.x, y, frame.width, leading, '0.95 g')
+            frame.bars.forEach(barX => rect(barX, y, 2.5, leading, '0.82 g'))
+            page.ops.push(`BT /F5 ${num(size)} Tf 0.1 g ${num(frame.x + 8)} ${num(py(y + leading * 0.76))} Td ${pdfString(row)} Tj ET`)
+            y += leading
+          }
+          rect(frame.x, y, frame.width, 6, '0.95 g')
+          y += 14
+          break
+        }
+        case 'quote': {
+          const inner: Frame = { x: frame.x + 14, width: frame.width - 14, style: { ...frame.style, italic: true, gray: true }, bars: [...frame.bars, frame.x + 3] }
+          renderBlocks(block.blocks, inner)
+          break
+        }
+        case 'rule': {
+          ensure(14)
+          y += 6
+          page.ops.push(`0.75 G 0.75 w ${num(frame.x)} ${num(py(y))} m ${num(frame.x + frame.width)} ${num(py(y))} l S`)
+          y += 10
+          break
+        }
+        case 'table': {
+          drawTable(block.head, block.rows, block.align, frame)
+          break
+        }
+      }
+    }
+  }
+
+  const drawTable = (head: Inline[][], rows: Inline[][][], align: Align[], frame: Frame) => {
+    const size = 10
+    const leading = 13.5
+    const pad = 4
+    const columns = Math.max(head.length, ...rows.map(row => row.length))
+    if columns == 0 {
+      return
+    }
+    // Column widths: as wide as the longest cell wants, scaled down to fit, never thinner than 36 points.
+    const natural: number[] = []
+    const measure = (cell: Inline[] | undefined, bold: boolean) => cell ? layoutInlines(cell, size, 100000, { bold, italic: false, gray: false })[0]?.w ?? 0 : 0
+    for c in 0..columns {
+      natural.push(Math.max(36, measure(head[c], true), ...rows.map(row => measure(row[c], false))) + pad * 2)
+    }
+    const total = natural.reduce((a, b) => a + b, 0)
+    const widths = total > frame.width ? natural.map(w => Math.max(36, w * frame.width / total)) : natural
+    const drawRow = (cells: Inline[][], bold: boolean, shaded: boolean) => {
+      const wrapped = widths.map((w, c) => layoutInlines(cells[c] ?? [], size, w - pad * 2, { bold, italic: false, gray: false }))
+      const height = Math.max(...wrapped.map(lines => lines.length)) * leading + pad * 2
+      ensure(height)
+      const top = y
+      let x = frame.x
+      wrapped.forEach((lines, c) => {
+        if shaded {
+          rect(x, top, widths[c], height, '0.93 g')
+        }
+        page.ops.push(`0.6 G 0.5 w ${num(x)} ${num(py(top + height))} ${num(widths[c])} ${num(height)} re S`)
+        y = top + pad
+        lines.forEach(line => {
+          const free = widths[c] - pad * 2 - line.w
+          const shift = align[c] == 'right' ? free : align[c] == 'center' ? free / 2 : 0
+          const cellFrame: Frame = { x: x + pad + Math.max(0, shift), width: widths[c] - pad * 2, style: { bold, italic: false, gray: false }, bars: [] }
+          drawLines([line], cellFrame, size, leading)
+        })
+        x += widths[c]
+      })
+      y = top + height
+    }
+    drawRow(head, true, true)
+    rows.forEach(row => drawRow(row, false, false))
+    y += 10
+  }
+
+  renderBlocks(blocks, { x: MARGIN, width: pageW - MARGIN * 2, style: { bold: false, italic: false, gray: false }, bars: [] })
+
+  // Page numbers, written last because only now do we know how many pages there are.
+  if options.pageNumbers != false {
+    pages.forEach((p, index) => {
+      const label = `${index + 1} / ${pages.length}`
+      const w = textWidth(label, 0, 9)
+      p.ops.push(`BT /F1 9 Tf ${GRAY} ${num((pageW - w) / 2)} ${num(MARGIN * 0.55)} Td ${pdfString(label)} Tj ET`)
+    })
+  }
+
+  // ---- write the file ----
+  const title = options.title ?? firstHeading(blocks) ?? 'Document'
+  let file = '%PDF-1.4\n'
+  const offsets: number[] = [] // offsets[n] is where object n starts
+  const add = (id: number, body: string) => {
+    offsets[id] = file.length
+    file += `${id} 0 obj\n${body}\nendobj\n`
+  }
+  // Object numbers: 1 catalog, 2 page list, 3 info, 4-8 fonts, then per page: page, content stream, link annotations.
+  const firstPageId = 9
+  const pageIds: number[] = []
+  const planned: { page: number; content: number; annots: number[] }[] = []
+  let next = firstPageId
+  pages.forEach(p => {
+    const entry = { page: next++, content: next++, annots: p.links.map(() => next++) }
+    pageIds.push(entry.page)
+    planned.push(entry)
+  })
+  add(1, '<< /Type /Catalog /Pages 2 0 R >>')
+  add(2, `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>`)
+  add(3, `<< /Title ${pdfString(title)} /Producer ${pdfString('Veynor OS Markdown to PDF')} >>`)
+  FONT_NAMES.forEach((name, index) => add(4 + index, `<< /Type /Font /Subtype /Type1 /BaseFont /${name} /Encoding /WinAnsiEncoding >>`))
+  const fonts = FONT_NAMES.map((_name, index) => `/F${index + 1} ${4 + index} 0 R`).join(' ')
+  pages.forEach((p, index) => {
+    const entry = planned[index]
+    const annots = entry.annots.length ? ` /Annots [${entry.annots.map(id => `${id} 0 R`).join(' ')}]` : ''
+    add(entry.page, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(pageW)} ${num(pageH)}] /Resources << /Font << ${fonts} >> >> /Contents ${entry.content} 0 R${annots} >>`)
+    const stream = p.ops.join('\n')
+    add(entry.content, `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`)
+    p.links.forEach((link, k) => {
+      add(entry.annots[k], `<< /Type /Annot /Subtype /Link /Rect [${num(link.x)} ${num(link.y)} ${num(link.x + link.w)} ${num(link.y + link.h)}] /Border [0 0 0] /A << /S /URI /URI ${pdfString(link.uri.replace(/[^\x21-\x7e]/g, ''))} >> >>`)
+    })
+  })
+  const objectCount = next
+  const xrefAt = file.length
+  file += `xref\n0 ${objectCount}\n0000000000 65535 f \n`
+  for id in 1..objectCount {
+    file += `${offsets[id].toString().padStart(10, '0')} 00000 n \n`
+  }
+  file += `trailer\n<< /Size ${objectCount} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`
+  return { bytes: new TextEncoder().encode(file), pages: pages.length }
+}
+
+/** Blocks to the bytes of a PDF file. */
+export fn blocksToPdf(blocks: Block[], options: PdfOptions = {}): Uint8Array {
+  return buildPdf(blocks, options).bytes
+}
+
+fn firstHeading(blocks: Block[]): string | undefined {
+  const heading = blocks.find(block => block.type == 'heading')
+  if not heading or heading.type != 'heading' {
+    return undefined
+  }
+  const text = (nodes: Inline[]): string => nodes.map((node: Inline): string => node.type == 'text' or node.type == 'code' ? node.text : node.type == 'image' ? node.alt : text(node.children)).join('')
+  return text(heading.inlines).trim().slice(0, 120) || undefined
+}

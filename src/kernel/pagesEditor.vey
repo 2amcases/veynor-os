@@ -1,0 +1,252 @@
+# Notes workspace, stage 4: the rules behind the editing screen.
+# What Enter, Backspace, "/" and "[[" do, and how the page tree is listed.
+# Pure functions on plain data, so the keyboard behaviour is tested without a screen.
+import { blockFromShortcut, insertBlock, moveBlock, newBlock, removeBlock, setBlockType, toggleTodo, updateBlockText, type Block, type BlockType, type Page } from './pages'
+import { childrenOf } from './pages'
+
+# What an edit leaves behind: the new blocks, and which block to put the
+# cursor in afterwards (null = leave the cursor where it is).
+export interface EditResult { blocks: Block[]; focusId: string | null; caret: number }
+
+const isList = (type: BlockType): boolean => type == 'bullet' or type == 'number' or type == 'todo'
+
+# A page always ends with a text block, so there is somewhere to keep typing after a divider.
+export fn ensureTrailingText(blocks: Block[]): Block[] {
+  const last = blocks[blocks.length - 1]
+  return last and last.type == 'divider' ? [...blocks, newBlock()] : blocks
+}
+
+# ---------- typing ----------
+
+# Text typed into a block. Typing "# " or "- " at the start of a plain block
+# changes its type. Anything else just updates the text.
+export fn typeInBlock(blocks: Block[], id: string, text: string): EditResult {
+  const block = blocks.find(b => b.id == id)
+  if not block {
+    return { blocks, focusId: null, caret: 0 }
+  }
+  const shortcut = block.type == 'text' ? blockFromShortcut(text) : null
+  if not shortcut {
+    return { blocks: updateBlockText(blocks, id, text), focusId: null, caret: 0 }
+  }
+  const typed = updateBlockText(setBlockType(blocks, id, shortcut.type), id, shortcut.text)
+  if shortcut.type == 'divider' {
+    const index = typed.findIndex(b => b.id == id)
+    const withNext = index == typed.length - 1 ? [...typed, newBlock()] : typed
+    return { blocks: withNext, focusId: withNext[index + 1].id, caret: 0 }
+  }
+  return { blocks: typed, focusId: id, caret: shortcut.text.length }
+}
+
+export fn pressEnter(blocks: Block[], id: string, caret: number): EditResult {
+  const index = blocks.findIndex(b => b.id == id)
+  if index < 0 {
+    return { blocks, focusId: null, caret: 0 }
+  }
+  const block = blocks[index]
+  const at = Math.max(0, Math.min(block.text.length, caret))
+  if block.type == 'code' {
+    return { blocks: updateBlockText(blocks, id, block.text.slice(0, at) + '\n' + block.text.slice(at)), focusId: id, caret: at + 1 }
+  }
+  if isList(block.type) and block.text == '' {
+    return { blocks: setBlockType(blocks, id, 'text'), focusId: id, caret: 0 }
+  }
+  const head = block.text.slice(0, at)
+  const tail = block.text.slice(at)
+  const next = newBlock(isList(block.type) ? block.type : 'text', tail)
+  const shortened = updateBlockText(blocks, id, head)
+  return { blocks: insertBlock(shortened, index + 1, next), focusId: next.id, caret: 0 }
+}
+
+# Backspace with the cursor at the very start of a block.
+# A styled block first turns back into plain text. A plain block joins the
+# one above it (or removes a divider above it). The first block does nothing.
+export fn pressBackspaceAtStart(blocks: Block[], id: string): EditResult | null {
+  const index = blocks.findIndex(b => b.id == id)
+  if index < 0 {
+    return null
+  }
+  const block = blocks[index]
+  if block.type != 'text' {
+    return { blocks: setBlockType(blocks, id, 'text'), focusId: id, caret: 0 }
+  }
+  if index == 0 {
+    return null
+  }
+  const above = blocks[index - 1]
+  if above.type == 'divider' {
+    return { blocks: removeBlock(blocks, above.id), focusId: id, caret: 0 }
+  }
+  const joined = updateBlockText(blocks, above.id, above.text + block.text)
+  return { blocks: removeBlock(joined, id), focusId: above.id, caret: above.text.length }
+}
+
+# The block above or below that can hold the cursor (dividers are skipped).
+export fn neighborId(blocks: Block[], id: string, direction: 1 | -1): string | null {
+  let i = blocks.findIndex(b => b.id == id) + direction
+  while i >= 0 and i < blocks.length {
+    if blocks[i].type != 'divider' {
+      return blocks[i].id
+    }
+    i += direction
+  }
+  return null
+}
+
+# The "1." "2." counter for a numbered block: how many numbered blocks in a row end here.
+export fn numberOf(blocks: Block[], index: number): number {
+  let count = 0
+  let i = index
+  while i >= 0 and blocks[i].type == 'number' {
+    count += 1
+    i -= 1
+  }
+  return count
+}
+
+# ---------- the "/" menu ----------
+
+export interface SlashItem { type: BlockType; label: string; hint: string; words: string }
+export const SLASH_ITEMS: SlashItem[] = [
+  { type: 'text', label: 'Text', hint: 'Plain writing', words: 'text paragraph plain' },
+  { type: 'h1', label: 'Heading 1', hint: 'Big heading', words: 'heading h1 title big' },
+  { type: 'h2', label: 'Heading 2', hint: 'Medium heading', words: 'heading h2 medium' },
+  { type: 'h3', label: 'Heading 3', hint: 'Small heading', words: 'heading h3 small' },
+  { type: 'todo', label: 'To-do', hint: 'A box to tick', words: 'todo to-do task checkbox check' },
+  { type: 'bullet', label: 'Bulleted list', hint: 'A simple list', words: 'bullet list unordered' },
+  { type: 'number', label: 'Numbered list', hint: '1, 2, 3', words: 'number list ordered' },
+  { type: 'quote', label: 'Quote', hint: 'Set a line apart', words: 'quote callout' },
+  { type: 'code', label: 'Code', hint: 'Fixed-width text', words: 'code snippet mono' },
+  { type: 'divider', label: 'Divider', hint: 'A line across the page', words: 'divider line rule separator' },
+]
+
+# Typing "/" and some letters opens the menu. No menu once there is a space.
+export fn slashQuery(text: string): string | null {
+  if text.startsWith('/') and not text.includes(' ') and not text.includes('\n') {
+    return text.slice(1).toLowerCase()
+  }
+  return null
+}
+
+export fn slashMatches(query: string): SlashItem[] {
+  const q = query.trim().toLowerCase()
+  return SLASH_ITEMS.filter(item => not q or item.label.toLowerCase().includes(q) or item.words.includes(q))
+}
+
+# Picks a block type from the menu: the "/..." text is cleared and the block changes type.
+export fn applySlash(blocks: Block[], id: string, type: BlockType): EditResult {
+  const changed = updateBlockText(setBlockType(blocks, id, type), id, '')
+  if type == 'divider' {
+    const withNext = ensureTrailingText(changed)
+    const index = withNext.findIndex(b => b.id == id)
+    return { blocks: withNext, focusId: withNext[index + 1].id, caret: 0 }
+  }
+  return { blocks: changed, focusId: id, caret: 0 }
+}
+
+# ---------- the "[[" picker ----------
+
+export interface LinkQuery { start: number; query: string }
+export interface TextEdit { text: string; caret: number }
+
+# If the cursor sits right after "[[" and some letters, those letters are what to search for.
+export fn linkQueryAt(text: string, caret: number): LinkQuery | null {
+  const before = text.slice(0, caret)
+  const open = before.lastIndexOf('[[')
+  if open < 0 {
+    return null
+  }
+  const inside = before.slice(open + 2)
+  if inside.includes(']') or inside.includes('[') or inside.includes('\n') or inside.length > 80 {
+    return null
+  }
+  return { start: open, query: inside }
+}
+
+# Finishes the link: "[[gro" becomes "[[Grocery list]]" with the cursor after it.
+export fn completeLink(text: string, caret: number, title: string): TextEdit {
+  const query = linkQueryAt(text, caret)
+  if not query {
+    return { text, caret }
+  }
+  const clean = title.replace(/[\[\]\n]/g, ' ').trim().slice(0, 80)
+  const after = text.slice(caret)
+  const rest = after.startsWith(']]') ? after.slice(2) : after
+  const head = text.slice(0, query.start) + '[[' + clean + ']]'
+  return { text: head + rest, caret: head.length }
+}
+
+# ---------- the page tree ----------
+
+export interface TreeRow { page: Page; depth: number; hasChildren: boolean; open: boolean }
+
+# The sidebar list: pages in order, with sub-pages shown under an opened page.
+# A database page is a leaf here (its rows are shown by the table, not the tree).
+export fn treeRows(pages: Page[], expanded: Set<string>): TreeRow[] {
+  const rows: TreeRow[] = []
+  const walk = (parentId: string | null, depth: number, trail: Set<string>) => {
+    for page in childrenOf(pages, parentId) {
+      if trail.has(page.id) {
+        continue
+      }
+      const kids = page.database ? [] : childrenOf(pages, page.id)
+      const open = expanded.has(page.id) and kids.length > 0
+      rows.push({ page, depth, hasChildren: kids.length > 0, open })
+      if open {
+        walk(page.id, depth + 1, new Set([...trail, page.id]))
+      }
+    }
+  }
+  walk(null, 0, new Set())
+  return rows
+}
+
+# ---------- desktop keyboard shortcuts (stage 6) ----------
+# "mod" is Cmd on a Mac and Ctrl elsewhere. Option/Alt is used with it so the
+# browser keeps its own shortcuts (Cmd+B, Cmd+N and so on are left alone).
+#   mod+Alt+0 text, mod+Alt+1/2/3 headings, mod+Alt+4 to-do, mod+Alt+5 bullet,
+#   mod+Alt+6 numbered, mod+Alt+7 quote, mod+Alt+8 code
+#   mod+Enter ticks a to-do (or turns the block into one)
+#   Alt+Up / Alt+Down moves the block
+export interface KeyPress { key: string; code: string; mod: boolean; alt: boolean; shift: boolean }
+export type Shortcut = { kind: 'type'; type: BlockType } | { kind: 'tick' } | { kind: 'move'; by: -1 | 1 }
+
+const DIGIT_TYPES: Record<string, BlockType> = { Digit0: 'text', Digit1: 'h1', Digit2: 'h2', Digit3: 'h3', Digit4: 'todo', Digit5: 'bullet', Digit6: 'number', Digit7: 'quote', Digit8: 'code' }
+
+export fn shortcutFor(press: KeyPress): Shortcut | null {
+  if press.mod and press.alt and not press.shift and press.code in DIGIT_TYPES {
+    return { kind: 'type', type: DIGIT_TYPES[press.code] }
+  }
+  if press.mod and not press.alt and not press.shift and press.key == 'Enter' {
+    return { kind: 'tick' }
+  }
+  if press.alt and not press.mod and not press.shift and press.key == 'ArrowUp' {
+    return { kind: 'move', by: -1 }
+  }
+  if press.alt and not press.mod and not press.shift and press.key == 'ArrowDown' {
+    return { kind: 'move', by: 1 }
+  }
+  return null
+}
+
+# Runs a shortcut on one block. Anything that makes no sense (moving the top
+# block up, changing a divider) returns the same blocks, so nothing changes.
+export fn applyShortcut(blocks: Block[], id: string, shortcut: Shortcut): EditResult {
+  const index = blocks.findIndex(b => b.id == id)
+  if index < 0 or blocks[index].type == 'divider' {
+    return { blocks, focusId: null, caret: 0 }
+  }
+  if shortcut.kind == 'type' {
+    return { blocks: ensureTrailingText(setBlockType(blocks, id, shortcut.type)), focusId: id, caret: blocks[index].text.length }
+  }
+  if shortcut.kind == 'tick' {
+    const block = blocks[index]
+    const next = block.type == 'todo' ? toggleTodo(blocks, id) : setBlockType(blocks, id, 'todo')
+    return { blocks: next, focusId: id, caret: block.text.length }
+  }
+  const to = index + shortcut.by
+  if to < 0 or to >= blocks.length {
+    return { blocks, focusId: null, caret: 0 }
+  }
+  return { blocks: moveBlock(blocks, id, to), focusId: id, caret: blocks[index].text.length }
+}

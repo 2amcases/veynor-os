@@ -1,0 +1,27 @@
+export interface CreativeBrief {
+  name: string;
+  purpose: string;
+  audience: string;
+  deliverable: string;
+  criteria?: string;
+  decisions: string;
+}
+
+export fn buildCreativeBrief(draft: CreativeBrief): { title: string; body: string } | null {
+  const name = draft.name.trim()
+  const purpose = draft.purpose.trim()
+  if not name or not purpose {
+    return null
+  }
+  return {
+    title: `Project brief: ${name}`,
+    body: [
+      name,
+      'Purpose', purpose,
+      'Audience', draft.audience.trim() or 'To decide',
+      'First deliverable', draft.deliverable.trim() or 'To decide',
+      'Review criteria', draft.criteria?.trim() or 'To decide',
+      'Open decisions', draft.decisions.trim() or 'To decide',
+    ].join('\n\n'),
+  }
+}

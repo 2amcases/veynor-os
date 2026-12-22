@@ -1,0 +1,31 @@
+import { useEffect, useState } from 'react'
+import { browserBluetooth, createBluetoothController, type BluetoothState } from '../kernel/bluetooth'
+import { Section } from './ui'
+
+export fn BluetoothSection() {
+  const [state, setState] = useState<BluetoothState>({ supported: false, available: null, choosing: false, error: '', devices: [] })
+  const [controller, setController] = useState<ReturnType<typeof createBluetoothController> | null>(null)
+  useEffect(() => {
+    const manager = createBluetoothController(window.isSecureContext ? browserBluetooth() : undefined)
+    setController(manager)
+    setState(manager.getSnapshot())
+    const unsubscribe = manager.subscribe(() => setState(manager.getSnapshot()))
+    void manager.refresh()
+    return () => { unsubscribe(); manager.dispose() }
+  }, [])
+  return (<Section label="Bluetooth">
+    <div className="toggle-row"><span>Bluetooth devices<span className="muted">Connect compatible Low Energy accessories.</span></span><span className="badge">{!state.supported ? 'Unavailable' : state.available == false ? 'Not available' : 'Browser access'}</span></div>
+    {!state.supported ? <p className="muted small">Bluetooth access is unavailable in this browser. Open VeynorOS in a supported browser such as Chrome or Edge using HTTPS or localhost, or connect accessories in your device’s Bluetooth settings.</p> : <>
+      <div className="row gap"><button className="btn" disabled={state.choosing || state.available == false} onClick={() => void controller?.choose()}>{state.choosing ? 'Connecting…' : 'Add device'}</button><button className="btn ghost" disabled={state.choosing} onClick={() => void controller?.refresh()}>Refresh</button></div>
+      <p className="muted small">Choose an accessory in the browser’s device picker. Only devices you grant access to appear here.</p>
+      {state.devices.length == 0 && <p className="muted">No devices added yet.</p>}
+      {state.devices.map(device => <div key={device.id} className="bluetooth-device">
+        <div><strong>{device.name}</strong><span className="muted small">{device.busy ? 'Working…' : device.connected ? 'Connected' : 'Disconnected'}{device.battery != null ? ` · Battery ${device.battery}%` : ''}</span></div>
+        <div className="row gap"><button className="btn ghost" disabled={device.busy} aria-label={`${device.connected ? 'Disconnect' : 'Connect'} ${device.name}`} onClick={() => device.connected ? controller?.disconnect(device.id) : void controller?.connect(device.id)}>{device.connected ? 'Disconnect' : 'Connect'}</button>{device.canForget && <button className="btn ghost" disabled={device.busy} aria-label={`Forget ${device.name}`} onClick={() => void controller?.forget(device.id)}>Forget</button>}</div>
+      </div>)}
+      <p className="muted small">If Forget is unavailable, remove this site’s Bluetooth permission in your browser settings. Connections close when you close Settings or lock VeynorOS.</p>
+    </>}
+    {state.error && <p role="alert" className="small">{state.error}</p>}
+    <p className="muted small">For headphones, speakers, keyboards, or turning Bluetooth on/off, use your device’s Bluetooth settings. Browser connections do not route system audio.</p>
+  </Section>)
+}

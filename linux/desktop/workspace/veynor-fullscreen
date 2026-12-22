@@ -1,0 +1,48 @@
+#!/bin/sh
+# Veynor: let apps use the whole screen. The top bar and the dock hide whenever a window
+# covers them and come back when you move the mouse to that edge of the screen.
+#   veynor-fullscreen          apply (backs up the old panel settings first)
+#   veynor-fullscreen --undo   put the panels back the way they were before the last apply
+# Touches only /panels/panel-N/autohide-behavior in xfce4-panel. No admin needed.
+set -eu
+BACKUPS="$HOME/veynor-backups"
+command -v xfconf-query >/dev/null || { echo "xfconf-query not found; nothing changed."; exit 1; }
+
+panels() {
+  xfconf-query -c xfce4-panel -l 2>/dev/null | sed -n 's#^/panels/\(panel-[0-9]*\)/.*#\1#p' | sort -u
+}
+
+if [ "${1:-}" = "--undo" ]; then
+  LAST=$(ls -d "$BACKUPS"/fullscreen-* 2>/dev/null | sort | tail -1)
+  [ -n "$LAST" ] && [ -f "$LAST/autohide" ] || { echo "No backup to restore."; exit 1; }
+  while read -r panel value; do
+    if [ "$value" = "unset" ]; then
+      xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" -r 2>/dev/null || true
+    else
+      xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" -n -t uint -s "$value"
+    fi
+  done < "$LAST/autohide"
+  xfce4-panel -r >/dev/null 2>&1 &
+  echo "Panels restored from $LAST."
+  exit 0
+fi
+
+LIST=$(panels)
+[ -n "$LIST" ] || { echo "No XFCE panels found; nothing changed."; exit 1; }
+ALREADY=yes
+for panel in $LIST; do
+  [ "$(xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" 2>/dev/null || echo unset)" = 1 ] || ALREADY=no
+done
+if [ "$ALREADY" = yes ]; then echo "Apps already use the whole screen."; exit 0; fi
+BK="$BACKUPS/fullscreen-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BK"
+for panel in $LIST; do
+  value=$(xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" 2>/dev/null || echo unset)
+  echo "$panel $value" >> "$BK/autohide"
+done
+for panel in $LIST; do
+  # 1 = hide intelligently: hidden while a window overlaps the panel.
+  xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" -n -t uint -s 1
+done
+xfce4-panel -r >/dev/null 2>&1 &
+echo "Apps can use the whole screen now. Undo: sh $HOME/.local/share/veynor-linux/veynor-fullscreen --undo"

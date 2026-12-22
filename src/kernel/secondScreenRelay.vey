@@ -1,0 +1,88 @@
+import { NIGHT_BACKEND_URL } from './nightBackend'
+
+# Second Screen: the optional pairing relay. A short room code carries the two small connection messages so
+# nobody has to copy long codes. The relay never sees the screen, touches or keys (those go straight between
+# the devices), and the "do the numbers match" check still catches anything swapped on the way.
+# If the relay cannot be reached, the long copy-and-paste codes still work.
+export const RELAY_API = `${NIGHT_BACKEND_URL}/api/second-screen`
+export const ROOM_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+export const POLL_MS = 1500
+export const WAIT_MAX_MS = 10 * 60_000
+export const REQUEST_TIMEOUT_MS = 8_000
+export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>
+export type Result<T> = { ok: true; value: T } | { ok: false; message: string; code: string }
+
+# A typed room code: letters and digits only, any case, spaces or dashes ignored; null when it cannot be one.
+export fn normalizeRoomCode(text: string): string | null {
+  const clean = (text || '').toUpperCase().replace(/[\s-]+/g, '')
+  if clean.length != 6 { return null }
+  for ch in clean { if not ROOM_ALPHABET.includes(ch) { return null } }
+  return clean
+}
+export fn showRoomCode(code: string): string { return `${code.slice(0, 3)} ${code.slice(3)}` }
+
+const PROBLEMS: Record<string, string> = {
+  'not-found': 'That code was not found or has run out. Start again on the other device.',
+  taken: 'That code was already used. Start again on the other device.',
+  forbidden: 'You are not part of this pairing.',
+  'bad-message': 'The connection message was not understood. Try the long code instead.',
+  busy: 'The pairing service is busy. Try again in a minute, or use the long code.',
+  offline: 'Could not reach the pairing service. Check the internet, or use the long code instead.',
+}
+export fn relayProblem(code: string): string { return PROBLEMS[code] ?? 'The pairing service did not work. You can use the long code instead.' }
+
+# One small helper per request: JSON in, JSON out, a timeout, and a plain result instead of an exception.
+export fn createRelay(fetcher: Fetcher = (url, init) => fetch(url, init), base: string = RELAY_API) {
+  async fn call<T>(path: string, method: string, token: string | null, body?: unknown): Promise<Result<T>> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    try {
+      const response = await fetcher(base + path, {
+        method, signal: controller.signal, cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+      let data: any = null
+      try { data = await response.json() } catch { }
+      if response.ok and data and typeof data == 'object' { return { ok: true, value: data as T } }
+      const code = typeof data?.code == 'string' ? data.code : response.status == 429 ? 'busy' : 'unknown'
+      return { ok: false, code, message: relayProblem(code) }
+    } catch { return { ok: false, code: 'offline', message: relayProblem('offline') } }
+    finally { clearTimeout(timer) }
+  }
+  return {
+    create: (offer: string) => call<{ code: string; hostToken: string }>('/rooms', 'POST', null, { offer }),
+    join: (room: string) => call<{ code: string; offer: string; screenToken: string }>(`/rooms/${room}/join`, 'POST', null, {}),
+    answer: (room: string, token: string, answer: string) => call<{ ok: true }>(`/rooms/${room}/answer`, 'POST', token, { answer }),
+    poll: (room: string, token: string) => call<{ answer: string | null; joined: boolean }>(`/rooms/${room}/answer`, 'GET', token),
+    cancel: (room: string, token: string) => call<{ ok: true }>(`/rooms/${room}`, 'DELETE', token),
+  }
+}
+export type Relay = ReturnType<typeof createRelay>
+
+# The host waits for the other device's answer. Stops when it arrives, when the host cancels, when the room runs out,
+# or when the relay stops answering. `sleep` and `now` are passed in so tests do not wait for real time.
+export async fn waitForAnswer(relay: Relay, room: string, token: string, options: { cancelled: () => boolean; sleep?: (ms: number) => Promise<void>; now?: () => number; intervalMs?: number; maxMs?: number; onJoined?: () => void }): Promise<Result<string>> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const now = options.now ?? Date.now
+  const started = now()
+  const interval = options.intervalMs ?? POLL_MS
+  const max = options.maxMs ?? WAIT_MAX_MS
+  let failures = 0
+  let told = false
+  while true {
+    if options.cancelled() { return { ok: false, code: 'cancelled', message: 'Stopped.' } }
+    if now() - started >= max { return { ok: false, code: 'not-found', message: relayProblem('not-found') } }
+    const result = await relay.poll(room, token)
+    if result.ok {
+      failures = 0
+      if result.value.joined and not told { told = true; options.onJoined?.() }
+      if result.value.answer { return { ok: true, value: result.value.answer } }
+    } else {
+      if result.code != 'offline' and result.code != 'busy' { return result }   # a real answer from the relay that is a no
+      failures += 1
+      if failures >= 5 { return result }
+    }
+    await sleep(interval)
+  }
+}

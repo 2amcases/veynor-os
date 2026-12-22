@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# #68–#73: E-ink, bottleneck check, performance limits, home cloud sync and
+# ecosystem controls, exercised against the kernel with an in-memory storage
+# stub and Node's WebCrypto. No browser, no network.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() {
+      return values.size
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { commands, registerApps, system, TUNING_PROFILES } = await import('../src/kernel/system.vey')
+const { analyzeBottlenecks, applyFix } = await import('../src/kernel/bottleneck.vey')
+const { buildSnapshot, applySnapshot, sealSnapshot, openSnapshot, normalizeServerUrl, SYNCED_PREFS } = await import('../src/kernel/homeCloud.vey')
+const { createVault, openVault, closeVault, secureStorageFor, exportVaultData } = await import('../src/kernel/vault.vey')
+const { ecosystem, ecosystemControls, parseVeynorLink, normalizeOrigin, bridgeAllowed, handleBridgeMessage } = await import('../src/kernel/ecosystem.vey')
+const { describeAction } = await import('../src/kernel/automation.vey')
+type Sample = Parameters<typeof analyzeBottlenecks>[0]
+registerApps(['notes', 'files', 'settings', 'clock', 'todo', 'maps'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1), icon: '', tint: ['#000', '#000'], component: () => null })))
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+const healthy: Sample = {
+  fps: 60,
+  longFrames: 0,
+  cpuScore: 90,
+  cores: 8,
+  memoryGb: 16,
+  heapUsedMb: 120,
+  heapLimitMb: 4096,
+  storageUsed: 1e9,
+  storageQuota: 1e11,
+  veynorBytes: 50_000,
+  online: true,
+  effectiveType: '4g',
+  rttMs: 50,
+  saveData: false,
+  battery: { level: 0.8, charging: true },
+  openWindows: 2,
+  backgroundWindows: 1,
+  startupApps: 1,
+  lowPower: false,
+  reduceTransparency: false,
+  reduceMotion: false,
+  eink: false,
+  profile: 'balanced',
+  formFactor: 'desktop',
+}
+test('bottleneck check: a healthy device reports nothing, a struggling one ranks the worst first with fixes', () => {
+  assert.deepEqual(analyzeBottlenecks(healthy), [])
+  const stressed = analyzeBottlenecks({ ...healthy, fps: 22, backgroundWindows: 9, storageUsed: 9.5e10, cpuScore: 15, battery: { level: 0.1, charging: false }, startupApps: 5, effectiveType: '2g' })
+  assert.ok(stressed.length >= 6)
+  assert.equal(stressed[0].severity, 'high')
+  assert.ok(stressed.every((b, i) => i == 0 or ['high', 'medium', 'low'].indexOf(b.severity) >= ['high', 'medium', 'low'].indexOf(stressed[i - 1].severity)), 'sorted by severity')
+  assert.equal(stressed.find(b => b.id == 'fps')?.fix?.action, 'reduceTransparency')
+  assert.equal(stressed.find(b => b.id == 'cpu')?.fix?.action, 'profileBattery', 'on battery, a slow CPU suggests the Battery saver profile')
+  assert.equal(stressed.find(b => b.id == 'storage')?.severity, 'high')
+  assert.equal(analyzeBottlenecks({ ...healthy, fps: 22, reduceTransparency: true })[0].fix?.action, 'closeBackground', 'no blur to remove, so close apps instead')
+  assert.equal(analyzeBottlenecks({ ...healthy, fps: null, cpuScore: null, memoryGb: null, heapUsedMb: null, heapLimitMb: null, storageQuota: null, storageUsed: null }).length, 0, 'unknown measurements never produce findings')
+  assert.equal(analyzeBottlenecks({ ...healthy, profile: 'battery' })[0]?.id, 'profile', 'battery profile while plugged in on a desktop is pointed out')
+})
+test('bottleneck fixes go through the command bus', () => {
+  commands.unlock()
+  commands.setTuningProfile('performance')
+  commands.openApp('notes')
+  commands.openApp('clock')
+  commands.openApp('todo')
+  assert.equal(system.get().windows.length, 3)
+  applyFix('closeBackground')
+  assert.equal(system.get().windows.length, 1)
+  assert.equal(system.get().windows[0].appId, 'todo')
+  applyFix('reduceTransparency')
+  assert.equal(system.get().perf.reduceTransparency, true)
+  commands.setPerf({ reduceTransparency: false })
+  commands.closeAll()
+})
+test('performance limits: profiles set limits, the window cap closes the longest-minimized app first, and limits clamp', () => {
+  commands.unlock()
+  commands.setTuningProfile('battery')
+  assert.deepEqual({ ...system.get().tuning }, { profile: 'battery', ...TUNING_PROFILES.battery, onBattery: 'keep' })
+  assert.equal(JSON.parse(values.get('veynor:system.prefs:tuning')!).maxWindows, 3, 'persisted')
+  commands.openApp('notes')
+  commands.openApp('clock')
+  commands.openApp('todo')
+  const clockWin = system.get().windows.find(w => w.appId == 'clock')!
+  commands.minimize(clockWin.id)
+  commands.openApp('files')
+  const ids = system.get().windows.map(w => w.appId)
+  assert.equal(ids.length, 3, 'never more than the limit')
+  assert.ok(not ids.includes('clock'), 'the minimized app closed first')
+  assert.ok(ids.includes('files'))
+  commands.setTuning({ maxWindows: 1 })
+  assert.equal(system.get().tuning.profile, 'custom', 'editing a limit makes the profile custom')
+  assert.equal(system.get().windows.length, 1, 'lowering the cap applies at once')
+  assert.equal(system.get().windows[0].appId, 'files', 'the focused app survives')
+  commands.setTuning({ maxWindows: 999, suspendMinutes: -5, workerThreads: 2.6 })
+  assert.deepEqual([system.get().tuning.maxWindows, system.get().tuning.suspendMinutes, system.get().tuning.workerThreads], [32, 0, 3])
+  commands.setTuningProfile('performance')
+  assert.equal(system.get().tuning.maxWindows, 0)
+  commands.closeAll()
+})
+test('performance limits: minimized apps close after the suspend time, never the ones in use', () => {
+  commands.unlock()
+  commands.setTuning({ profile: 'custom', suspendMinutes: 10, maxWindows: 0 })
+  commands.openApp('notes')
+  commands.openApp('clock')
+  const notes = system.get().windows.find(w => w.appId == 'notes')!
+  const before = Date.now()
+  commands.minimize(notes.id)
+  assert.ok((system.get().windows.find(w => w.appId == 'notes')!.minimizedAt ?? 0) >= before)
+  assert.equal(commands.suspendIdleWindows(before + 9 * 60_000), 0, 'not yet')
+  assert.equal(commands.suspendIdleWindows(before + 11 * 60_000), 1)
+  assert.deepEqual(system.get().windows.map(w => w.appId), ['clock'])
+  commands.focus(system.get().windows[0].id)
+  assert.equal(commands.suspendIdleWindows(before + 60 * 60_000), 0, 'a focused app is never suspended')
+  commands.setTuning({ suspendMinutes: 0 })
+  commands.minimize(system.get().windows[0].id)
+  assert.equal(commands.suspendIdleWindows(before + 60 * 60_000), 0, 'off means never')
+  commands.closeAll()
+  commands.setTuningProfile('balanced')
+})
+test('e-ink mode is off by default, opt-in, persisted, and a routine can switch it', () => {
+  assert.equal(system.get().eink, false)
+  commands.setEink(true)
+  assert.equal(system.get().eink, true)
+  assert.equal(values.get('veynor:system.prefs:eink'), 'true')
+  assert.equal(describeAction({ type: 'eink', on: false }), 'Turn E-ink mode off')
+  assert.equal(describeAction({ type: 'profile', profile: 'battery' }), 'Use the Battery saver performance profile')
+  commands.setEink(false)
+  assert.equal(system.get().eink, false)
+})
+test('home cloud: snapshots carry the user-facing settings and app data, encrypted so the server cannot read them', async () => {
+  await createVault('2468')
+  assert.equal(await openVault('2468'), true)
+  commands.setEink(true)
+  commands.setWallpaper('tide')
+  commands.setTuning({ profile: 'custom', maxWindows: 2 })
+  secureStorageFor('notes').set('notes', [{ id: 'n1', title: 'Secret plan' }])
+  const snapshot = buildSnapshot('Test laptop', true)
+  assert.equal(snapshot.prefs.eink, true)
+  assert.equal(snapshot.prefs.wallpaper, 'tide')
+  assert.ok(not ('tuning' in snapshot.prefs), 'performance limits stay on the device')
+  assert.ok(not ('refreshRate' in snapshot.prefs))
+  assert.ok(SYNCED_PREFS.includes('eink'))
+  assert.deepEqual(snapshot.apps?.notes, { notes: [{ id: 'n1', title: 'Secret plan' }] })
+  assert.ok(not snapshot.apps?.['system.homecloud'], 'system namespaces are never exported')
+  const envelope = await sealSnapshot(snapshot, 'correct horse battery')
+  assert.ok(not JSON.stringify(envelope).includes('Secret plan'))
+  assert.ok(not JSON.stringify(envelope).includes('tide'))
+  assert.deepEqual(await openSnapshot(envelope, 'correct horse battery'), snapshot)
+  assert.equal(await openSnapshot(envelope, 'wrong passphrase'), null)
+  assert.equal(await openSnapshot({ ...envelope, ct: envelope.ct.slice(0, -4) + 'AAAA' }, 'correct horse battery'), null, 'tampering is detected')
+
+  # "Another device" pulls the snapshot: settings and app data arrive, device-only settings are untouched.
+  commands.setEink(false)
+  commands.setWallpaper('aurora')
+  secureStorageFor('notes').set('notes', [])
+  const applied = applySnapshot({ ...snapshot, prefs: { ...snapshot.prefs, tuning: { maxWindows: 9 }, refreshRate: 120 } }, { apps: true })
+  assert.equal(applied.prefs, Object.keys(snapshot.prefs).length, 'unknown keys are ignored')
+  assert.equal(applied.apps, 1)
+  assert.equal(system.get().eink, true, 'e-ink follows the user to the other device')
+  assert.equal(system.get().wallpaper, 'tide')
+  assert.equal(system.get().tuning.maxWindows, 2, 'device limits were not overwritten')
+  assert.equal(system.get().refreshRate, 'auto')
+  assert.deepEqual(secureStorageFor('notes').get('notes', []), [{ id: 'n1', title: 'Secret plan' }])
+  assert.equal(applySnapshot(snapshot, { apps: false }).apps, 0, 'settings-only sync leaves app data alone')
+  assert.equal(exportVaultData()?.notes.notes != undefined, true)
+  await closeVault()
+  assert.equal(exportVaultData(), null, 'nothing exportable while locked')
+  commands.setEink(false)
+  commands.setWallpaper('aurora')
+  commands.setTuningProfile('balanced')
+})
+test('home cloud: server addresses are normalized and validated', () => {
+  assert.equal(normalizeServerUrl(' https://veynor-home.local:8787/ '), 'https://veynor-home.local:8787')
+  assert.equal(normalizeServerUrl('http://192.168.1.20:8787/veynor/'), 'http://192.168.1.20:8787/veynor')
+  assert.equal(normalizeServerUrl(''), '')
+  assert.equal(normalizeServerUrl('ftp://home'), null)
+  assert.equal(normalizeServerUrl('not a url'), null)
+})
+test('ecosystem: Veynor links parse from every form and reject anything that is not an app id', () => {
+  assert.deepEqual(parseVeynorLink('web+veynor:open/notes/n1'), { appId: 'notes', targetId: 'n1' })
+  assert.deepEqual(parseVeynorLink('web+veynor://open/notes'), { appId: 'notes' })
+  assert.deepEqual(parseVeynorLink('veynor://Maps/place%2F42'), { appId: 'maps', targetId: 'place/42' })
+  assert.deepEqual(parseVeynorLink('https://os.example/?veynor=web%2Bveynor%3Aopen%2Ftodo%2Ft9'), { appId: 'todo', targetId: 't9' })
+  assert.deepEqual(parseVeynorLink('https://os.example/?veynor=notes'), { appId: 'notes' })
+  assert.equal(parseVeynorLink('https://os.example/'), null)
+  assert.equal(parseVeynorLink('web+veynor:open/<script>'), null)
+  assert.equal(parseVeynorLink('javascript:alert(1)'), null)
+  assert.equal(parseVeynorLink(''), null)
+})
+test('ecosystem: the bridge only answers trusted origins, never while locked, and only does what a tap could', () => {
+  const config = { handoff: false, presence: false, links: false, bridge: true, trustedOrigins: ['https://bettermade.app'] }
+  assert.equal(normalizeOrigin('bettermade.app/anything?x=1'), 'https://bettermade.app')
+  assert.equal(normalizeOrigin('HTTP://LocalHost:5173'), 'http://localhost:5173')
+  assert.equal(normalizeOrigin('file:///tmp'), null)
+  assert.equal(bridgeAllowed('https://bettermade.app', config), true)
+  assert.equal(bridgeAllowed('https://evil.example', config), false)
+  assert.equal(bridgeAllowed('https://bettermade.app', { ...config, bridge: false }), false)
+  assert.equal(handleBridgeMessage({ type: 'other' }, 'https://bettermade.app', config), null, 'not a Veynor message')
+  assert.equal(handleBridgeMessage('veynor:open', 'https://bettermade.app', config), null)
+  assert.deepEqual(handleBridgeMessage({ type: 'veynor:open', appId: 'notes' }, 'https://evil.example', config), { type: 'veynor:ack', ok: false, reason: 'origin not trusted' })
+  commands.lock()
+  assert.deepEqual(handleBridgeMessage({ type: 'veynor:open', appId: 'notes' }, 'https://bettermade.app', config), { type: 'veynor:ack', ok: false, reason: 'locked' })
+  commands.unlock()
+  assert.deepEqual(handleBridgeMessage({ type: 'veynor:open', appId: 'notes', targetId: 'n1' }, 'https://bettermade.app', config), { type: 'veynor:ack', ok: true, reason: undefined })
+  assert.equal(system.get().windows[0]?.target?.id, 'n1')
+  assert.deepEqual(handleBridgeMessage({ type: 'veynor:open', appId: 'nope' }, 'https://bettermade.app', config), { type: 'veynor:ack', ok: false, reason: 'no such app' })
+  const pong = handleBridgeMessage({ type: 'veynor:ping' }, 'https://bettermade.app', config)
+  assert.equal(pong?.type, 'veynor:pong')
+  assert.deepEqual(handleBridgeMessage({ type: 'veynor:close', appId: 'notes' }, 'https://bettermade.app', config), { type: 'veynor:ack', ok: true })
+  assert.equal(system.get().windows.length, 0)
+  assert.equal(handleBridgeMessage({ type: 'veynor:lock' }, 'https://bettermade.app', config)?.type, 'veynor:ack')
+  assert.equal(system.get().locked, false, 'unknown messages do nothing')
+})
+test('ecosystem: controls are off by default, trusted origins validate, and the config syncs as one preference', () => {
+  assert.deepEqual(ecosystem.get().config, { handoff: false, presence: false, links: false, bridge: false, trustedOrigins: [] })
+  assert.equal(ecosystemControls.addTrustedOrigin('nonsense://'), false)
+  assert.equal(ecosystemControls.addTrustedOrigin('carspotz.app'), true)
+  assert.equal(ecosystemControls.addTrustedOrigin('https://carspotz.app/'), true, 'duplicates collapse')
+  ecosystemControls.set({ links: true })
+  const saved = JSON.parse(values.get('veynor:system.prefs:ecosystem')!)
+  assert.deepEqual(saved.trustedOrigins, ['https://carspotz.app'])
+  assert.equal(saved.links, true)
+  applySnapshot({ v: 1, device: 'other', at: 1, prefs: { ecosystem: { bridge: true, trustedOrigins: ['https://bettermade.app', 'not a url', 42] } }, apps: null }, { apps: false })
+  assert.deepEqual(ecosystem.get().config, { handoff: false, presence: false, links: false, bridge: true, trustedOrigins: ['https://bettermade.app'] }, 'a synced config replaces the local one and is validated')
+  ecosystemControls.removeTrustedOrigin('https://bettermade.app')
+  assert.deepEqual(ecosystem.get().config.trustedOrigins, [])
+})

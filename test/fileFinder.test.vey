@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { fileExtension, fileKind, findFiles, formatFileSize, isScreenshot, parseFinderQuery, type FileFacts } from '../src/kernel/fileFinder.vey'
+import { buildSearchCatalog } from '../src/kernel/searchCatalog.vey'
+import { searchDocuments } from '../src/kernel/search.vey'
+const MB = 1024 ** 2
+const day = (month: number, date: number, hour = 12) => new Date(2026, month - 1, date, hour).getTime()
+const now = day(10, 7)
+const files: FileFacts[] = [{ id: 'photo', name: 'Café trip.JPG', type: '', size: 2 * MB, modified: day(10, 6), path: 'Holiday/Café trip.JPG' }, { id: 'video', name: 'Trip.mp4', type: 'video/mp4', size: 25 * MB, modified: day(9, 30), path: 'Holiday/Trip.mp4' }, { id: 'short', name: 'Short.WEBM', type: '', size: 10 * MB, modified: day(10, 6) }, { id: 'pdf', name: 'Budget2026.pdf', type: 'application/pdf', size: 200 * 1024, modified: day(10, 7), path: 'Finance/Budget2026.pdf' }, { id: 'screen', name: 'Screen Shot 2026-10-07.png', type: 'image/png', size: MB, modified: day(10, 7) }, { id: 'audio', name: 'Interview.wav', type: 'audio/wav', size: 20 * MB, modified: day(9, 12) }, { id: 'archive', name: 'Backup.zip', type: '', size: 200 * MB, modified: day(9, 1) }, { id: 'literal', name: 'videos.mp4', type: '', size: 1024, modified: day(10, 7) }]
+const find = (query: string) => findFiles(files, parseFinderQuery(query, now)).map(file => file.id)
+test('kinds use MIME metadata and fall back to common filename extensions', () => {
+  assert.equal(fileKind({ name: 'no-extension', type: 'image/heic' }), 'photo')
+  assert.equal(fileKind({ name: 'IMG.HEIC', type: '' }), 'photo')
+  assert.equal(fileKind({ name: 'clip.MKV', type: 'application/octet-stream' }), 'video')
+  assert.equal(fileKind({ name: 'clip.mp4', type: 'image/png' }), 'photo')
+  assert.equal(fileKind({ name: 'archive', type: 'application/x-zip-compressed' }), 'archive')
+  assert.equal(fileKind({ name: 'budget', type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'document')
+  assert.equal(fileKind({ name: 'unknown.blob', type: '' }), 'other')
+  assert.equal(fileExtension('photos/IMG.JPEG'), 'jpg')
+  assert.equal(fileExtension('.hidden'), '')
+})
+test('plain language combines type, calendar period and size', () => {
+  assert.deepEqual(find('videos from last week over 20 MB'), ['video'])
+  assert.deepEqual(find('photos screenshots today under 2 MB'), ['screen'])
+  assert.deepEqual(find('PDFs this month'), ['pdf'])
+})
+test('filename tokens are not mistaken for natural-language filters', () => {
+  assert.equal(find('videos.mp4')[0], 'literal')
+  assert.equal(parseFinderQuery('today.txt', now).text, 'today.txt')
+  assert.equal(parseFinderQuery('photos/IMG.JPG', now).kinds.length, 0)
+  assert.equal(parseFinderQuery('"videos"', now).kinds.length, 0)
+})
+test('name and folder matching is accent insensitive and typo tolerant', () => {
+  assert.deepEqual(find('cafe photos'), ['photo'])
+  assert.deepEqual(find('finance budget'), ['pdf'])
+  assert.deepEqual(find('shrot videos'), ['short'])
+})
+test('explicit filters combine with names and extension lists', () => {
+  assert.deepEqual(find('type:video Trip ext:mp4 after:2026-09-01 before:2026-10-01'), ['video'])
+  assert.deepEqual(find('ext:jpeg,png').sort(), ['photo', 'screen'])
+  assert.deepEqual(find('type:pdf'), ['pdf'])
+  assert.deepEqual(find('archives over 100 MB'), ['archive'])
+})
+test('size limits are strict and support fractional units', () => {
+  const exact: FileFacts[] = [10 * MB - 1, 10 * MB, 10 * MB + 1].map((size, index) => ({ id: String(index), name: 'clip.mp4', type: '', size, modified: now }))
+  assert.deepEqual(findFiles(exact, parseFinderQuery('over 10 MB', now)).map(file => file.id), ['2'])
+  assert.deepEqual(findFiles(exact, parseFinderQuery('under 10 MB', now)).map(file => file.id), ['0'])
+  assert.deepEqual(find('larger:10mb smaller:0.1gb videos'), ['video'])
+  assert.deepEqual(find('photos over 1.5 MB'), ['photo'])
+})
+test('after is inclusive and before excludes the entire specified day', () => {
+  const boundary: FileFacts[] = [{ id: 'before', name: 'a.txt', type: '', size: 0, modified: day(10, 1, 0) - 1 }, { id: 'at', name: 'b.txt', type: '', size: 0, modified: day(10, 1, 0) }, { id: 'end', name: 'c.txt', type: '', size: 0, modified: day(10, 2, 0) }]
+  assert.deepEqual(findFiles(boundary, parseFinderQuery('after:2026-10-01 before:2026-10-02', now)).map(file => file.id), ['at'])
+})
+test('relative periods use local calendar boundaries, including year changes', () => {
+  const previousWeek = parseFinderQuery('last week', now)
+  assert.equal(previousWeek.after, day(9, 28, 0))
+  assert.equal(previousWeek.before, day(10, 5, 0))
+  const previousMonth = parseFinderQuery('last month', day(1, 3))
+  assert.equal(previousMonth.after, new Date(2025, 11, 1).getTime())
+  assert.equal(previousMonth.before, new Date(2026, 0, 1).getTime())
+  assert.equal(parseFinderQuery('past 7 days', now).after, day(10, 1, 0))
+  assert.equal(parseFinderQuery('yesterday', now).before, day(10, 7, 0))
+})
+test('invalid dates, unknown types and conflicting ranges explain the problem', () => {
+  for query in ['after:2026-02-30', 'before:not-a-date', 'type:spaceship', 'past 0 days', 'after:2026-10-01 before:2026-09-01', 'over 10 MB under 1 MB'] {
+    const parsed = parseFinderQuery(query, now)
+    assert.ok(parsed.errors.length, query)
+    assert.deepEqual(findFiles(files, parsed), [])
+  }
+})
+test('category and size controls intersect query filters without overriding them', () => {
+  assert.deepEqual(findFiles(files, parseFinderQuery('videos', now), { kind: 'photo' }), [])
+  assert.deepEqual(findFiles(files, parseFinderQuery('videos', now), { minBytes: 20 * MB }).map(file => file.id), ['video'])
+})
+test('sorts are deterministic and leave source data intact', () => {
+  const before = JSON.stringify(files)
+  const query = parseFinderQuery('', now)
+  assert.equal(findFiles(files, query, { sort: 'largest' })[0].id, 'archive')
+  assert.equal(findFiles(files, query, { sort: 'oldest' })[0].id, 'archive')
+  assert.equal(findFiles(files, query, { sort: 'name' })[0].id, 'archive')
+  assert.deepEqual(findFiles(files, query), findFiles(files, query))
+  assert.equal(JSON.stringify(files), before)
+})
+test('screenshot detection is filename based and file sizes are readable', () => {
+  assert.ok(isScreenshot('Screen_Shot_2026.PNG'))
+  assert.ok(isScreenshot('Screenshot-101.jpg'))
+  assert.equal(isScreenshot('holiday.jpg'), false)
+  assert.equal(formatFileSize(0), '0 B')
+  assert.equal(formatFileSize(MB), '1.0 MB')
+  assert.equal(formatFileSize(1024 * MB), '1.0 GB')
+})
+test('Smart Search opens matching media in Finder and retains lock privacy', () => {
+  const apps = [{ id: 'finder', name: 'Finder', icon: '⌕' }]
+  const catalog = buildSearchCatalog({ unlocked: true, apps, files })
+  const result = searchDocuments(catalog, 'photos cafe', 'files')[0]
+  assert.equal(result.targetId, 'photo')
+  assert.equal(result.appId, 'finder')
+  assert.equal(searchDocuments(catalog, 'finance budget', 'files')[0].targetId, 'pdf')
+  assert.deepEqual(buildSearchCatalog({ unlocked: false, apps, files }), [])
+})
+test('search handles zero-byte files, missing MIME and large collections', () => {
+  const collection = Array.from({ length: 2000 }, (_, index) => ({ id: String(index), name: 'Photo-' + index + '.png', type: '', size: 0, modified: now }))
+  assert.equal(findFiles(collection, parseFinderQuery('photos', now)).length, 2000)
+  assert.equal(findFiles(collection, parseFinderQuery('Photo-1999.png', now))[0].id, '1999')
+  assert.doesNotThrow(() => parseFinderQuery('[.*+?]'.repeat(1000), now))
+})

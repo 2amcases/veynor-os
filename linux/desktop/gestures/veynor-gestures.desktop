@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Gesture Control
+Comment=Use hand gestures to move the Veynor desktop pointer
+Exec=/usr/lib/veynor-gestures/desktop-gestures.py
+TryExec=/usr/lib/veynor-gestures/desktop-gestures.py
+Icon=input-mouse
+Terminal=false
+Categories=Utility;Accessibility;
+StartupWMClass=VeynorGestures

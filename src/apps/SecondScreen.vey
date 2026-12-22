@@ -1,0 +1,149 @@
+import { useEffect, useRef, useState } from 'react'
+import { canShare, hostAccept, hostApproveAndShare, hostStart, hostStartViaRelay, screenJoin, screenJoinViaRelay, secondScreen, sendInput, stop, supported } from '../kernel/secondScreenLink'
+import { normalizeRoomCode, showRoomCode } from '../kernel/secondScreenRelay'
+import { stateText, toNormalized, type InputMessage } from '../kernel/secondScreen'
+import { AppPage, Section } from './ui'
+import type { AppProps } from '../kernel/system'
+
+# Second Screen: use another Veynor laptop or tablet as a second screen for this one. See SECOND_SCREEN.md.
+# This app is the screens and buttons; the connection is in kernel/secondScreenLink.vey and every rule is in kernel/secondScreen.vey.
+const kindOf = (type: string): 'touch' | 'mouse' | 'pen' => type == 'touch' ? 'touch' : type == 'pen' ? 'pen' : 'mouse'
+
+fn CopyBox({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false)
+  return <div className="stack gap">
+    <label className="muted small" htmlFor="ss-code-out">{label}</label>
+    <textarea id="ss-code-out" className="field" readOnly rows={4} value={value} onFocus={e => e.currentTarget.select()} style={{ fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12 }} />
+    <button className="btn ghost" onClick={async () => { try { await navigator.clipboard.writeText(value); setCopied(true); setTimeout(() => setCopied(false), 1500) } catch { setCopied(false) } }}>{copied ? 'Copied ✓' : 'Copy code'}</button>
+  </div>
+}
+
+fn Numbers({ value }: { value: string }) {
+  return <div role="status" aria-label={`Check number ${value}`} style={{ fontSize: 40, fontWeight: 700, letterSpacing: 4, textAlign: 'center', padding: '12px 0', fontVariantNumeric: 'tabular-nums' }}>{value}</div>
+}
+
+# The picture from the host, with touch and keyboard sent back. Touches on the black bars are ignored.
+fn Viewer({ onStop }: { onStop: () => void }) {
+  const s = secondScreen.use(x => x)
+  const boxRef = useRef<HTMLDivElement | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const typeRef = useRef<HTMLInputElement | null>(null)
+  const [typing, setTyping] = useState(false)
+  useEffect(() => { if videoRef.current and s.stream { videoRef.current.srcObject = s.stream } }, [s.stream])
+  const place = (event: React.PointerEvent): { x: number; y: number } | null => {
+    const box = boxRef.current?.getBoundingClientRect()
+    const video = videoRef.current
+    if not box or not video or not video.videoWidth { return null }
+    return toNormalized(event.clientX - box.left, event.clientY - box.top, { width: box.width, height: box.height }, { width: video.videoWidth, height: video.videoHeight })
+  }
+  const pointer = (a: 'down' | 'move' | 'up' | 'cancel') => (event: React.PointerEvent) => {
+    event.preventDefault()
+    const at = place(event)
+    if a == 'down' { try { (event.currentTarget as Element).setPointerCapture?.(event.pointerId) } catch { } }
+    if not at { return }
+    if a == 'move' and event.buttons == 0 and event.pointerType == 'mouse' { return }
+    const message: InputMessage = { t: 'ptr', a, x: at.x, y: at.y, id: Math.min(20, Math.max(0, event.pointerId % 21)), kind: kindOf(event.pointerType) }
+    sendInput(message)
+  }
+  const key = (a: 'down' | 'up') => (event: React.KeyboardEvent) => {
+    if event.key == 'Escape' and event.shiftKey { return }
+    event.preventDefault()
+    sendInput({ t: 'key', a, key: event.key, mods: { shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey } })
+  }
+  const wheel = (event: React.WheelEvent) => {
+    const box = boxRef.current?.getBoundingClientRect(), video = videoRef.current
+    if not box or not video?.videoWidth { return }
+    const at = toNormalized(event.clientX - box.left, event.clientY - box.top, { width: box.width, height: box.height }, { width: video.videoWidth, height: video.videoHeight })
+    if at { sendInput({ t: 'wheel', x: at.x, y: at.y, dx: Math.max(-5000, Math.min(5000, event.deltaX)), dy: Math.max(-5000, Math.min(5000, event.deltaY)) }) }
+  }
+  return <div className="stack gap">
+    <div ref={boxRef} tabIndex={0} role="application" aria-label="The other device's screen. Touch and keyboard control it." onKeyDown={key('down')} onKeyUp={key('up')} onWheel={wheel}
+      onPointerDown={pointer('down')} onPointerMove={pointer('move')} onPointerUp={pointer('up')} onPointerCancel={pointer('cancel')}
+      style={{ background: '#000', borderRadius: 12, overflow: 'hidden', aspectRatio: s.picture ? `${s.picture.width} / ${s.picture.height}` : '16 / 10', width: '100%', touchAction: 'none', outline: 'none' }}>
+      <video ref={videoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', pointerEvents: 'none' }} />
+    </div>
+    <div className="row gap" style={{ flexWrap: 'wrap' }}>
+      <button className="btn ghost" onClick={() => boxRef.current?.requestFullscreen?.()}>Full screen</button>
+      <button className="btn ghost" onClick={() => { setTyping(t => !t); setTimeout(() => typeRef.current?.focus(), 0) }} aria-pressed={typing}>Keyboard</button>
+      <button className="btn" onClick={onStop}>Stop</button>
+    </div>
+    {typing and <input ref={typeRef} className="field" aria-label="Type here to type on the other device" placeholder="Type here. It appears on the other device."
+      onChange={e => { const text = e.target.value; if text { sendInput({ t: 'text', s: text.slice(0, 200) }); e.target.value = '' } }}
+      onKeyDown={e => { if ['Backspace', 'Enter', 'ArrowLeft', 'ArrowRight'].includes(e.key) { e.preventDefault(); sendInput({ t: 'key', a: 'down', key: e.key, mods: { shift: false, ctrl: false, alt: false, meta: false } }) } }} />}
+    <p className="muted small">Tap and drag to use the other device. Shift+Esc leaves the keyboard capture.</p>
+  </div>
+}
+
+export default fn SecondScreen(_props: AppProps) {
+  const s = secondScreen.use(x => x)
+  const [mode, setMode] = useState<'host' | 'screen' | null>(null)
+  const [codeOut, setCodeOut] = useState('')
+  const [codeIn, setCodeIn] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [viaRelay, setViaRelay] = useState(false)
+  const reset = () => { stop(); setMode(null); setCodeOut(''); setCodeIn(''); setViaRelay(false) }
+  const status = s.role ? stateText(s.role, s.state) : ''
+
+  if not supported() { return <AppPage title="Second Screen"><p>This browser cannot make a direct connection between two devices, so Second Screen is not available here.</p></AppPage> }
+  if mode == null {
+    return <AppPage title="Second Screen">
+      <p>Use another Veynor laptop or tablet as a second screen for this one. Both devices must be on the same Wi-Fi. Nothing goes through the internet.</p>
+      <Section label="What do you want this device to do?">
+        <div className="stack gap">
+          <button className="btn" onClick={() => setMode('host')} disabled={not canShare()}>Share this screen</button>
+          {not canShare() and <p className="muted small">This browser cannot share a screen.</p>}
+          <button className="btn ghost" onClick={() => setMode('screen')}>Be the second screen</button>
+        </div>
+      </Section>
+      <p className="muted small">Cables (USB-C) come later and need the real Veynor hardware. This version works over Wi-Fi.</p>
+    </AppPage>
+  }
+
+  if mode == 'host' {
+    return <AppPage title="Share this screen" actions={<button className="btn ghost" onClick={reset}>Back</button>}>
+      {status and <p role="status" aria-live="polite"><strong>{status}</strong></p>}
+      {s.error and <p role="alert" className="muted" style={{ color: '#ef4444' }}>{s.error}</p>}
+      {(s.state == 'idle' or s.state == 'failed' or s.state == 'ended') and <Section label="Step 1">
+        <div className="stack gap">
+          <button className="btn" disabled={busy} onClick={async () => { setBusy(true); const made = await hostStartViaRelay(); setBusy(false); if made { setCodeOut(made.manual) } }}>{busy ? 'Making code…' : 'Make a short code'}</button>
+          <button className="btn ghost" disabled={busy} onClick={async () => { setBusy(true); const code = await hostStart(); setBusy(false); if code { setCodeOut(code) } }}>No internet? Make a long code to copy</button>
+        </div>
+      </Section>}
+      {s.state == 'waiting' and s.room and <Section label="Step 2: on the other device">
+        <div role="status" aria-label={`Short code ${showRoomCode(s.room)}`} style={{ fontSize: 44, fontWeight: 700, letterSpacing: 6, textAlign: 'center', padding: '10px 0', fontVariantNumeric: 'tabular-nums' }}>{showRoomCode(s.room)}</div>
+        <p>Open Second Screen on the other device, choose <strong>Be the second screen</strong>, and type this code. It works for 10 minutes. This device connects by itself.</p>
+        <p className="muted small">The code only helps the two devices find each other. The picture goes straight between them, on the same Wi-Fi.</p>
+      </Section>}
+      {s.state == 'waiting' and codeOut and <>
+        <Section label={s.room ? 'Or copy and paste instead' : 'Step 2: on the other device'}><p>{s.room ? 'If the short code does not work, paste this long code on the other device.' : <>Open Second Screen, choose <strong>Be the second screen</strong>, and paste this code.</>}</p><CopyBox label="Your pairing code" value={codeOut} /></Section>
+        <Section label={s.room ? 'Then paste its answer here' : 'Step 3: paste its answer here'}>
+          <textarea className="field" rows={3} aria-label="Answer code from the other device" value={codeIn} onChange={e => setCodeIn(e.target.value)} placeholder="Paste the answer code" />
+          <button className="btn" disabled={busy or not codeIn.trim()} onClick={async () => { setBusy(true); await hostAccept(codeIn); setBusy(false) }}>Connect</button>
+        </Section></>}
+      {s.state == 'verify' and s.verify and <Section label="Do the numbers match?">
+        <Numbers value={s.verify} />
+        <p>The other device should show the same six numbers. If they match, no one is in the middle.</p>
+        <div className="row gap"><button className="btn" onClick={() => void hostApproveAndShare()}>They match. Share my screen</button><button className="btn ghost" onClick={reset}>They don't match</button></div>
+      </Section>}
+      {s.state == 'sharing' and <Section label="Sharing"><p>The other device can see this screen and can tap, type and scroll in Veynor OS here. Stop any time.</p><button className="btn" onClick={reset}>Stop sharing</button></Section>}
+    </AppPage>
+  }
+
+  return <AppPage title="Be the second screen" actions={s.state != 'sharing' ? <button className="btn ghost" onClick={reset}>Back</button> : undefined}>
+    {status and <p role="status" aria-live="polite"><strong>{status}</strong></p>}
+    {s.error and <p role="alert" style={{ color: '#ef4444' }}>{s.error}</p>}
+    {(s.state == 'idle' or s.state == 'failed' or s.state == 'ended') and <Section label="Step 1: type the host's code">
+      <textarea className="field" rows={normalizeRoomCode(codeIn) ? 1 : 4} aria-label="Pairing code from the host" value={codeIn} onChange={e => setCodeIn(e.target.value)} placeholder="Type the short code (like K7M 2QX), or paste the long code" />
+      <button className="btn" disabled={busy or not codeIn.trim()} onClick={async () => {
+        setBusy(true)
+        if normalizeRoomCode(codeIn) { const ok = await screenJoinViaRelay(codeIn); setViaRelay(ok); setCodeOut('') }
+        else { setViaRelay(false); const answer = await screenJoin(codeIn); if answer { setCodeOut(answer) } }
+        setBusy(false)
+      }}>{busy ? 'Connecting…' : normalizeRoomCode(codeIn) ? 'Connect' : 'Make my answer'}</button>
+    </Section>}
+    {viaRelay and (s.state == 'waiting' or s.state == 'verify') and <p className="muted">The answer was sent by the short code. Nothing to copy. Wait for the host.</p>}
+    {not viaRelay and (s.state == 'waiting' or s.state == 'verify') and codeOut and <Section label="Step 2: send this answer back"><p>Copy this code to the host device and paste it into its Step 3.</p><CopyBox label="Your answer code" value={codeOut} /></Section>}
+    {s.state == 'verify' and s.verify and <Section label="Do the numbers match?"><Numbers value={s.verify} /><p>The host should show the same six numbers. Wait for the host to approve; the screen will appear here.</p></Section>}
+    {s.state == 'sharing' and <Viewer onStop={reset} />}
+  </AppPage>
+}

@@ -1,0 +1,6 @@
+export fn minutesToSeconds(minutes: number): number {
+  if not Number.isFinite(minutes) or minutes < 0 {
+    throw new RangeError("Use a finite, nonnegative duration")
+  }
+  return minutes * 60
+}

@@ -1,0 +1,65 @@
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import type { AppTarget } from '../kernel/system'
+import { Icon } from '../shell/icons'
+export const WorkspaceContext = createContext<{ title: string; navigation: ReactNode } | null>(null)
+# The large title collapses to a compact bar once the content scrolls, so a
+# phone keeps its room without losing the app name.
+export const titleCollapsed = (scrollTop: number) => scrollTop > 8
+export fn AppPage({ title, children, actions, reveal }: { title: string; children: ReactNode; actions?: ReactNode; reveal?: AppTarget }) {
+  const body = useRef<HTMLDivElement>(null)
+  const workspace = useContext(WorkspaceContext)
+  const [scrolled, setScrolled] = useState(false)
+  useEffect(() => {
+    if not reveal {
+      return
+    }
+    const element = [...(body.current?.querySelectorAll<HTMLElement>('[data-search-id]') ?? [])].find(item => item.dataset.searchId == reveal.id)
+    if not element {
+      return
+    }
+    element.scrollIntoView({ block: 'center' })
+    element.focus({ preventScroll: true })
+    element.classList.add('search-revealed')
+    const timer = setTimeout(() => element.classList.remove('search-revealed'), 2000)
+    return () => {
+      clearTimeout(timer)
+      element.classList.remove('search-revealed')
+    }
+  }, [reveal])
+  return (<div className="app-page">
+    <header className={`app-header${scrolled ? ' collapsed' : ''}`}>
+      <div><h1>{workspace?.title ?? title}</h1>{workspace and title != workspace.title and <p className="workspace-subtitle">{title}</p>}</div>
+      {actions and <div className="app-actions">{actions}</div>}
+    </header>
+    {workspace?.navigation}
+    <div className="app-body" ref={body} onScroll={e => setScrolled(titleCollapsed(e.currentTarget.scrollTop))}>{children}</div>
+  </div>)
+}
+export fn Section({ label, children }: { label: string; children: ReactNode }) {
+  return (<section className="section" data-search-id={label} tabIndex={-1}>
+    <div className="section-label">{label}</div>
+    <div className="glass-card">{children}</div>
+  </section>)
+}
+
+# What a screen says when it has nothing to show yet: an icon, a short title and
+# one line on what to do next. Used instead of a bare "No items" line.
+export fn EmptyState({ icon, title, children }: { icon: string; title: string; children?: ReactNode }) {
+  return (<div className="empty-state" role="status">
+    <span className="empty-icon"><Icon name={icon} size={30} weight={1.5} /></span>
+    <strong>{title}</strong>
+    {children and <p>{children}</p>}
+  </div>)
+}
+
+# Inline feedback for the four states every flow needs: loading, empty, error
+# and offline. Errors and offline are announced; loading/empty stay polite.
+export type NoticeKind = 'loading' | 'empty' | 'error' | 'offline'
+const NOTICE_ICON: Record<NoticeKind, string> = { loading: 'reload', empty: 'info', error: 'close', offline: 'signal' }
+export fn StatusNotice({ kind, children, action }: { kind: NoticeKind; children: ReactNode; action?: ReactNode }) {
+  return (<div className={`status-notice ${kind}`} role={kind == 'error' or kind == 'offline' ? 'alert' : 'status'} aria-live={kind == 'error' ? 'assertive' : 'polite'}>
+    <Icon name={NOTICE_ICON[kind]} size={18} weight={2} />
+    <span>{children}</span>
+    {action}
+  </div>)
+}

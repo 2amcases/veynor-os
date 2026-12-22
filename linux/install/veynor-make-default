@@ -1,0 +1,78 @@
+#!/bin/bash
+# Make Veynor (the Xfce session) the desktop you get at login, or put the old one back.
+#   veynor-make-default          only after veynor-selftest passed (in the last 24 h, this version)
+#                                and you have logged into Veynor once and it worked
+#   veynor-make-default --undo   the way back: restores your previous login desktop. Works from a
+#                                text console (Ctrl+Alt+F3, log in, then: sh ~/veynor-rescue.sh)
+# Only your own login choice changes (AccountsService and ~/.dmrc). The other desktops stay installed.
+set -euo pipefail
+LIN="$HOME/.local/share/veynor-linux"
+U="$HOME/.local/share/universal-veynor"
+ACC="${VEYNOR_ACCOUNTS:-/var/lib/AccountsService/users}/$USER"
+BKROOT="$HOME/veynor-backups"
+SUDO=${VEYNOR_SUDO:-sudo}
+now=$(date +%s)
+
+if [ "${1:-}" = --undo ]; then
+  LAST=$(ls -d "$BKROOT"/default-session-* 2>/dev/null | grep -v "\.undone$" | sort | tail -1 || true)
+  [ -n "$LAST" ] || { echo "Veynor was never made the default here; nothing to undo."; exit 0; }
+  if [ -f "$LAST/accounts" ]; then $SUDO install -m 600 "$LAST/accounts" "$ACC"
+  elif [ -f "$LAST/no-accounts" ]; then $SUDO rm -f "$ACC"; fi   # only a file we created ourselves
+  if [ -f "$LAST/dmrc" ]; then cp "$LAST/dmrc" "$HOME/.dmrc"
+  elif [ -f "$LAST/no-dmrc" ]; then rm -f "$HOME/.dmrc"; fi
+  mv "$LAST" "$LAST.undone"
+  echo "Your previous login desktop is back. Log out (or reboot) to use it. Veynor stays installed."
+  exit 0
+fi
+[ -z "${1:-}" ] || { echo "Usage: veynor-make-default [--undo]"; exit 2; }
+
+# Gate 1: a passing self-test, recent, for the installed version.
+VER=$(basename "$(readlink "$U/current" 2>/dev/null || echo none)")
+read -r state when tested < "$LIN/selftest-result" 2>/dev/null || state=none
+if [ "$state" != PASS ] || [ $((now - ${when:-0})) -gt 86400 ] || [ "${tested:-}" != "$VER" ]; then
+  echo "Not yet: run veynor-selftest first (it must pass, for this version, within the last day)."
+  exit 1
+fi
+# Gate 2: you have really used it once (the first Veynor login finished its setup).
+[ -f "$LIN/first-login-done" ] || {
+  echo "Not yet: log into Veynor once first (pick \"Xfce Session\" on the login screen),"
+  echo "check that the dock, Settings and Wi-Fi work, then run this again from Veynor's terminal."
+  exit 1; }
+
+echo "This makes Veynor the desktop you get when you log in."
+echo "Way back at any time: veynor-make-default --undo   (from a text console: sh ~/veynor-rescue.sh)"
+a=${VEYNOR_ANSWER:-}   # tests only
+[ -n "$a" ] || read -r -p "Make Veynor your main desktop? [y/N] " a </dev/tty || a=n
+[[ "$a" =~ ^[Yy] ]] || { echo "Nothing changed."; exit 0; }
+
+BK="$BKROOT/default-session-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BK"
+# The folder is readable by root only, so look with sudo (a plain test would miss the file and
+# the old settings would be lost).
+if $SUDO test -f "$ACC"; then $SUDO cat "$ACC" > "$BK/accounts"; else touch "$BK/no-accounts"; fi
+[ -f "$BK/no-accounts" ] || [ -s "$BK/accounts" ] || { echo "Could not read your login settings; nothing changed."; exit 1; }
+if [ -f "$HOME/.dmrc" ]; then cp "$HOME/.dmrc" "$BK/dmrc"; else touch "$BK/no-dmrc"; fi
+python3 - "$BK/accounts" "$BK/new-accounts" <<'PY'
+import sys, os
+src, out = sys.argv[1:]
+lines = open(src).read().splitlines() if os.path.exists(src) else []
+if not any(l.strip() == '[User]' for l in lines):
+    lines = ['[User]'] + lines
+res, done = [], set()
+for l in lines:
+    k = l.split('=', 1)[0].strip()
+    if k in ('Session', 'XSession'):
+        res.append(f'{k}=xfce'); done.add(k)
+    else:
+        res.append(l)
+i = res.index('[User]') + 1
+for k in ('Session', 'XSession'):
+    if k not in done:
+        res.insert(i, f'{k}=xfce')
+open(out, 'w').write('\n'.join(res) + '\n')
+PY
+$SUDO install -m 600 "$BK/new-accounts" "$ACC"
+printf '[Desktop]\nSession=xfce\n' > "$HOME/.dmrc"
+chmod 644 "$HOME/.dmrc"
+echo "Done. Veynor is your main desktop from the next login."
+echo "Way back: veynor-make-default --undo  (or from a text console: sh ~/veynor-rescue.sh)"

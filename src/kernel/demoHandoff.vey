@@ -1,0 +1,34 @@
+import { NIGHT_BACKEND_URL } from './nightBackend'
+import { isLocalBuild, setDemoMadi } from './deviceIdentity'
+import { setDeveloperMode } from './devLink'
+import { commands } from './system'
+
+# Demo device. When the IDE opens this tab for a quick demo, it hands over a code it just made. The handoff only works when this tab
+# was opened BY the IDE (window.opener) and the message comes from the IDE's own address, so no other page can plant a code. The code
+# is kept in this tab only. Developer mode then turns on by itself; every program still asks before it runs.
+export const IDE_ORIGINS = [new URL(NIGHT_BACKEND_URL).origin, 'https://probro.cc', 'https://www.probro.cc']
+/** The addresses the IDE is served from. A copy of the OS running on localhost also trusts an IDE on localhost, for development. */
+export fn isIdeOrigin(origin: string, localBuild: boolean, allowed: string[] = IDE_ORIGINS): boolean {
+  if allowed.includes(origin) { return true }
+  return localBuild and /^http:\/\/(localhost|127\.0\.0\.1):\d{2,5}$/.test(origin)
+}
+/** Whether a message is the IDE handing this tab a demo code. */
+export fn isDemoHandoff(event: { source: unknown; origin: string; data: unknown }, opener: unknown, allowed: string[] = IDE_ORIGINS, localBuild = false): boolean {
+  if not opener or event.source != opener or not isIdeOrigin(event.origin, localBuild, allowed) { return false }
+  const data = event.data as { type?: unknown } | null
+  return Boolean(data) and typeof data == 'object' and data!.type == 'veynor-demo-code'
+}
+export fn startDemoHandoff() {
+  let opener: Window | null = null
+  try { opener = window.opener } catch {}
+  if not opener { return }
+  window.addEventListener('message', event => {
+    let local = false
+    try { local = isLocalBuild(window.location.hostname) } catch {}
+    if not isDemoHandoff(event, opener, IDE_ORIGINS, local) { return }
+    if not setDemoMadi((event.data as { code?: unknown }).code) { return }
+    void setDeveloperMode(true).then(result => commands.toast(result.ok ? 'Demo device connected. Press Run on device in the IDE.' : result.reason ?? 'Could not start Developer mode.'))
+  })
+  // Tell the IDE this tab is ready. The message carries nothing secret.
+  try { opener.postMessage({ type: 'veynor-demo-ready' }, '*') } catch {}
+}

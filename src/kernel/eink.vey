@@ -1,0 +1,17 @@
+# #68 E-ink helper. E-paper panels keep faint afterimages ("ghosting") of
+# what was on screen; a few full black/white flashes clear them.
+export fn flashEinkScreen(flashes = 6, stepMs = 140) {
+  const overlay = document.createElement('div')
+  overlay.className = 'eink-flash'
+  document.body.appendChild(overlay)
+  let step = 0
+  const tick = () => {
+    overlay.style.background = step % 2 ? '#fff' : '#000'
+    if ++step < flashes {
+      setTimeout(tick, stepMs)
+    } else {
+      overlay.remove()
+    }
+  }
+  tick()
+}

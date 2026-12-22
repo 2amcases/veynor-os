@@ -1,0 +1,161 @@
+#!/bin/bash
+# Safety tests for the Veynor installer, self-test and make-default/rescue. Runs on the Mac or Linux
+# with fake system tools in a throwaway home folder; touches nothing real.
+#   bash linux/install/test-install.sh
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+T=${KEEP_T:-$(mktemp -d)}; [ -n "${KEEP_T:-}" ] || trap 'rm -rf "$T"' EXIT
+PASSED=0; FAILED=0
+ok()   { PASSED=$((PASSED + 1)); echo "ok   $1"; }
+bad()  { FAILED=$((FAILED + 1)); echo "FAIL $1"; }
+check() { local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
+REALPY=$(command -v python3)
+
+# ── fake system tools ──
+B="$T/bin"; mkdir -p "$B"
+fake() { printf '#!/bin/bash\n%s\n' "$2" > "$B/$1"; chmod +x "$B/$1"; }
+fake getent     '[ "${NET:-up}" = up ] && echo "1.2.3.4 $2" || exit 2'
+fake curl       '[ "${NET:-up}" = up ]'
+fake systemctl  'echo enabled'
+fake nmcli      'case "$*" in *RUNNING*) echo running;; *TYPE,STATE*) echo "${WIFI:-wifi:connected}";; *) echo ok;; esac'
+fake bluetoothctl 'echo "Controller AA:BB:CC:DD:EE:FF"'
+fake wpctl      'exit 0'
+fake rfkill     'exit 0'
+fake sudo       '"$@"'
+fake id         'if [ "$1" = -u ]; then echo "${FAKE_UID:-1000}"; elif [ "$1" = -nG ]; then echo "user sudo"; else /usr/bin/id "$@"; fi'
+fake uname      '[ "$1" = -m ] && echo x86_64 || /usr/bin/uname "$@"'
+command -v sha256sum >/dev/null || fake sha256sum 'if [ "$1" = -c ]; then shift; [ "$1" = --quiet ] && shift; shasum -a 256 -c --quiet "$@"; else shasum -a 256 "$@"; fi'
+fake python3    'for a in "$@"; do case "$a" in *require_version*) exit 0;; esac; done; exec '"$REALPY"' "$@"'
+export PATH="$B:$PATH"
+
+# ── a fake home with Veynor installed ──
+newhome() {
+  H="$T/home$1"; rm -rf "$H"; mkdir -p "$H"
+  U="$H/.local/share/universal-veynor"; LIN="$H/.local/share/veynor-linux"
+  mkdir -p "$U/veynor-0.1.0-x/web" "$LIN" "$H/.local/bin" "$H/.config/veynor-hand" "$T/xs$1" "$T/acc$1"
+  cp "$ROOT/linux/desktop/workspace/serve.py" "$U/veynor-0.1.0-x/"
+  echo '<html><script src="/a.js"></script></html>' > "$U/veynor-0.1.0-x/web/index.html"
+  ln -s veynor-0.1.0-x "$U/current"
+  touch "$H/.local/bin/veynor-workspace" "$H/.local/bin/vhand"; chmod +x "$H/.local/bin/"*
+  install -m 755 "$HERE/veynor-make-default" "$HERE/veynor-selftest" "$LIN/"
+  printf '#!/bin/sh\nbash "$HOME/.local/share/veynor-linux/veynor-make-default" --undo\n' > "$H/veynor-rescue.sh"
+  touch "$T/xs$1/xfce.desktop" "$T/xs$1/gnome.desktop"
+  printf '[User]\nLanguage=en_US\nSession=gnome\n' > "$T/acc$1/user$1"
+}
+run() { HOME="$H" USER="user$1" VEYNOR_XSESSIONS="$T/xs$1" VEYNOR_WSESSIONS="$T/none" VEYNOR_ACCOUNTS="$T/acc$1" VEYNOR_SUDO= "${@:2}"; }
+
+echo "── self-test"
+newhome 1
+run 1 bash "$LIN/veynor-selftest" --quiet >/dev/null; check "self-test passes on a healthy machine" [ $? -eq 0 ]
+check "it records the pass for this version" grep -q "^PASS .* veynor-0.1.0-x$" "$LIN/selftest-result"
+NET=down run 1 bash "$LIN/veynor-selftest" --quiet >/dev/null; r=$?
+check "no internet fails the self-test" [ $r -eq 1 ]
+check "a failed self-test replaces the old pass" grep -q "^FAIL" "$LIN/selftest-result"
+WIFI=wifi:unmanaged run 1 bash "$LIN/veynor-selftest" --quiet >/dev/null; check "an ignored Wi-Fi adapter fails the self-test" [ $? -eq 1 ]
+newhome 2; rm "$T/xs2/xfce.desktop"
+run 2 bash "$LIN/veynor-selftest" --quiet >/dev/null; check "a missing Xfce session fails the self-test" [ $? -eq 1 ]
+newhome 3; rm "$H/veynor-rescue.sh"
+run 3 bash "$LIN/veynor-selftest" --quiet >/dev/null; check "a missing rescue script fails the self-test" [ $? -eq 1 ]
+newhome 4; echo 'oops' > "$U/veynor-0.1.0-x/web/index.html"
+run 4 bash "$LIN/veynor-selftest" --quiet >/dev/null; check "a broken web build fails the self-test" [ $? -eq 1 ]
+
+newhome 9
+fake timeout 't=$1; shift; exec perl -e "alarm shift; exec @ARGV" "$t" "$@"'
+fake bluetoothctl 'exec sleep 30'
+start=$(date +%s); run 9 bash "$LIN/veynor-selftest" --quiet >/dev/null; r=$?; took=$(( $(date +%s) - start ))
+check "a hung Bluetooth tool cannot freeze the self-test ($took s)" [ "$took" -lt 40 ]
+check "...and a missing Bluetooth adapter is only a warning" [ $r -eq 0 ]
+fake bluetoothctl 'echo "Controller AA:BB:CC:DD:EE:FF"'
+true
+
+newhome 11; printf '#!/bin/sh\n[ "$1" = --sandbox-check ] && exit 1\n' > "$H/.local/bin/veynor-workspace"
+run 11 bash "$LIN/veynor-selftest" --quiet >/dev/null; check "windows that cannot start their sandbox fail the self-test (Ubuntu 24.04 bug)" [ $? -eq 1 ]
+check "the installer gives Ubuntu's sandbox exemption only to a root-owned copy" bash -c "grep -q 'profile veynor-workspace /usr/local/lib/veynor/' '$HERE/veynor-install.sh' && ! grep -q 'profile .*\\.local' '$HERE/veynor-install.sh'"
+
+echo "── make-default gates"
+newhome 5
+out=$(run 5 bash "$LIN/veynor-make-default" 2>&1); check "refused without a self-test" grep -q "run veynor-selftest" <<<"$out"
+run 5 bash "$LIN/veynor-selftest" --quiet >/dev/null
+out=$(run 5 bash "$LIN/veynor-make-default" 2>&1); check "refused before the first Veynor login" grep -q "log into Veynor once" <<<"$out"
+check "login choice untouched so far" grep -q "Session=gnome" "$T/acc5/user5"
+touch "$LIN/first-login-done"
+echo "PASS $(( $(date +%s) - 90000 )) veynor-0.1.0-x" > "$LIN/selftest-result"
+out=$(run 5 bash "$LIN/veynor-make-default" 2>&1); check "refused with a self-test older than a day" grep -q "Not yet" <<<"$out"
+echo "PASS $(date +%s) veynor-0.0.9-old" > "$LIN/selftest-result"
+out=$(run 5 bash "$LIN/veynor-make-default" 2>&1); check "refused with a self-test of another version" grep -q "Not yet" <<<"$out"
+NET=down run 5 bash "$LIN/veynor-selftest" --quiet >/dev/null
+out=$(run 5 bash "$LIN/veynor-make-default" 2>&1); check "refused after a failed self-test" grep -q "Not yet" <<<"$out"
+run 5 bash "$LIN/veynor-selftest" --quiet >/dev/null
+VEYNOR_ANSWER=n run 5 bash "$LIN/veynor-make-default" >/dev/null 2>&1
+check "answering no changes nothing" grep -q "Session=gnome" "$T/acc5/user5"
+
+echo "── make default, then the way back"
+cp "$T/acc5/user5" "$T/before"; echo '[Desktop]
+Session=gnome' > "$H/.dmrc"; cp "$H/.dmrc" "$T/dmrc-before"
+VEYNOR_ANSWER=y run 5 bash "$LIN/veynor-make-default" >/dev/null 2>&1
+check "Veynor becomes the login desktop" grep -q "^Session=xfce" "$T/acc5/user5"
+check "other account settings are kept" grep -q "Language=en_US" "$T/acc5/user5"
+check ".dmrc points at Veynor" grep -q "Session=xfce" "$H/.dmrc"
+run 5 sh "$H/veynor-rescue.sh" >/dev/null 2>&1
+check "rescue restores the exact old account file" cmp -s "$T/before" "$T/acc5/user5"
+check "rescue restores the old .dmrc" cmp -s "$T/dmrc-before" "$H/.dmrc"
+out=$(run 5 sh "$H/veynor-rescue.sh" 2>&1); check "running rescue twice is harmless" grep -q "nothing to undo" <<<"$out"
+newhome 6; rm "$T/acc6/user6"; run 6 bash "$LIN/veynor-selftest" --quiet >/dev/null; touch "$LIN/first-login-done"
+VEYNOR_ANSWER=y run 6 bash "$LIN/veynor-make-default" >/dev/null 2>&1
+check "works when there was no account file" grep -q "Session=xfce" "$T/acc6/user6"
+run 6 bash "$LIN/veynor-make-default" --undo >/dev/null 2>&1
+check "undo removes the file it created" [ ! -e "$T/acc6/user6" ]
+check "undo removes the .dmrc it created" [ ! -e "$H/.dmrc" ]
+
+echo "── login settings readable only with sudo (like real Debian)"
+newhome 10; run 10 bash "$LIN/veynor-selftest" --quiet >/dev/null; touch "$LIN/first-login-done"
+printf '[org.freedesktop.DisplayManager.AccountsService]\nBackgroundFile=x\n\n[User]\nSession=\nIcon=/home/u/.face\n' > "$T/acc10/user10"
+cp "$T/acc10/user10" "$T/acc10-before"; chmod 000 "$T/acc10"
+printf '#!/bin/bash\nchmod 700 "%s"; "$@"; r=$?; chmod 000 "%s"; exit $r\n' "$T/acc10" "$T/acc10" > "$B/rootsudo"; chmod +x "$B/rootsudo"
+HOME="$H" USER=user10 VEYNOR_ACCOUNTS="$T/acc10" VEYNOR_SUDO=rootsudo VEYNOR_ANSWER=y bash "$LIN/veynor-make-default" >/dev/null 2>&1
+chmod 700 "$T/acc10"
+check "a root-only account file keeps its other settings" grep -q "Icon=/home/u/.face" "$T/acc10/user10"
+check "...and gets Session=xfce" grep -q "^Session=xfce" "$T/acc10/user10"
+chmod 000 "$T/acc10"
+HOME="$H" USER=user10 VEYNOR_ACCOUNTS="$T/acc10" VEYNOR_SUDO=rootsudo bash "$LIN/veynor-make-default" --undo >/dev/null 2>&1
+chmod 700 "$T/acc10"
+check "rescue puts the root-only file back exactly (not deleted)" cmp -s "$T/acc10-before" "$T/acc10/user10"
+
+echo "── installer refuses unsafe situations before changing anything"
+R="$T/rel"; mkdir -p "$R/files"; cp "$HERE/veynor-install.sh" "$R/"; echo 0.1.0 > "$R/VERSION"; echo x > "$R/files/a"
+(cd "$R" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+printf 'ID=debian\nVERSION_ID="13"\nPRETTY_NAME="Debian 13"\n' > "$T/debian"
+printf 'ID=fedora\nVERSION_ID="40"\nPRETTY_NAME="Fedora 40"\n' > "$T/fedora"
+newhome 7
+inst() { HOME="$H" VEYNOR_OS_RELEASE="$T/$1" bash "$R/veynor-install.sh" "${@:2}" </dev/null 2>&1; }
+snap() { (cd "$H" && find . | sort); }
+before=$(snap)
+out=$(FAKE_UID=0 inst debian --check); check "refuses to run as root" grep -q "not root" <<<"$out"
+out=$(inst fedora --check); check "refuses a non-Debian system" grep -q "Debian or Ubuntu" <<<"$out"
+out=$(NET=down inst debian --check); check "refuses with no internet" grep -q "no internet" <<<"$out"
+echo y >> "$R/files/a"; out=$(inst debian --check); check "refuses a damaged download" grep -q "damaged" <<<"$out"
+echo x > "$R/files/a"
+out=$(inst debian --check); check "--check passes on a good system" grep -q "Checks passed" <<<"$out"
+check "--check and every refusal changed nothing" [ "$before" = "$(snap)" ]
+out=$(inst debian); check "a real install stops at the question when nobody answers" grep -q "Nothing was changed" <<<"$out"
+check "...and changed nothing" [ "$before" = "$(snap)" ]
+check "the installer never changes the login desktop itself" bash -c "! grep -q 'Session=xfce\|AccountsService' '$HERE/veynor-install.sh'"
+
+check "every apt call runs without questions" bash -c "! grep 'apt-get' '$HERE/veynor-install.sh' | grep -v 'DEBIAN_FRONTEND=noninteractive' | grep -q ."
+check "every apt call waits for the package lock (Ubuntu updates itself on first boot)" bash -c "! grep 'apt-get' '$HERE/veynor-install.sh' | grep -v 'Lock::Timeout' | grep -q ."
+echo "── scripts parse"
+for f in veynor-install.sh veynor-selftest veynor-make-default build-release.sh; do check "$f syntax" bash -n "$HERE/$f"; done
+check "veynor-first-login syntax" sh -n "$HERE/veynor-first-login"
+check "veynor-hand-local syntax" sh -n "$ROOT/linux/handtrack/veynor-hand-local"
+check "veynor-dock syntax" sh -n "$ROOT/linux/desktop/workspace/veynor-dock"
+
+echo "── Xfce Wayland is not a way back"
+newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"
+fake systemctl 'case "$*" in *getty*) echo masked;; *) echo enabled;; esac'
+HOME="$H" USER=user8 VEYNOR_XSESSIONS="$T/xs8" VEYNOR_WSESSIONS="$T/ws8" bash "$LIN/veynor-selftest" --quiet >/dev/null
+check "only Xfce sessions and no console: self-test fails" [ $? -eq 1 ]
+fake systemctl 'echo enabled'
+
+echo; echo "$PASSED passed, $FAILED failed"
+[ "$FAILED" -eq 0 ]

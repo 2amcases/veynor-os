@@ -1,0 +1,51 @@
+import { useState } from 'react'
+import { commands, getApps, getHomeFolders, system } from '../kernel/system'
+import { paginate } from '../kernel/homeScreen'
+import { AppGlyph } from './icons'
+import { AppIcon } from './Chrome'
+
+# Every app, in swipeable pages. Opened with the 2-second swipe up on the home screen; tap outside the icons to close.
+export default fn AppCarousel({ formFactor, onClose }: { formFactor: 'phone' | 'tablet'; onClose: () => void }) {
+  const homeLayout = system.use(s => s.homeLayout)
+  const savedFolders = system.use(s => s.folders)
+  const folders = getHomeFolders(savedFolders)
+  const [openFolder, setOpenFolder] = useState<string | null>(null)
+  const [page, setPage] = useState(0)
+  const apps = getApps()
+  const columns = formFactor == 'tablet' ? (homeLayout == 'dense' ? 8 : 6) : (homeLayout == 'dense' ? 5 : 4)
+  const rows = formFactor == 'tablet' ? 4 : 5
+  const size = formFactor == 'tablet' ? 64 : 52
+  const items = [
+    ...folders.filter(f => apps.some(a => f.appIds.includes(a.id))).map(f => ({ kind: 'folder' as const, id: f.id, name: f.name, members: apps.filter(a => f.appIds.includes(a.id)) })),
+    ...apps.filter(a => not folders.some(f => f.appIds.includes(a.id)) or folders.some(f => f.id == openFolder and f.appIds.includes(a.id))).map(a => ({ kind: 'app' as const, id: a.id, app: a })),
+  ]
+  const pages = paginate(items, columns * rows)
+  return (<div className="carousel" role="dialog" aria-label="All apps" onClick={onClose}>
+    <div className="carousel-track" onClick={e => {
+      if e.target == e.currentTarget or (e.target as Element).classList.contains('carousel-page') {
+        onClose()
+      }
+      e.stopPropagation()
+    }} onScroll={e => {
+      const el = e.currentTarget
+      setPage(Math.round(el.scrollLeft / Math.max(1, el.clientWidth)))
+    }}>
+      {pages.map((entries, i) => <div className="carousel-page" key={i} style={{ gridTemplateColumns: `repeat(${columns}, 1fr)` }}>
+        {entries.map(item => item.kind == 'folder'
+          ? <button className="folder-tile" key={item.id} onClick={() => setOpenFolder(openFolder == item.id ? null : item.id)} aria-label={`${item.name} folder`}>
+            <span className="folder-preview">{item.members.slice(0, 4).map(app => <span key={app.id}><AppGlyph app={app} size={14} /></span>)}</span>
+            <span className="icon-label">{item.name}</span>
+          </button>
+          : <AppIcon key={item.id} app={item.app} size={size} onOpen={() => {
+            onClose()
+            commands.openApp(item.id)
+          }} />)}
+      </div>)}
+    </div>
+    <button className="page-pill carousel-pill" aria-label="Search apps and settings" onClick={e => {
+      e.stopPropagation()
+      onClose()
+      commands.toggleSearch(true)
+    }}>{pages.map((_, i) => <span key={i} className={i == page ? 'on' : ''} />)}</button>
+  </div>)
+}

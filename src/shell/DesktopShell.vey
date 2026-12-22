@@ -1,0 +1,71 @@
+import { memo, useRef } from 'react'
+import { commands, getApp, system, type Win } from '../kernel/system'
+import { AppHost, ShareDot } from './Chrome'
+import Taskbar from './Taskbar'
+import ControlSheet from './ControlSheet'
+import DesktopHome from './DesktopHome'
+import { Icon } from './icons'
+import { SOSButton } from './SOS'
+import { Mark2AM } from './Logo2AM'
+
+# Desktop: menu bar, draggable/resizable windows, and a taskbar with a Start menu.
+export default fn DesktopShell() {
+  const windows = system.use(s => s.windows)
+  const focused = system.use(s => s.focused)
+  const focusedApp = getApp(windows.find(w => w.id == focused)?.appId ?? '')
+  return (<div className="desktop-shell">
+    <div className="menu-bar">
+      <span className="menu-left">
+        <Mark2AM size={18} className="menu-logo" />
+        <span>{focusedApp?.name ?? 'Desktop'}</span>
+      </span>
+      <span className="menu-right"><ShareDot /><SOSButton /><button className="menu-btn" onClick={() => commands.toggleSearch(true)} title="Smart Search · ⌘/Ctrl K"><Icon name="search" size={13} weight={2.25} /> Search</button></span>
+    </div>
+    <div className="desktop-area" onPointerDown={e => {
+      if e.target == e.currentTarget {
+        system.set({ focused: null })
+      }
+    }}>
+      <DesktopHome />
+      {windows.filter(w => not w.minimized).map(w => <Window key={w.id} win={w} focused={w.id == focused} />)}
+    </div>
+    <Taskbar />
+    <ControlSheet />
+  </div>)
+}
+
+# Memoized: while one window is dragged, the others don't redraw.
+const Window = memo(fn Window({ win, focused }: { win: Win; focused: boolean }) {
+  const app = getApp(win.appId)!
+  const drag = useRef<{ mode: 'move' | 'resize'; x: number; y: number; r: Win['rect'] } | null>(null)
+  const begin = (mode: 'move' | 'resize') => (e: React.PointerEvent) => {
+    e.stopPropagation()
+    commands.focus(win.id)
+    drag.current = { mode, x: e.clientX, y: e.clientY, r: win.rect }
+    try { (e.currentTarget as Element).setPointerCapture(e.pointerId) } catch { }   # a finger from Second Screen has no real pointer to capture
+  }
+  const move = (e: React.PointerEvent) => {
+    const d = drag.current
+    if not d {
+      return
+    }
+    const dx = e.clientX - d.x, dy = e.clientY - d.y
+    if d.mode == 'move' {
+      commands.moveWindow(win.id, { x: d.r.x + dx, y: Math.max(0, d.r.y + dy) })
+    } else {
+      commands.moveWindow(win.id, { w: Math.max(300, d.r.w + dx), h: Math.max(240, d.r.h + dy) })
+    }
+  }
+  return (<div className={`window ${focused ? 'focused' : ''} ${win.maximized ? 'maximized' : ''}`} style={{ left: win.rect.x, top: win.rect.y, width: win.rect.w, height: win.rect.h, zIndex: win.z }} onPointerDown={() => not focused and commands.focus(win.id)}>
+    <div className="titlebar" onDoubleClick={() => commands.toggleMaximize(win.id)} onPointerDown={win.maximized ? undefined : begin('move')} onPointerMove={move} onPointerUp={() => (drag.current = null)}>
+      <span className="lights">
+        <button className="light red" aria-label="Close" onPointerDown={e => e.stopPropagation()} onClick={() => commands.closeWindow(win.id)} />
+        <button className="light yellow" aria-label="Minimize" onPointerDown={e => e.stopPropagation()} onClick={() => commands.minimize(win.id)} />
+        <button className="light green" aria-label={win.maximized ? 'Exit full frame' : 'Full frame'} aria-pressed={!!win.maximized} onPointerDown={e => e.stopPropagation()} onClick={() => commands.toggleMaximize(win.id)} />
+      </span>
+      <span className="title">{app.name}</span>
+    </div>
+    <div className="window-body"><AppHost appId={app.id} windowId={win.id} /></div>
+    {not win.maximized and <div className="resize-handle" onPointerDown={begin('resize')} onPointerMove={move} onPointerUp={() => (drag.current = null)} />}
+  </div>)
+})

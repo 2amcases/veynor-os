@@ -1,0 +1,117 @@
+import { useEffect, useId, useRef, useState } from 'react'
+import { system } from '../kernel/system'
+import { useNow } from '../kernel/platform'
+import { SOS_REGIONS, sos, sosRegion, sosSettings, buildSOSMessage, buildSOSSms, readSOSLocation, freshSOSLocation, type SOSLocation } from '../kernel/sos'
+import { Section } from '../apps/ui'
+import { Icon } from './icons'
+
+export fn SOSButton() {
+  const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  return <><button ref={trigger} className="sos-button" aria-label="Emergency SOS" aria-haspopup="dialog" aria-expanded={open} onClick={event => {
+    event.stopPropagation()
+    setOpen(true)
+  }}>SOS</button>{open and <SOSDialog onClose={() => {
+    setOpen(false)
+    trigger.current?.focus()
+  }} />}</>
+}
+
+export fn SOSSettingsSection() {
+  return <Section label="Emergency SOS"><SOSSettingsForm /><p className="muted small">SOS is available in Phone and on the lock screen. Contact details are encrypted and available only after unlocking.</p></Section>
+}
+
+fn RegionPicker() {
+  const region = sos.use(s => s.region)
+  return <label className="sos-field">Where are you now?<select className="field" value={region} onChange={event => sosSettings.setRegion(event.target.value)}><option value="">Choose country or region</option>{SOS_REGIONS.map(item => <option key={item.id} value={item.id}>{item.name} · {item.number}</option>)}</select><small>Check this when you travel. Other countries: use your device’s emergency-call screen.</small></label>
+}
+
+fn SOSSettingsForm({ showRegion = true }: { showRegion?: boolean }) {
+  const contact = sos.use(s => s.contact)
+  const [name, setName] = useState(contact?.name ?? '')
+  const [number, setNumber] = useState(contact?.number ?? '')
+  const [message, setMessage] = useState('')
+  return <div className="sos-settings">{showRegion and <RegionPicker />}<form onSubmit={event => {
+    event.preventDefault()
+    setMessage(sosSettings.setContact({ name, number }) ? 'Emergency contact saved.' : 'Enter a name and a phone number with 7–15 digits, including a country code when needed.')
+  }}><label className="sos-field">Emergency contact name<input className="field" value={name} maxLength={60} autoComplete="off" onChange={event => setName(event.target.value)} /></label><label className="sos-field">Emergency contact number<input className="field" type="tel" value={number} maxLength={60} autoComplete="off" placeholder="+1 555 123 4567" onChange={event => setNumber(event.target.value)} /></label><div className="sos-form-actions"><button className="btn" type="submit">Save contact</button>{contact and <button className="btn ghost" type="button" onClick={() => {
+    sosSettings.clearContact()
+    setName('')
+    setNumber('')
+    setMessage('Emergency contact removed.')
+  }}>Remove contact</button>}</div></form>{message and <p className="small" role="status">{message}</p>}</div>
+}
+
+fn SOSDialog({ onClose }: { onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const id = useId()
+  const locked = system.use(s => s.locked)
+  const regionId = sos.use(s => s.region)
+  const region = sosRegion(regionId)
+  const [confirming, setConfirming] = useState(false)
+  useEffect(() => {
+    const element = dialog.current!
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    element.showModal()
+    return () => {
+      element.close()
+      if previous?.isConnected { previous.focus({ preventScroll: true }) }
+    }
+  }, [])
+  useEffect(() => setConfirming(false), [regionId])
+  return <dialog ref={dialog} className="sos-dialog" aria-modal="true" aria-labelledby={id} onCancel={event => {
+    event.preventDefault()
+    onClose()
+  }} onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
+    <header className="sos-heading"><span className="sos-emblem">SOS</span><button className="sos-close" autoFocus onClick={onClose} aria-label="Close Emergency SOS"><Icon name="close" size={20} /></button></header>
+    <h2 id={id}>Emergency SOS</h2><p className="sos-intro">Reach emergency services or someone you trust.</p>
+    <RegionPicker />
+    {confirming and region ? <div className="sos-confirm" role="group" aria-label="Confirm emergency dialer"><strong>Open the dialer for {region.number}?</strong><p>{region.name}. Continue only for a real emergency.</p><a className="sos-call" href={`tel:${region.number}`}>Open device dialer · {region.number}</a><button className="btn ghost" onClick={() => setConfirming(false)}>Cancel</button></div> : <button className="sos-call" disabled={not region} onClick={() => setConfirming(true)}><Icon name="phone" size={21} />Emergency services{region and <strong>{region.number}</strong>}</button>}
+    <p className="sos-limit">Opens your device’s calling app. Veynor cannot confirm a connection. If it does not open, use your device’s emergency-call screen.</p>
+    {region and <a className="sos-source" href={region.source} target="_blank" rel="noopener noreferrer">Official emergency-number information<Icon name="arrow-up-right" size={13} /></a>}
+    {locked ? <p className="sos-locked"><Icon name="passwords" size={18} />Unlock Veynor to access your emergency contact and optional location sharing.</p> : <SOSContactTools />}
+    <footer className="sos-footnote"><strong>No satellite connection in this version.</strong> Veynor cannot provide off-grid rescue or automatically notify responders. Use your device’s built-in SOS service if available.</footer>
+  </dialog>
+}
+
+fn SOSContactTools() {
+  const contact = sos.use(s => s.contact)
+  const [location, setLocation] = useState<SOSLocation | null>(null)
+  const [locating, setLocating] = useState(false)
+  const [error, setError] = useState('')
+  const request = useRef(0)
+  const alive = useRef(true)
+  const now = useNow(1000)
+  const point = freshSOSLocation(location, now.getTime())
+  const message = buildSOSMessage(point, now.getTime())
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false; request.current += 1 }
+  }, [])
+  const locate = () => {
+    setError('')
+    setLocation(null)
+    if not navigator.geolocation { setError('Location is unavailable on this device.'); return }
+    const version = ++request.current
+    setLocating(true)
+    navigator.geolocation.getCurrentPosition(position => {
+      if not alive.current or request.current != version { return }
+      setLocating(false)
+      const value = readSOSLocation(position)
+      setLocation(value)
+      if not value { setError('A current location could not be verified. Try again or describe your location in the message.') }
+    }, failure => {
+      if not alive.current or request.current != version { return }
+      setLocating(false)
+      setError(failure.code == 1 ? 'Location access was denied. You can still call or draft a message without it.' : 'Could not get your location. Try again or describe where you are.')
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 10_000 })
+  }
+  return <section className="sos-contact-tools" aria-label="Emergency contact tools"><h3>Someone you trust</h3>{contact ? <>
+    <p className="sos-contact-name">{contact.name}<span>{contact.number}</span></p>
+    <div className="sos-location"><button className="btn ghost" disabled={locating} onClick={locate}>{locating ? 'Finding location…' : point ? 'Update my location' : 'Add my current location'}</button>{location and <button className="text-btn" onClick={() => { request.current += 1; setLocation(null); setLocating(false) }}>Remove location</button>}<p>{point ? `Captured ${new Date(point.at).toLocaleTimeString()} · Accuracy about ${Math.ceil(point.accuracy)} m` : location ? 'Location expired. Update it before sharing.' : 'Optional. Location stays in this screen until you choose to share it.'}</p></div>
+    {error and <p className="sos-error" role="alert">{error}</p>}
+    <div className="sos-message-preview"><span>MESSAGE PREVIEW</span><p>{message}</p></div>
+    <a className="sos-draft" href={buildSOSSms(contact.number, message) ?? undefined}><Icon name="messages" size={20} />Open Messages draft</a><p className="sos-limit">Nothing is sent automatically. Review the recipient and message, then send from your messaging app. Veynor cannot confirm delivery.</p>
+  </> : <p className="sos-limit">Add an emergency contact to prepare a help message. No account or subscription needed.</p>}
+  <details className="sos-config"><summary>Emergency settings</summary><SOSSettingsForm showRegion={false} /></details></section>
+}

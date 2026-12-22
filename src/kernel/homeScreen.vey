@@ -1,0 +1,121 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+
+# Home screen layout. The home screen is yours to arrange: show or hide the date and time, show or hide the quick
+# controls, and pick which app widgets sit on it (and in what order). Only known app ids are kept, nothing
+# is shared, and a bad saved value falls back to the default instead of breaking the home screen.
+export const MAX_WIDGETS = 4
+export const DEFAULT_WIDGETS = ['messages', 'notes', 'reminders']
+
+export interface HomeLayout {
+  showClock: boolean
+  showQuick: boolean
+  widgets: string[]   // app ids, in order, at most MAX_WIDGETS
+}
+
+const saved = storageFor('system.home')
+
+/** Clean a saved or incoming layout: booleans default on, widgets unique, known, and capped. */
+export fn cleanHome(raw: unknown, known: string[] | null = null): HomeLayout {
+  const value = (raw && typeof raw == 'object' ? raw : {}) as Partial<HomeLayout>
+  const seen = new Set<string>()
+  const widgets: string[] = []
+  const source = Array.isArray(value.widgets) ? value.widgets : DEFAULT_WIDGETS
+  for id in source {
+    if typeof id != 'string' or seen.has(id) or (known and not known.includes(id)) {
+      continue
+    }
+    seen.add(id)
+    widgets.push(id)
+  }
+  return { showClock: value.showClock != false, showQuick: value.showQuick != false, widgets: widgets.slice(0, MAX_WIDGETS) }
+}
+
+export const home = createStore<HomeLayout>(cleanHome(saved.get('layout', {})))
+
+fn commit(next: HomeLayout) {
+  home.set(next)
+  saved.set('layout', next)
+}
+
+/** Add the widget if it is missing (while there is room), remove it if it is there. */
+export fn toggleWidget(widgets: string[], id: string): string[] {
+  if widgets.includes(id) {
+    return widgets.filter(w => w != id)
+  }
+  return widgets.length >= MAX_WIDGETS ? widgets : [...widgets, id]
+}
+
+/** Move a widget one place earlier (-1) or later (+1); out-of-range moves change nothing. */
+export fn moveWidget(widgets: string[], id: string, direction: -1 | 1): string[] {
+  const from = widgets.indexOf(id)
+  const to = from + direction
+  if from < 0 or to < 0 or to >= widgets.length {
+    return widgets
+  }
+  const next = [...widgets]
+  next[from] = widgets[to]
+  next[to] = id
+  return next
+}
+
+/** Split a list into pages of `size` for the app carousel. Always at least one page. */
+export fn paginate<T>(items: T[], size: number): T[][] {
+  const per = Math.max(1, Math.floor(size))
+  const pages: T[][] = []
+  for (let i = 0; i < items.length; i += per) {
+    pages.push(items.slice(i, i + per))
+  }
+  return pages.length ? pages : [[]]
+}
+
+/** A swipe up on the home bar opens the app carousel only after being held this long (the 2-second swipe). */
+export const CAROUSEL_HOLD_MS = 2000
+export fn opensCarousel(heldMs: number, travel: number): boolean {
+  return travel > 40 and heldMs >= CAROUSEL_HOLD_MS
+}
+
+/** Holding a finger still on the home screen this long opens "Customize home". The hold survives any wobble inside a circle:
+ *  the finger's own contact circle plus 25px of room. Leaving that circle is a scroll, not a hold. */
+export const LONG_PRESS_MS = 800
+export const LONG_PRESS_SLOP = 25
+export const MAX_CONTACT = 80
+/** Width of the touch contact in px (the pointer width/height); a mouse reports about 1. */
+export const contactSize = (width: number, height: number): number => {
+  const size = Math.max(width, height)
+  return Number.isFinite(size) ? Math.min(MAX_CONTACT, Math.max(0, size)) : 0
+}
+export const holdRadius = (contact: number): number => contact / 2 + LONG_PRESS_SLOP
+export const movedTooFar = (dx: number, dy: number, contact: number = 0): boolean => Math.hypot(dx, dy) > holdRadius(contact)
+
+export const homeControls = {
+  setShowClock: (showClock: boolean) => commit({ ...home.get(), showClock }),
+  setShowQuick: (showQuick: boolean) => commit({ ...home.get(), showQuick }),
+  toggleWidget: (id: string) => commit({ ...home.get(), widgets: toggleWidget(home.get().widgets, id) }),
+  moveWidget: (id: string, direction: -1 | 1) => commit({ ...home.get(), widgets: moveWidget(home.get().widgets, id, direction) }),
+  reset: () => commit(cleanHome({})),
+}
+
+# Which sheets are open: the swipe-down control panel and the customize sheet. A store, so a swipe in any app
+# and a tap on the home screen open the same panel.
+export const sheets = createStore<{ controls: boolean; editor: boolean }>({ controls: false, editor: false })
+export const sheetControls = {
+  openControls: () => sheets.set({ controls: true, editor: false }),
+  closeControls: () => sheets.set({ controls: false }),
+  openEditor: () => sheets.set({ controls: false, editor: true }),
+  closeEditor: () => sheets.set({ editor: false }),
+}
+
+/** A pull-down starting near the top of the screen opens the control panel: far enough, mostly vertical. */
+export fn opensControls(startY: number, dx: number, dy: number): boolean {
+  return startY < 48 and dy > 56 and Math.abs(dx) < dy
+}
+
+/**
+ * Keyboard shortcuts for a computer, where there is no home bar to swipe and no side button: Alt+H goes home, Alt+L locks.
+ * Alt only (no Ctrl, Command or Shift), so it never steals a browser shortcut. Uses the physical key, so it works on any keyboard layout.
+ */
+export fn deviceShortcut(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; code: string }): 'home' | 'lock' | null {
+  if not e.altKey or e.ctrlKey or e.metaKey or e.shiftKey { return null }
+  return e.code == 'KeyH' ? 'home' : e.code == 'KeyL' ? 'lock' : null
+}

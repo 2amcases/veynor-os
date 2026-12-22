@@ -1,0 +1,276 @@
+import { searchDocuments } from './search.vey'
+export type FileKind = 'photo' | 'video' | 'document' | 'audio' | 'archive' | 'other'
+export type FinderKind = FileKind | 'all'
+export type FinderSort = 'relevance' | 'newest' | 'oldest' | 'largest' | 'name'
+export interface FileFacts { id: string; name: string; type: string; size: number; modified: number; path?: string }
+export interface FinderQuery {
+  text: string;
+  kinds: FileKind[];
+  extensions: string[];
+  minBytes: number;
+  maxBytes: number;
+  after: number;
+  before: number;
+  screenshots: boolean;
+  hints: string[];
+  errors: string[];
+}
+export interface FinderFilters { kind?: FinderKind; minBytes?: number; after?: number; sort?: FinderSort }
+export const FILE_KINDS: { id: FinderKind; label: string; icon: string }[] = [{ id: 'all', label: 'All', icon: '⌕' }, { id: 'photo', label: 'Photos', icon: '▧' }, { id: 'video', label: 'Videos', icon: '▷' }, { id: 'document', label: 'Documents', icon: '▤' }, { id: 'audio', label: 'Audio', icon: '♫' }, { id: 'archive', label: 'Archives', icon: '▣' }, { id: 'other', label: 'Other', icon: '▱' }]
+const EXTENSIONS: Record<FileKind, string[]> = {
+  photo: ['jpg', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'bmp', 'tif', 'svg', 'raw', 'dng'],
+  video: ['mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv', 'mpg', 'mpeg', '3gp', 'wmv', 'flv'],
+  document: ['pdf', 'txt', 'md', 'csv', 'json', 'log', 'doc', 'docx', 'odt', 'rtf', 'xls', 'xlsx', 'ppt', 'pptx', 'html', 'htm'],
+  audio: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus', 'aiff'],
+  archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'],
+  other: [],
+}
+const KIND_WORDS: Record<string, FileKind> = {
+  photo: 'photo',
+  photos: 'photo',
+  image: 'photo',
+  images: 'photo',
+  picture: 'photo',
+  pictures: 'photo',
+  video: 'video',
+  videos: 'video',
+  movie: 'video',
+  movies: 'video',
+  document: 'document',
+  documents: 'document',
+  doc: 'document',
+  docs: 'document',
+  audio: 'audio',
+  music: 'audio',
+  song: 'audio',
+  songs: 'audio',
+  archive: 'archive',
+  archives: 'archive',
+  other: 'other',
+}
+const canonicalExtension = (value: string) => ({ jpeg: 'jpg', tiff: 'tif' }[value.toLowerCase()] ?? value.toLowerCase())
+export fn fileExtension(name: string): string {
+  const basename = name.split(/[\\/]/).at(-1) ?? ''
+  const dot = basename.lastIndexOf('.')
+  return dot > 0 ? canonicalExtension(basename.slice(dot + 1)) : ''
+}
+export fn fileKind(file: Pick<FileFacts, 'name' | 'type'>): FileKind {
+  const mime = file.type.toLowerCase().split(';')[0].trim()
+  if mime.startsWith('image/') {
+    return 'photo'
+  }
+  if mime.startsWith('video/') {
+    return 'video'
+  }
+  if mime.startsWith('audio/') {
+    return 'audio'
+  }
+  if mime.startsWith('text/') or /pdf|word|spreadsheet|presentation|json|rtf|opendocument/.test(mime) {
+    return 'document'
+  }
+  if /zip|compressed|x-tar|x-rar|x-7z/.test(mime) {
+    return 'archive'
+  }
+  const extension = fileExtension(file.name)
+  return (Object.keys(EXTENSIONS) as FileKind[]).find(kind => EXTENSIONS[kind].includes(extension)) ?? 'other'
+}
+export const isScreenshot = (name: string) => /screen[\s_.-]?(?:shot|capture)|截屏|截图/i.test(name)
+export fn formatFileSize(bytes: number): string {
+  if bytes >= 1024 ** 3 {
+    return (bytes / 1024 ** 3).toFixed(1) + ' GB'
+  }
+  if bytes >= 1024 ** 2 {
+    return (bytes / 1024 ** 2).toFixed(1) + ' MB'
+  }
+  if bytes >= 1024 {
+    return (bytes / 1024).toFixed(1) + ' KB'
+  }
+  return bytes + ' B'
+}
+fn startOfDay(time: number): Date {
+  const date = new Date(time)
+  date.setHours(0, 0, 0, 0)
+  return date
+}
+fn calendarDate(value: string): number | null {
+  if not /^\d{4}-\d{2}-\d{2}$/.test(value) {
+    return null
+  }
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(year, month - 1, day)
+  return date.getFullYear() == year and date.getMonth() == month - 1 and date.getDate() == day ? date.getTime() : null
+}
+
+# Rule-based local metadata search; no upload, scene recognition, or OCR.
+export fn parseFinderQuery(value: string, now: number): FinderQuery {
+  const query: FinderQuery = {
+    text: '',
+    kinds: [],
+    extensions: [],
+    minBytes: 0,
+    maxBytes: Infinity,
+    after: -Infinity,
+    before: Infinity,
+    screenshots: false,
+    hints: [],
+    errors: [],
+  }
+  let remaining = value.slice(0, 200)
+  const take = (pattern: RegExp, action: (...groups: string[]) => void) => {
+    remaining = remaining.replace(pattern, (_match, ...args) => {
+      action(...args.slice(0, -2))
+      return ' '
+    })
+  }
+  const addKind = (word: string) => {
+    const kind = KIND_WORDS[word.toLowerCase()]
+    if kind {
+      query.kinds.push(kind)
+      query.hints.push(FILE_KINDS.find(item => item.id == kind)!.label)
+    } else {
+      query.errors.push('Unknown type “' + word + '”. Try photo, video, document, audio or archive.')
+    }
+  }
+  take(/\btype:([a-z]+)/gi, word => {
+    if KIND_WORDS[word.toLowerCase()] {
+      addKind(word)
+    } elif Object.values(EXTENSIONS).flat().includes(canonicalExtension(word)) {
+      query.extensions.push(canonicalExtension(word))
+      query.hints.push(word.toUpperCase())
+    } else {
+      addKind(word)
+    }
+  })
+  take(/\bext:([a-z0-9.,]+)/gi, word => {
+    const extensions = word.toLowerCase().split(',').map(item => canonicalExtension(item.replace(/^\./, ''))).filter(Boolean)
+    query.extensions.push(...extensions)
+    query.hints.push(extensions.join(', ').toUpperCase())
+  })
+  take(/\b(after|before):(\S+)/gi, (direction, value) => {
+    const date = calendarDate(value)
+    if date == null {
+      query.errors.push('Use a real date in YYYY-MM-DD format after “' + direction + ':”.')
+      return
+    }
+    if direction.toLowerCase() == 'after' {
+      query.after = Math.max(query.after, date)
+    } else {
+      query.before = Math.min(query.before, date)
+    }
+    query.hints.push(direction.toLowerCase() + ' ' + value)
+  })
+  take(/\b(over|under|larger:|smaller:)\s*(\d+(?:\.\d+)?)\s*(gb|mb|kb|b)\b/gi, (direction, amount, unit) => {
+    const bytes = Number(amount) * 1024 ** ['b', 'kb', 'mb', 'gb'].indexOf(unit.toLowerCase())
+    if not Number.isSafeInteger(Math.ceil(bytes)) {
+      query.errors.push('That file size is too large.')
+      return
+    }
+    const larger = /over|larger/i.test(direction)
+    if larger {
+      query.minBytes = Math.max(query.minBytes, Math.floor(bytes) + 1)
+    } else {
+      query.maxBytes = Math.min(query.maxBytes, Math.ceil(bytes) - 1)
+    }
+    query.hints.push((larger ? 'Over ' : 'Under ') + amount + ' ' + unit.toUpperCase())
+  })
+  const dateRange = (start: Date, end: Date, label: string) => {
+    query.after = Math.max(query.after, start.getTime())
+    query.before = Math.min(query.before, end.getTime())
+    query.hints.push(label + ' · modified')
+  }
+  take(/(?<!\S)(today|yesterday|this week|last week|this month|last month|this year)(?!\S)/gi, phrase => {
+    const start = startOfDay(now), end = startOfDay(now)
+    end.setDate(end.getDate() + 1)
+    switch phrase.toLowerCase() {
+      case 'yesterday':
+        start.setDate(start.getDate() - 1)
+        end.setTime(startOfDay(now).getTime())
+        break
+      case 'this week':
+      case 'last week':
+        {
+          start.setDate(start.getDate() - (start.getDay() + 6) % 7)
+          end.setTime(start.getTime())
+          end.setDate(end.getDate() + 7)
+          if phrase.toLowerCase() == 'last week' {
+            start.setDate(start.getDate() - 7)
+            end.setDate(end.getDate() - 7)
+          }
+          break
+        }
+      case 'this month':
+      case 'last month':
+        start.setDate(1)
+        end.setTime(start.getTime())
+        end.setMonth(end.getMonth() + 1)
+        if phrase.toLowerCase() == 'last month' {
+          start.setMonth(start.getMonth() - 1)
+          end.setMonth(end.getMonth() - 1)
+        }
+        break
+      case 'this year':
+        start.setMonth(0, 1)
+        end.setTime(start.getTime())
+        end.setFullYear(end.getFullYear() + 1)
+        break
+    }
+    dateRange(start, end, phrase)
+  })
+  take(/(?<!\S)(?:last|past)\s+(\d{1,4})\s+days?(?!\S)/gi, amount => {
+    const days = Number(amount)
+    if days < 1 or days > 3650 {
+      query.errors.push('Choose between 1 and 3650 days.')
+      return
+    }
+    const start = startOfDay(now), end = startOfDay(now)
+    start.setDate(start.getDate() - days + 1)
+    end.setDate(end.getDate() + 1)
+    dateRange(start, end, 'Last ' + days + ' days')
+  })
+  take(/(?<!\S)screenshots?(?!\S)/gi, () => {
+    query.screenshots = true
+    query.hints.push('Screenshot filenames')
+  })
+  take(/(?<!\S)(photos?|images?|pictures?|videos?|movies?|documents?|docs|audio|music|songs?|archives?)(?!\S)/gi, addKind)
+  take(/(?<!\S)(pdfs?|jpe?gs?|pngs?|mp4s?|zips?)(?!\S)/gi, word => {
+    const extension = canonicalExtension(word.toLowerCase().replace(/s$/, ''))
+    query.extensions.push(extension)
+    query.hints.push(extension.toUpperCase())
+  })
+  query.kinds = [...new Set(query.kinds)]
+  query.extensions = [...new Set(query.extensions)]
+  query.hints = [...new Set(query.hints)]
+  query.text = remaining.replace(/(?<!\S)(?:files?|modified|from|and)(?!\S)/gi, ' ').replace(/\s+/g, ' ').trim()
+  if query.after >= query.before {
+    query.errors.push('The date filters do not overlap.')
+  }
+  if query.minBytes > query.maxBytes {
+    query.errors.push('The size filters do not overlap.')
+  }
+  return query
+}
+export fn findFiles<T extends FileFacts>(files: T[], query: FinderQuery, filters: FinderFilters = {}): T[] {
+  if query.errors.length {
+    return []
+  }
+  const candidates = files.filter(file => {
+    const kind = fileKind(file)
+    return (filters.kind == undefined or filters.kind == 'all' or filters.kind == kind) and (not query.kinds.length or query.kinds.includes(kind)) and (not query.extensions.length or query.extensions.includes(fileExtension(file.name))) and file.size >= Math.max(query.minBytes, filters.minBytes ?? 0) and file.size <= query.maxBytes and file.modified >= Math.max(query.after, filters.after ?? -Infinity) and file.modified < query.before and (not query.screenshots or isScreenshot(file.name))
+  })
+  const byId = new Map(candidates.map(file => [file.id, file]))
+  const ranked = searchDocuments(candidates.map(file => ({
+    id: file.id,
+    category: 'files',
+    title: file.name,
+    subtitle: '',
+    icon: '',
+    appId: 'finder',
+    keywords: (file.path ?? '') + ' ' + file.type + ' ' + fileExtension(file.name),
+    updated: file.modified,
+  })), query.text, 'files', candidates.length).map(result => byId.get(result.id)!)
+  const sort = filters.sort ?? 'relevance'
+  if sort == 'relevance' {
+    return ranked
+  }
+  return ranked.sort((a, b) => (sort == 'largest' ? b.size - a.size : sort == 'newest' ? b.modified - a.modified : sort == 'oldest' ? a.modified - b.modified : a.name.localeCompare(b.name)) or a.name.localeCompare(b.name) or a.id.localeCompare(b.id))
+}

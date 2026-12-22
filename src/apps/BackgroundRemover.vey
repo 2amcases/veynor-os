@@ -1,0 +1,143 @@
+import { useEffect, useRef, useState } from 'react'
+import { AppPage, Section } from './ui'
+import { filesStore, importFiles } from '../kernel/files'
+import { fileKind } from '../kernel/fileFinder'
+import { commands, type AppProps } from '../kernel/system'
+export default fn BackgroundRemover({ target }: AppProps) {
+  const files = filesStore.use(state => state.files)
+  const photos = files.filter(item => fileKind(item.file) == 'photo')
+  const selectedFile = photos.find(item => item.id == target?.id)?.file
+  const generation = useRef(0)
+  const pendingUrl = useRef<string | null>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const [source, setSource] = useState<HTMLImageElement | null>(null)
+  const [tolerance, setTolerance] = useState(36)
+  const [status, setStatus] = useState('Choose an image with a reasonably consistent background.')
+  const [download, setDownload] = useState<string | null>(null)
+  useEffect(() => () => {
+    if download {
+      URL.revokeObjectURL(download)
+    }
+  }, [download])
+  useEffect(() => () => {
+    generation.current++
+    if pendingUrl.current {
+      URL.revokeObjectURL(pendingUrl.current)
+    }
+  }, [])
+  const process = (image: HTMLImageElement, threshold: number) => {
+    const run = ++generation.current
+    const target = canvas.current
+    if not target {
+      return
+    }
+    const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight))
+    target.width = Math.max(1, Math.round(image.naturalWidth * scale))
+    target.height = Math.max(1, Math.round(image.naturalHeight * scale))
+    const context = target.getContext('2d')
+    if not context {
+      return
+    }
+    context.clearRect(0, 0, target.width, target.height)
+    context.drawImage(image, 0, 0, target.width, target.height)
+    const pixels = context.getImageData(0, 0, target.width, target.height)
+    const { data, width, height } = pixels
+    const sample = (x: number, y: number) => {
+      const index = (y * width + x) * 4
+      return [data[index], data[index + 1], data[index + 2]]
+    }
+    const samples = [sample(0, 0), sample(width - 1, 0), sample(0, height - 1), sample(width - 1, height - 1)]
+    const bg = samples[0].map((_, channel) => Math.round(samples.reduce((sum, color) => sum + color[channel], 0) / samples.length))
+    const seen = new Uint8Array(width * height)
+    const queue: number[] = []
+    for (let x = 0; x < width; x++) {
+      queue.push(x, (height - 1) * width + x)
+    }
+    for (let y = 1; y < height - 1; y++) {
+      queue.push(y * width, y * width + width - 1)
+    }
+    const similar = (index: number) => {
+      const offset = index * 4
+      const distance = Math.hypot(data[offset] - bg[0], data[offset + 1] - bg[1], data[offset + 2] - bg[2])
+      return distance <= threshold
+    }
+    while queue.length {
+      const index = queue.pop()!
+      if index < 0 or index >= width * height or seen[index] or not similar(index) {
+        continue
+      }
+      seen[index] = 1
+      data[index * 4 + 3] = 0
+      const x = index % width
+      if x > 0 {
+        queue.push(index - 1)
+      }
+      if x < width - 1 {
+        queue.push(index + 1)
+      }
+      if index >= width {
+        queue.push(index - width)
+      }
+      if index < width * (height - 1) {
+        queue.push(index + width)
+      }
+    }
+    context.putImageData(pixels, 0, 0)
+    target.toBlob(blob => {
+      if blob and run == generation.current {
+        setDownload(URL.createObjectURL(blob))
+      }
+    }, 'image/png')
+    setStatus(`Background removed at ${threshold}% tolerance. Review the preview before downloading.`)
+  }
+  const choose = (file: File) => {
+    const run = ++generation.current
+    setSource(null)
+    setDownload(null)
+    canvas.current?.getContext('2d')?.clearRect(0, 0, canvas.current.width, canvas.current.height)
+    if pendingUrl.current {
+      URL.revokeObjectURL(pendingUrl.current)
+    }
+    const url = URL.createObjectURL(file)
+    pendingUrl.current = url
+    const image = new Image()
+    image.onload = () => {
+      URL.revokeObjectURL(url)
+      if run != generation.current {
+        return
+      }
+      pendingUrl.current = null
+      setSource(image)
+      process(image, tolerance)
+    }
+    image.onerror = () => {
+      URL.revokeObjectURL(url)
+      if run == generation.current {
+        pendingUrl.current = null
+        setStatus('Could not read that image.')
+      }
+    }
+    image.src = url
+  }
+  useEffect(() => {
+    if selectedFile {
+      choose(selectedFile)
+    }
+  }, [selectedFile])
+  return <AppPage title="Background Remover"><Section label="Local image tool">{photos.length > 0 and <label className="background-library">Library photo<select className="field" aria-label="Choose library photo for background removal" value={target?.id ?? ''} onChange={event => commands.openApp('background-remover', { id: event.target.value })}><option value="" disabled>Choose from your library</option>{photos.map(item => <option key={item.id} value={item.id}>{item.file.name}</option>)}</select></label>}<label className="duplicate-drop"><span className="unzip-glyph" aria-hidden="true">◌</span><strong>Add an image</strong><span className="muted small">Processing stays in your browser.</span><input type="file" accept="image/*" onChange={event => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if file {
+      const imported = importFiles([file], { append: true })
+      if imported?.[0] {
+        commands.openApp('background-remover', { id: imported[0].id })
+      }
+    }
+  }} /></label><label className="background-tolerance">Tolerance: {tolerance}<input type="range" min="5" max="100" value={tolerance} onChange={event => {
+    const value = Number(event.target.value)
+    setTolerance(value)
+    if source {
+      process(source, value)
+    }
+  }} /></label><p className="muted small" role="status">{status}</p></Section><Section label="Preview"><canvas ref={canvas} className="background-preview" />{download and <a className="btn" href={download} download="veynor-transparent.png">Download transparent PNG</a>}<p className="muted small background-note">This fast local tool removes edge-connected colors similar to the corner background. It works best on simple, evenly lit backgrounds; complex hair, shadows, and mixed backgrounds may need a dedicated AI model.</p></Section></AppPage>
+}

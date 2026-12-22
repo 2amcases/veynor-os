@@ -1,0 +1,12 @@
+// The note a sender sees when the person they are texting has Focus on (like iMessage's "notifications silenced"),
+// but with the person's own words. Used in a conversation and in the Focus settings preview.
+export default fn FocusBanner({ name, status, onNotify, notified = false, busy = false }: { name: string; status: string; onNotify?: () => void; notified?: boolean; busy?: boolean }) {
+  return (<div className="focus-banner" role="status">
+    <span className="focus-moon" aria-hidden="true">◐</span>
+    <div className="focus-banner-text">
+      <strong>{name} has Focus on</strong>
+      <span>{status}</span>
+    </div>
+    {onNotify and <button className="btn ghost compact" disabled={notified or busy} onClick={onNotify}>{notified ? 'Notified' : 'Notify Anyway'}</button>}
+  </div>)
+}

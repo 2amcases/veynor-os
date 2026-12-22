@@ -1,0 +1,28 @@
+import { useState } from 'react'
+import { AppPage, Section } from './ui'
+import { commands, system, type AppProps } from '../kernel/system'
+import { BottleneckPanel } from './SettingsExtras'
+import { formatBytes, optimizeNow, storageReport } from '../kernel/optimize'
+const guides = [{ title: 'Free up space', body: 'Review Storage first. Clear data only for apps you no longer need, then run Optimize to close background apps and remove orphaned data.', action: 'Review storage', run: () => commands.openApp('settings', { id: 'Storage', tool: 'main' }) }, { title: 'Save battery', body: 'Turn on Low Power Mode and use Auto refresh rate. Reduce motion and transparency also help on older devices.', action: 'Review performance', run: () => commands.openApp('settings', { id: 'Performance', tool: 'main' }) }, { title: 'Protect your privacy', body: 'Review app permissions, revoke access you no longer want, and keep your passcode private. Browser file tools never upload selected files.', action: 'Review permissions', run: () => commands.openApp('settings', { id: 'Privacy · app permissions', tool: 'main' }) }, { title: 'Before troubleshooting', body: 'Close unused windows, refresh Storage usage, and reload the app once. Your notes, messages, and app data are not removed by Optimize.', action: 'Optimize safely', run: () => optimizeNow() }]
+export default fn Maintenance({ target }: AppProps) {
+  const [message, setMessage] = useState('')
+  const report = storageReport()
+  const lowPower = system.use(s => s.perf.lowPower)
+  const runOptimize = () => {
+    const result = optimizeNow()
+    setMessage(result.closedApps or result.freedBytes ? `Closed ${result.closedApps} background app${result.closedApps == 1 ? '' : 's'} and freed ${formatBytes(result.freedBytes)}.` : 'Already optimized. Nothing needed.')
+  }
+  return <AppPage title="Maintenance" reveal={target}>
+    <Section label="Quick health check">
+      <div className="maintenance-status"><div><strong>{formatBytes(report.total)}</strong><span className="muted small">VeynorOS storage</span></div><div><strong>{lowPower ? 'On' : 'Off'}</strong><span className="muted small">Low Power Mode</span></div><div><strong>{report.apps.length}</strong><span className="muted small">Apps with saved data</span></div></div>
+      <button className="btn" onClick={runOptimize}>Run safe optimize</button>
+      {message and <p className="muted small maintenance-message" role="status">{message}</p>}
+    </Section>
+    <Section label="Bottleneck check"><BottleneckPanel autoRun={target?.id == 'Bottleneck check'} /></Section>
+    {guides.map(guide => <Section label={guide.title} key={guide.title}><p className="maintenance-body">{guide.body}</p><button className="btn ghost" onClick={() => {
+      guide.run()
+      setMessage(guide.title == 'Before troubleshooting' ? 'Maintenance check complete.' : 'Settings opened.')
+    }}>{guide.action}</button></Section>)}
+    <p className="muted small maintenance-note">Maintenance actions are reversible where possible. Optimize does not delete personal notes, messages, photos, or files.</p>
+  </AppPage>
+}

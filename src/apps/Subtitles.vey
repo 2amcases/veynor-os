@@ -1,0 +1,194 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { commands, hasPermission, requestPermission, system, type AppProps } from '../kernel/system'
+import { LANGUAGES, langName, translate } from '../kernel/translate'
+import { formatTime } from '../kernel/media'
+import type { WhisperMessage, WhisperRequest } from './whisper.worker'
+import { engineLabel, LangSelect } from './TranslateText'
+import { AppPage, Section } from './ui'
+
+# Subtitle generation: Whisper transcribes the file on this device, you fix
+# any mistakes, optionally translate, then download .srt or .vtt.
+interface Cue { start: number; end: number; text: string }
+const MODELS = { fast: 'onnx-community/whisper-tiny', accurate: 'onnx-community/whisper-base' } as const
+const stamp = (s: number, sep: ',' | '.') => {
+  const ms = Math.round(s * 1000)
+  const h = Math.floor(ms / 3_600_000), m = Math.floor(ms / 60_000) % 60, sec = Math.floor(ms / 1000) % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}${sep}${String(ms % 1000).padStart(3, '0')}`
+}
+export const toSrt = (cues: Cue[]) => cues.map((c, i) => `${i + 1}
+${stamp(c.start, ',')} --> ${stamp(c.end, ',')}
+${c.text}
+`).join('\n')
+export const toVtt = (cues: Cue[]) => `WEBVTT
+
+${cues.map(c => `${stamp(c.start, '.')} --> ${stamp(c.end, '.')}
+${c.text}
+`).join('\n')}`
+async fn decode(file: File): Promise<Float32Array> {
+  const ctx = new AudioContext({ sampleRate: 16_000 })  # Whisper expects 16 kHz mono
+  try {
+    const buf = await ctx.decodeAudioData(await file.arrayBuffer())
+    if buf.numberOfChannels == 1 {  # a copy, so it can be transferred
+      return new Float32Array(buf.getChannelData(0))
+    }
+    const out = new Float32Array(buf.length)
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const d = buf.getChannelData(c)
+      for (let i = 0; i < d.length; i++) {
+        out[i] += d[i] / buf.numberOfChannels
+      }
+    }
+    return out
+  } finally {
+    void ctx.close()
+  }
+}
+export default fn Subtitles({ appId }: AppProps) {
+  const [file, setFile] = useState<File | null>(null)
+  const [lang, setLang] = useState('auto')
+  const [quality, setQuality] = useState<keyof typeof MODELS>('fast')
+  const [cues, setCues] = useState<Cue[]>([])
+  const [status, setStatus] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [elapsed, setElapsed] = useState(0)
+  const [toLang, setToLang] = useState('es')
+  const [subLang, setSubLang] = useState('')
+  const perf = system.use(state => state.perf)
+  const eink = system.use(state => state.eink)
+  const worker = useRef<Worker | null>(null)
+  const video = useRef<HTMLVideoElement>(null)
+  const fileUrl = useMemo(() => file ? URL.createObjectURL(file) : '', [file])
+  useEffect(() => () => {
+    if fileUrl {
+      URL.revokeObjectURL(fileUrl)
+    }
+  }, [fileUrl])
+  const vttUrl = useMemo(() => cues.length ? URL.createObjectURL(new Blob([toVtt(cues)], { type: 'text/vtt' })) : '', [cues])
+  useEffect(() => () => {
+    if vttUrl {
+      URL.revokeObjectURL(vttUrl)
+    }
+  }, [vttUrl])
+  useEffect(() => () => worker.current?.terminate(), [])
+  useEffect(() => {
+    if not busy {
+      return
+    }
+    const start = Date.now()
+    const t = setInterval(() => setElapsed((Date.now() - start) / 1000), 1000)
+    return () => clearInterval(t)
+  }, [busy])
+  const generate = async () => {
+    if not file {
+      return
+    }
+    # The speech model downloads from Hugging Face the first time.
+    if not hasPermission(appId, 'network') and not (await requestPermission(appId, 'network')) {
+      setStatus('Internet access is needed once to download the speech model.')
+      return
+    }
+    setBusy(true)
+    setCues([])
+    setElapsed(0)
+    setStatus('Reading audio…')
+    let audio: Float32Array
+    try {
+      audio = await decode(file)
+    } catch {
+      setStatus('Couldn\'t read the audio in this file. Try an MP4, WebM, MP3, M4A or WAV.')
+      setBusy(false)
+      return
+    }
+    const dur = audio.length / 16_000  # read before the buffer is handed to the worker
+    worker.current ??= new Worker(new URL('./whisper.worker.vey', import.meta.url), { type: 'module' })
+    worker.current.onmessage = (e: MessageEvent<WhisperMessage>) => {
+      const m = e.data
+      if m.type == 'download' {
+        setStatus(`Downloading the speech model (first time only)… ${m.percent}%`)
+      } elif m.type == 'transcribing' {
+        setStatus(`Transcribing ${formatTime(dur)} of audio on this device…`)
+      } elif m.type == 'error' {
+        setStatus(`Transcription failed: ${m.message}`)
+        setBusy(false)
+      } else {
+        const next = m.chunks.map((c, i) => ({ start: c.timestamp[0] ?? 0, end: c.timestamp[1] ?? m.chunks[i + 1]?.timestamp[0] ?? dur, text: c.text.trim() })).filter(c => c.text)
+        setCues(next)
+        setSubLang(lang == 'auto' ? '' : lang)
+        setBusy(false)
+        setStatus(next.length ? `${next.length} subtitles. Check them, then download.` : 'No speech was found in this file.')
+      }
+    }
+    const msg: WhisperRequest = { audio, model: MODELS[quality], language: lang == 'auto' ? null : lang, threads: system.get().tuning.workerThreads }
+    worker.current.postMessage(msg, [audio.buffer])
+  }
+  const translateAll = async () => {
+    setBusy(true)
+    try {
+      const out: Cue[] = []
+      let engine = ''
+      for (let i = 0; i < cues.length; i++) {
+        setStatus(`Translating subtitle ${i + 1} of ${cues.length}…`)
+        const r = await translate(cues[i].text, subLang or 'auto', toLang, appId)
+        engine = engineLabel(r.engine)
+        out.push({ ...cues[i], text: r.text })
+      }
+      setCues(out)
+      setSubLang(toLang)
+      setStatus(`Translated to ${langName(toLang)}. ${engine}`)
+    } catch (e) {
+      setStatus((e as Error).message)
+    }
+    setBusy(false)
+  }
+  const download = (kind: 'srt' | 'vtt') => {
+    const url = URL.createObjectURL(new Blob([kind == 'srt' ? toSrt(cues) : toVtt(cues)], { type: 'text/plain' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${file?.name.replace(/\.[^.]+$/, '') ?? 'subtitles'}${subLang ? `.${subLang}` : ''}.${kind}`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+  const edit = (i: number, text: string) => setCues(c => c.map((x, j) => j == i ? { ...x, text } : x))
+  const isVideo = file?.type.startsWith('video/')
+  return (<AppPage title="Accessibility">
+    <Section label="Motion and display">
+      <div className="toggle-row"><span>Reduce motion<span className="muted">Keep animations and movement to a minimum.</span></span><button role="switch" aria-label="Reduce motion" aria-checked={perf.reduceMotion or perf.lowPower} disabled={perf.lowPower} className={`switch ${perf.reduceMotion or perf.lowPower ? 'on' : ''}`} onClick={() => commands.setPerf({ reduceMotion: not perf.reduceMotion })} /></div>
+      <div className="toggle-row"><span>Reduce transparency<span className="muted">Use solid surfaces instead of blur.</span></span><button role="switch" aria-label="Reduce transparency" aria-checked={perf.reduceTransparency or perf.lowPower} disabled={perf.lowPower} className={`switch ${perf.reduceTransparency or perf.lowPower ? 'on' : ''}`} onClick={() => commands.setPerf({ reduceTransparency: not perf.reduceTransparency })} /></div>
+      <div className="toggle-row"><span>E-ink display<span className="muted">Use the optional paper-style display mode.</span></span><button role="switch" aria-label="E-ink display" aria-checked={eink} className={`switch ${eink ? 'on' : ''}`} onClick={() => commands.setEink(not eink)} /></div>
+    </Section>
+    <Section label="Subtitles"><p className="muted small">Create captions for selected videos or audio, review the text, and export subtitles.</p></Section>
+    <Section label="Video or audio">
+      <input className="field" type="file" accept="video/*,audio/*" disabled={busy} onChange={e => {
+        const f = e.target.files?.[0]
+        if f {
+          setFile(f)
+          setCues([])
+          setStatus('')
+        }
+      }} />
+      {file and (isVideo ? <video ref={video} className="sub-video" src={fileUrl} controls>{vttUrl and <track key={vttUrl} kind="subtitles" src={vttUrl} srcLang={subLang or 'und'} label="Veynor" default />}</video> : <audio className="sub-audio" src={fileUrl} controls />)}
+      <div className="translate-langs">
+        <div><div className="muted small">Spoken language</div><select className="field" value={lang} disabled={busy} onChange={e => setLang(e.target.value)}><option value="auto">Detect</option>{LANGUAGES.map(l => <option key={l.code} value={l.code}>{l.name}</option>)}</select></div>
+        <div><div className="muted small">Quality</div><select className="field" value={quality} disabled={busy} onChange={e => setQuality(e.target.value as keyof typeof MODELS)}><option value="fast">Fast (40 MB model)</option><option value="accurate">Accurate (80 MB model)</option></select></div>
+      </div>
+      <button className="btn" disabled={not file or busy} onClick={generate}>{busy ? 'Working…' : 'Generate subtitles'}</button>
+      {status and <p className="small sub-status" role="status">{status}{busy and elapsed > 2 ? ` (${formatTime(elapsed)})` : ''}</p>}
+    </Section>
+    {!!cues.length and <>
+      <Section label="Download">
+        <div className="row gap-sm"><button className="btn" onClick={() => download('srt')}>Download .srt</button><button className="btn ghost" onClick={() => download('vtt')}>Download .vtt</button></div>
+        <div className="translate-langs sub-translate"><LangSelect label="Translate to" value={toLang} onChange={setToLang} /><button className="btn ghost" disabled={busy} onClick={translateAll}>Translate subtitles</button></div>
+      </Section>
+      <Section label={`${cues.length} subtitles · tap a time to jump there`}><div className="list">{cues.map((c, i) => (<div className="sub-cue" key={i}>
+        <button className="sub-time small" onClick={() => {
+          if video.current {
+            video.current.currentTime = c.start
+            void video.current.play()
+          }
+        }}>{formatTime(c.start)}→ {formatTime(c.end)}</button>
+        <textarea className="field" rows={2} value={c.text} onChange={e => edit(i, e.target.value)} />
+      </div>))}</div></Section>
+    </>}
+    <p className="muted small translate-note">Transcription runs on this device with Whisper, so your video is never uploaded. The model downloads once from Hugging Face and is reused after that. Expect about 1 minute of work per 5–10 minutes of audio on a laptop.</p>
+  </AppPage>)
+}

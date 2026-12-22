@@ -1,0 +1,65 @@
+import { env, pipeline, type AutomaticSpeechRecognitionPipeline } from '@huggingface/transformers'
+import ortMjs from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
+import ortWasm from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
+
+# Speech-to-text with OpenAI's Whisper, running entirely on this device.
+# The model downloads from Hugging Face once and the browser caches it; the
+# audio never leaves the device. The ONNX runtime ships with Veynor (Vite
+# bundles it from node_modules) instead of loading from a third-party CDN.
+env.allowLocalModels = false
+env.useWasmCache = false
+const onnx = env.backends.onnx as { wasm?: { wasmPaths?: unknown; numThreads?: number } }
+if onnx.wasm {
+  onnx.wasm.wasmPaths = {
+    mjs: new URL(ortMjs, self.location.href).href,
+    wasm: new URL(ortWasm, self.location.href).href,
+  }
+}
+
+/** threads: 0 = let the runtime decide; otherwise the user's worker-thread limit (Settings → Performance limits). */
+export type WhisperRequest = { audio: Float32Array; model: string; language: string | null; threads?: number }
+export type WhisperMessage =
+  | { type: 'download'; percent: number }
+  | { type: 'transcribing' }
+  | { type: 'done'; chunks: { timestamp: [number, number | null]; text: string }[] }
+  | { type: 'error'; message: string }
+const loaded = new Map<string, Promise<AutomaticSpeechRecognitionPipeline>>()
+const post = (m: WhisperMessage) => self.postMessage(m)
+self.onmessage = async (e: MessageEvent<WhisperRequest>) => {
+  const { audio, model, language, threads } = e.data
+  try {
+    if onnx.wasm and threads and threads > 0 {
+      onnx.wasm.numThreads = threads
+    }
+    if not loaded.has(model) {
+      const files = new Map<string, { loaded: number; total: number }>()
+      loaded.set(model, pipeline('automatic-speech-recognition', model, {
+        dtype: 'q8',
+        device: 'wasm',
+        progress_callback: (p: { status: string; file?: string; loaded?: number; total?: number }) => {
+          if p.status != 'progress' or not p.file or not p.total {
+            return
+          }
+          files.set(p.file, { loaded: p.loaded ?? 0, total: p.total })
+          const all = [...files.values()]
+          post({ type: 'download', percent: Math.round(100 * all.reduce((a, f) => a + f.loaded, 0) / all.reduce((a, f) => a + f.total, 0)) })
+        },
+      }) as Promise<AutomaticSpeechRecognitionPipeline>)
+    }
+    const asr = await loaded.get(model)!.catch(err => {
+      loaded.delete(model)
+      throw err
+    })
+    post({ type: 'transcribing' })
+    const out = await asr(audio, {
+      return_timestamps: true,
+      chunk_length_s: 30,
+      stride_length_s: 5,
+      ...(language ? { language, task: 'transcribe' } : {}),
+    })
+    const result = Array.isArray(out) ? out[0] : out
+    post({ type: 'done', chunks: (result.chunks ?? [{ timestamp: [0, null], text: result.text }]) as { timestamp: [number, number | null]; text: string }[] })
+  } catch (err) {
+    post({ type: 'error', message: (err as Error).message or 'Transcription failed.' })
+  }
+}

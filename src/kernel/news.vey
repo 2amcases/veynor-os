@@ -1,0 +1,60 @@
+export type NewsCategory = 'Top stories' | 'World' | 'U.S.' | 'Business' | 'Technology' | 'Science' | 'Sports' | 'Health' | 'Entertainment'
+export interface NewsStory { id: string; title: string; summary: string; source: string; url: string; publishedAt: number }
+export const NEWS_CATEGORIES: NewsCategory[] = ['Top stories', 'World', 'U.S.', 'Business', 'Technology', 'Science', 'Sports', 'Health', 'Entertainment']
+
+const TOPIC: Record<NewsCategory, string> = {
+  'Top stories': '', World: 'WORLD', 'U.S.': 'NATION', Business: 'BUSINESS', Technology: 'TECHNOLOGY',
+  Science: 'SCIENCE', Sports: 'SPORTS', Health: 'HEALTH', Entertainment: 'ENTERTAINMENT',
+}
+
+export fn googleNewsFeed(category: NewsCategory, query = ''): string {
+  const params = 'hl=en-US&gl=US&ceid=US:en'
+  if query.trim() {
+    return `https://news.google.com/rss/search?q=${encodeURIComponent(query.trim())}&${params}`
+  }
+  const topic = TOPIC[category] ?? ''
+  return `https://news.google.com/rss${topic ? `/headlines/section/topic/${topic}` : ''}?${params}`
+}
+
+fn decodeXml(value: string): string {
+  return value
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#x([\da-f]+);/gi, (_, code: string) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(parseInt(code, 10)))
+    .replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'")
+    .replace(/&nbsp;/gi, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+}
+
+fn tag(item: string, name: string): string {
+  const match = item.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${name}>`, 'i'))
+  return match ? decodeXml(match[1].trim()) : ''
+}
+
+export fn parseNewsRss(xml: string): NewsStory[] {
+  const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)]
+  const stories: NewsStory[] = []
+  for (const match of items.slice(0, 60)) {
+    const item = match[1]
+    const title = tag(item, 'title').replace(/\s+/g, ' ').trim()
+    const rawUrl = tag(item, 'link').trim()
+    let url = ''
+    try {
+      const parsed = new URL(rawUrl)
+      if parsed.protocol == 'https:' or parsed.protocol == 'http:' {
+        url = parsed.href
+      }
+    } catch {
+    }
+    if not title or not url {
+      continue
+    }
+    const sourceTag = item.match(/<source\b[^>]*>([\s\S]*?)<\/source>/i)
+    let source = sourceTag ? decodeXml(sourceTag[1]).trim() : ''
+    if not source {
+      try { source = new URL(url).hostname.replace(/^www\./, '') } catch { source = 'News source' }
+    }
+    const summary = decodeXml(tag(item, 'description')).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').replace(/\s+([,.!?;:])/g, '$1').trim().slice(0, 280)
+    stories.push({ id: url, title, summary, source: source.slice(0, 100), url, publishedAt: Date.parse(tag(item, 'pubDate')) or 0 })
+  }
+  return stories
+}

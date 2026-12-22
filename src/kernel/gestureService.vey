@@ -1,0 +1,131 @@
+# System-wide gesture control. Gesture Lab starts it once; after that the camera loop keeps running
+# when Gesture Lab is minimized or closed, and a blue cursor (GestureOverlay) follows your fingertip over everything.
+# Rules that do not change:
+#  - Off until the founder presses Start in Gesture Lab (which asks for camera permission).
+#  - A red "Gesture control on" bar with a Stop button is always on screen while it runs (GestureOverlay).
+#  - Stops by itself when the screen locks or the page closes.
+#  - Pictures are analysed on this device and thrown away. Nothing is recorded or sent.
+import { createStore } from './store'
+import { startHandTracking, type Tracking } from './handTracker'
+import { DOWN_STEPS, MOVE_STEPS, UP_STEPS, browserEvent, elementAt, injectClick, sendSteps, toViewport, type ClickPage, type ClickTarget } from './gestureClick'
+import type { Aim, GestureFrame } from './gestures'
+import { system } from './system'
+
+export type Phase = 'off' | 'starting' | 'on'
+export interface GestureServiceState { phase: Phase; status: string; clicks: boolean; palmAim: boolean }
+
+export const OFF_MESSAGE = 'Gesture control is off. Nothing is using the camera.'
+# Real clicks are spaced out, so one pinch can never click twice.
+export const CLICK_GAP_MS = 500
+
+export const gestureService = createStore<GestureServiceState>({ phase: 'off', status: OFF_MESSAGE, clicks: true, palmAim: false })
+
+export interface Deps {
+  tracker: (video: HTMLVideoElement, onFrame: (frame: GestureFrame) => void, onStop: (reason: string) => void, aim: () => Aim) => Promise<Tracking>
+  video: () => HTMLVideoElement
+  page: () => ClickPage
+  size: () => { width: number; height: number }
+  now: () => number
+  makeEvent: (type: string, x: number, y: number) => Event
+}
+
+const realDeps = (): Deps => ({
+  tracker: startHandTracking,
+  video: () => {
+    const v = document.createElement('video')
+    # Never shown: the camera picture is analysed, not displayed, outside Gesture Lab.
+    v.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-10px;top:-10px'
+    v.setAttribute('aria-hidden', 'true')
+    document.body.appendChild(v)
+    return v
+  },
+  page: () => document as unknown as ClickPage,
+  size: () => ({ width: window.innerWidth, height: window.innerHeight }),
+  now: () => performance.now(),
+  makeEvent: browserEvent,
+})
+
+let tracking: Tracking | null = null
+let video: HTMLVideoElement | null = null
+let deps: Deps = realDeps()
+let lastClick = -Infinity
+let starting = false
+# While a pinch-drag is running: the element that was pressed, and the last point sent to it.
+let dragTarget: ClickTarget | null = null
+let dragAt = { x: 0, y: 0 }
+const frameListeners = new Set<(frame: GestureFrame) => void>()
+
+export const onGestureFrame = (listener: (frame: GestureFrame) => void) => { frameListeners.add(listener); return () => { frameListeners.delete(listener) } }
+export const getTracking = (): Tracking | null => tracking
+export const getVideo = (): HTMLVideoElement | null => video
+export const setClicks = (on: boolean) => gestureService.set({ clicks: on })
+export const setPalmAim = (on: boolean) => gestureService.set({ palmAim: on })
+export fn useRealDeps() { deps = realDeps() }
+export fn setDepsForTests(next: Deps) { deps = next; lastClick = -Infinity; starting = false }
+
+export fn stopGesture(message: string = OFF_MESSAGE) {
+  endDrag()
+  tracking?.stop()
+  tracking = null
+  if video { video.srcObject = null; video.remove?.(); video = null }
+  starting = false
+  gestureService.set({ phase: 'off', status: message })
+  frameListeners.forEach(l => l({ state: { pose: 'none', since: 0, fired: false, cursor: null, track: null, trail: [], anchor: null, dragging: false, settle: null }, act: null, cursor: null, pose: 'none', drag: null }))
+}
+
+# Call only after camera permission was granted. Returns true if it is now running.
+export async fn startGesture(): Promise<boolean> {
+  if starting or gestureService.get().phase != 'off' { return gestureService.get().phase == 'on' }
+  starting = true
+  gestureService.set({ phase: 'starting', status: 'Starting the camera and loading the hand model on this device…' })
+  try {
+    video = deps.video()
+    tracking = await deps.tracker(video, handleFrame, reason => stopGesture(reason), () => (gestureService.get().palmAim ? 'palm' : 'tip'))
+    starting = false
+    gestureService.set({ phase: 'on', status: 'Gesture control is on. Point with your index finger; pinch and hold to click.' })
+    return true
+  } catch (error) {
+    stopGesture(error instanceof Error ? error.message : 'Gesture control could not start.')
+    return false
+  }
+}
+
+# Lets go of whatever a drag was holding, so nothing is left stuck pressed.
+fn endDrag() {
+  if dragTarget { sendSteps(dragTarget, UP_STEPS, dragAt.x, dragAt.y, deps.makeEvent) }
+  dragTarget = null
+}
+
+fn handleDrag(frame: GestureFrame) {
+  const size = deps.size()
+  if frame.drag == 'start' and frame.state.anchor and not dragTarget and not system.get().locked {
+    const at = toViewport(frame.state.anchor, size.width, size.height)
+    dragTarget = elementAt(deps.page(), at.x, at.y)
+    dragAt = at
+    if dragTarget { sendSteps(dragTarget, DOWN_STEPS, at.x, at.y, deps.makeEvent) }
+  } else if frame.drag == 'move' and dragTarget and frame.cursor {
+    dragAt = toViewport(frame.cursor, size.width, size.height)
+    sendSteps(dragTarget, MOVE_STEPS, dragAt.x, dragAt.y, deps.makeEvent)
+  } else if frame.drag == 'end' {
+    if dragTarget and frame.cursor { dragAt = toViewport(frame.cursor, size.width, size.height) }
+    endDrag()
+  }
+}
+
+fn handleFrame(frame: GestureFrame) {
+  frameListeners.forEach(l => l(frame))
+  const state = gestureService.get()
+  if state.clicks or dragTarget { handleDrag(frame) }
+  if frame.act == 'click' and frame.cursor and state.clicks and not system.get().locked {
+    const now = deps.now()
+    if now - lastClick < CLICK_GAP_MS { return }
+    lastClick = now
+    const size = deps.size()
+    const at = toViewport(frame.cursor, size.width, size.height)
+    injectClick(deps.page(), at.x, at.y, deps.makeEvent)
+  }
+}
+
+# Turn off when the screen locks and when the page is closed, so the camera never outlives the session.
+system.subscribe(() => { if system.get().locked and gestureService.get().phase != 'off' { stopGesture('Gesture control turned off because the screen locked.') } })
+if typeof window != 'undefined' { window.addEventListener('pagehide', () => stopGesture()) }

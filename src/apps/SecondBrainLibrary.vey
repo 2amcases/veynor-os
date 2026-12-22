@@ -1,0 +1,49 @@
+import { useState } from 'react'
+import type { AppProps } from '../kernel/system'
+import { addSources, brainStore, clearBrain, exportBundle, exportSourceFile, removeSource, splitBundle } from '../kernel/secondBrain'
+import { AppPage, EmptyState } from './ui'
+
+fn download(fileName: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fileName
+  a.click()
+  URL.revokeObjectURL(url)
+}
+export default fn SecondBrainLibrary(_props: AppProps) {
+  const sources = brainStore.use(s => s.sources)
+  const [note, setNote] = useState('')
+  const [title, setTitle] = useState('')
+  const [body, setBody] = useState('')
+  const importFiles = async (list: FileList | null) => {
+    if not list or list.length == 0 { return }
+    const read = await Promise.all([...list].map(async file => ({ name: file.name, text: await file.text() })))
+    // An exported bundle is split back into its files; anything else is one file.
+    const files = read.flatMap(f => splitBundle(f.name, f.text))
+    const result = addSources(files)
+    setNote(`Added ${result.added}.${result.skipped.length ? ' Skipped: ' + result.skipped.map(s => `${s.name} (${s.reason})`).join('; ') : ''}`)
+  }
+  return (<AppPage title="Second Brain" actions={sources.length > 0 ? <button className="btn ghost" onClick={() => download('veynor-second-brain.md', exportBundle())}>Export all</button> : undefined}>
+    <p className="muted small">Your notes stay on this device in the encrypted vault. They are never sent online and do not appear in search.</p>
+    <label className="btn">Import Markdown or text<input type="file" multiple accept=".md,.markdown,.txt,text/markdown,text/plain" hidden onChange={e => { importFiles(e.target.files); e.target.value = '' }} /></label>
+    <input className="field" placeholder="Or paste: a title" value={title} onChange={e => setTitle(e.target.value)} />
+    <textarea className="field body-field" placeholder="Paste text or Markdown here" value={body} onChange={e => setBody(e.target.value)} />
+    <button className="btn" disabled={not body.trim()} onClick={() => {
+      const result = addSources([{ name: `${(title.trim() or 'Pasted note').replace(/[\\/:*?"<>|]+/g, ' ')}.md`, text: body }])
+      setNote(result.added ? 'Added.' : result.skipped.map(s => s.reason).join(' '))
+      if result.added { setTitle(''); setBody('') }
+    }}>Add to Second Brain</button>
+    {note and <p role="status" className="small">{note}</p>}
+    {sources.length == 0 and <EmptyState icon="notes" title="Nothing here yet">Import Markdown or text files, or paste something above. You build the collection over time.</EmptyState>}
+    <div className="list">{sources.map(s => (<div key={s.id} className="list-row">
+      <div className="list-title">{s.title}</div>
+      <div className="muted small">{s.fileName} · {s.text.length.toLocaleString()} characters</div>
+      <div className="note-meta">
+        <button className="btn ghost" onClick={() => { const f = exportSourceFile(s.id); if f { download(f.fileName, f.text) } }}>Export</button>
+        <button className="btn ghost" onClick={() => removeSource(s.id)}>Delete</button>
+      </div>
+    </div>))}</div>
+    {sources.length > 0 and <button className="btn ghost" onClick={() => { if confirm('Delete everything in Second Brain? This cannot be undone. Export first if you want a copy.') { clearBrain() } }}>Delete all</button>}
+  </AppPage>)
+}

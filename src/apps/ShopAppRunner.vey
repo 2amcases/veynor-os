@@ -1,0 +1,111 @@
+import { useEffect, useRef, useState } from 'react'
+import { commands, hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { MAX_FETCH_BYTES, MAX_STORE_KEYS, SHOP_PERMISSION_TEXT, importMap, installedShopApp, isGone, permissionFor, uninstallShopApp, readBridgeMessage, safeFetchUrl, skuOfAppId, storageArgs } from '../kernel/shopApps'
+import { secureStorageFor } from '../kernel/vault'
+import { DEV_APP_ID, devProgram } from '../kernel/devProgram'
+import { clearAppData } from '../kernel/optimize'
+import { devLink, reportToDeveloper, sendFrame, stopMirror } from '../kernel/devLink'
+import { antiSpy } from '../kernel/antiSpy'
+import { AppPage, StatusNotice } from './ui'
+
+# Runs an app that was installed from the shop. Its code lives in a locked frame (public/shop-sandbox.html) with no network and no
+# storage of its own. Every camera, internet or storage request comes here as a message, and the device's allow prompt is asked
+# before it is answered. Allowing again later is quiet; revoking in Settings makes the next request ask again.
+export default fn ShopAppRunner({ appId }: AppProps) {
+  const isDev = appId == DEV_APP_ID
+  const dev = devProgram.use(s => s.program)
+  const sku = isDev ? 'dev' : skuOfAppId(appId)
+  const shopApp = not isDev and sku ? installedShopApp(sku) : undefined
+  const app = isDev ? (dev ? { name: dev.name, version: 0, developer: 'your developer account', entry: dev.entry, modules: dev.modules, runtime: dev.runtime } : undefined) : shopApp
+  const frame = useRef<HTMLIFrameElement>(null)
+  const stream = useRef<MediaStream | null>(null)
+  const video = useRef<HTMLVideoElement | null>(null)
+  const [error, setError] = useState('')
+  const mirroring = devLink.use(s => s.mirror)
+  const spy = antiSpy.use(s => s.on)
+  const asking = useRef(false)
+  const live = isDev and Boolean(dev) and mirroring?.runId == dev?.runId
+  fn reply(id: number, ok: boolean, value?: unknown, message?: string) { frame.current?.contentWindow?.postMessage({ type: 'result', id, ok, value, error: message }, '*') }
+  fn stopCamera() { stream.current?.getTracks().forEach(t => t.stop()); stream.current = null; video.current = null }
+  async fn snapshot(): Promise<string> {
+    if not stream.current {
+      stream.current = await navigator.mediaDevices.getUserMedia({ video: { width: 640 }, audio: false })
+      const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.srcObject = stream.current
+      await v.play(); video.current = v
+    }
+    const v = video.current!
+    const scale = Math.min(1, 320 / (v.videoWidth or 320))
+    const canvas = document.createElement('canvas'); canvas.width = Math.round(v.videoWidth * scale); canvas.height = Math.round(v.videoHeight * scale)
+    canvas.getContext('2d')!.drawImage(v, 0, 0, canvas.width, canvas.height)
+    return canvas.toDataURL('image/jpeg', 0.7)
+  }
+  async fn handle(id: number, kind: string, arg: unknown) {
+    const permission = permissionFor(kind)
+    if not permission { reply(id, false, undefined, 'That is not something an app can ask for.'); return }
+    const allowed = hasPermission(appId, permission) or await requestPermission(appId, permission)
+    if not allowed { reply(id, false, undefined, `Permission to ${SHOP_PERMISSION_TEXT[permission]} was not given.`); return }
+    try {
+      if kind == 'camera.snapshot' { reply(id, true, await snapshot()); return }
+      if kind == 'network.fetch' {
+        const url = safeFetchUrl(arg)
+        if not url { reply(id, false, undefined, 'Only public https addresses can be fetched.'); return }
+        const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 10_000)
+        try {
+          const response = await fetch(url, { signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'follow' })
+          reply(id, true, { status: response.status, ok: response.ok, text: (await response.text()).slice(0, MAX_FETCH_BYTES) })
+        } finally { clearTimeout(timer) }
+        return
+      }
+      const args = storageArgs(kind, arg)
+      if not args { reply(id, false, undefined, 'A stored value is short text with a name of up to 80 characters.'); return }
+      // The app's saved data lives in the encrypted vault under the app's own id, so it survives lock and unlock and is cleaned up with the app.
+      const data = secureStorageFor(appId)
+      const all = data.get<Record<string, string>>('values', {})
+      if kind == 'storage.get' { reply(id, true, Object.hasOwn(all, args.key) ? all[args.key] : null); return }
+      if not Object.hasOwn(all, args.key) and Object.keys(all).length >= MAX_STORE_KEYS { reply(id, false, undefined, `An app can store up to ${MAX_STORE_KEYS} values.`); return }
+      data.set('values', { ...all, [args.key]: args.value })
+      reply(id, true, true)
+    } catch (e) { reply(id, false, undefined, e instanceof Error and e.name == 'NotAllowedError' ? 'The camera was not allowed.' : 'That did not work. Try again.') }
+  }
+  useEffect(() => {
+    if not app { return }
+    const listener = (event: MessageEvent) => {
+      if event.source != frame.current?.contentWindow { return }
+      const m = readBridgeMessage(event.data)
+      if not m { return }
+      if m.type == 'ready' { frame.current?.contentWindow?.postMessage({ type: 'run', imports: importMap(app), entry: app.entry }, '*') }
+      else if m.type == 'screenshot' { asking.current = false; if m.image { void sendFrame(m.image) } }
+      else if m.type == 'error' { setError(m.text); if isDev and dev { reportToDeveloper(dev.runId, 'error', m.text) } }
+      else if m.type == 'log' { if isDev and dev { reportToDeveloper(dev.runId, m.level, m.text) } }
+      else if m.type == 'call' { void handle(m.id, m.kind, m.arg) }
+    }
+    window.addEventListener('message', listener)
+    return () => { window.removeEventListener('message', listener); stopCamera() }
+  }, [appId, dev?.runId])
+  // While the owner shares this program's screen: ask the frame for a picture of itself about twice a second. The frame draws only
+  // its own page, so nothing else on the device can be in the picture. Leaving the program, turning on anti-spy mode, or a new run ends it.
+  useEffect(() => {
+    if not live { return }
+    asking.current = false
+    const timer = setInterval(() => {
+      if asking.current { return }
+      asking.current = true
+      frame.current?.contentWindow?.postMessage({ type: 'capture' }, '*')
+      setTimeout(() => { asking.current = false }, 3000)
+    }, 500)
+    return () => clearInterval(timer)
+  }, [live, dev?.runId])
+  useEffect(() => { if spy and mirroring { stopMirror(true) } }, [spy, mirroring])
+  useEffect(() => { if mirroring and isDev and dev and mirroring.runId != dev.runId { stopMirror(true) } }, [dev?.runId, mirroring?.runId])
+  useEffect(() => () => { if isDev { stopMirror(true) } }, [])
+  if not app { return <AppPage title="App"><StatusNotice kind="error">This app is no longer installed. Open App Shop to get it again.</StatusNotice></AppPage> }
+  // An app the shop took down does not run any more. Its data stays until you remove it.
+  if not isDev and sku and isGone(sku) {
+    return <AppPage title={app.name}><StatusNotice kind="error" action={<button className="btn compact" onClick={() => { uninstallShopApp(sku); clearAppData(appId); commands.closeApp(appId); commands.toast(`${app.name} removed`) }}>Remove it</button>}>{app.name} was taken down from the App Shop, so it does not run on this device any more. You can remove it.</StatusNotice></AppPage>
+  }
+  return <AppPage title={app.name}>
+    {error and <StatusNotice kind="error">The app stopped with a problem: {error}</StatusNotice>}
+    <iframe ref={frame} className="shopapp-frame" title={app.name} src="./shop-sandbox.html" sandbox="allow-scripts" referrerPolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'" />
+    <p className="muted small">{app.name}{isDev ? ' · sent from' : ` · version ${app.version} · by`} {app.developer}. It runs in a locked frame and asks before using the camera, internet or storage.</p>
+  </AppPage>
+}

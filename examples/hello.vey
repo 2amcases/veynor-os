@@ -1,0 +1,30 @@
+# Vey in one file: run with `npm run vey -- run examples/hello.vey`
+struct Person { name: string, age: number = 0 }
+
+enum Mood { Happy, Tired = "tired" }
+
+fn greet(p: Person): string {
+  return match p.age {
+    case 0 => f"Hello {p.name}",
+    case 1..=12 => f"Hi {p.name}, enjoy being {p.age}",
+    else => f"Hello {p.name}, you are {p.age}"
+  }
+}
+
+class Counter {
+  private n = 0
+  init(start: number = 0) { this.n = start }
+  get value() { return this.n }
+  bump(by = 1) { this.n += by; return this }
+}
+
+const people = [Person("Ada", 36), Person({ name: "Linus" }), Person("Kid", 7)]
+for p in people {
+  print(greet(p))
+}
+print("adults:", [p.name for p in people if p.age >= 18])
+print("ages by name:", { p.name: p.age for p in people })
+print("squares:", [x ** 2 for x in 1..=5], "evens:", 0..10 step 2)
+print("counter:", new Counter(10).bump().bump(5).value, Mood.Tired)
+print("pipe:", "vey" |> str |> (s => s.toUpperCase()))
+print("membership:", "e" in "vey", 3 not in [1, 2], Person("A").equals(Person("A")))

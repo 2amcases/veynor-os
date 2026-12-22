@@ -1,0 +1,6 @@
+# Prints the Linux desktop launcher list (JSON) from the app registry, including
+# embedded tools. install-launchers.py turns it into XFCE menu entries.
+#   node --experimental-strip-types --no-warnings --import ./lang/register.ts tools/linux-launchers.vey > linux-launchers.json
+import { APPS } from '../src/apps/registry.vey'
+import { linuxLaunchers } from '../src/kernel/linuxApps.vey'
+process.stdout.write(JSON.stringify(linuxLaunchers(APPS.map(app => ({ id: app.id, name: app.name, embeddedIn: app.embeddedIn }))), null, 1) + '\n')

@@ -1,0 +1,459 @@
+import { useEffect, useState } from 'react'
+import { commands, getApps, getAppOwner, getHomeFolders, getRegisteredApps, hasPermission, revokePermission, system, type HomeLayout, type Perf, type WallpaperId } from '../kernel/system'
+import type { AppProps, RefreshRate } from '../kernel/system'
+import { setPasscode, verifyPasscode } from '../kernel/security'
+import { antiTheft, setAntiTheftEnabled, setAntiTheftIdleLock, setLostMode, setRecoveryDetails } from '../kernel/antiTheft'
+import { analyticsEnabled, setAnalyticsEnabled } from '../kernel/analytics'
+import { clearAppData, formatBytes, optimizeNow, storageReport } from '../kernel/optimize'
+import { platform, useBattery, useFormFactor } from '../kernel/platform'
+import { WALLPAPERS, LIGHT_WALLPAPERS } from '../shell/wallpapers'
+import { ACCENT_PRESETS, DEFAULT_ACCENT, accentTokens, contrastRatio, resolveScheme, useDeviceDark, type Appearance } from '../kernel/theme'
+import { AppIcon } from '../shell/Chrome'
+import { hasLinuxDesktop, postDesktop } from '../shell/LinuxWorkspace'
+import { batteryLine, bluetoothLine, hostActionMessage, parseHostStatus, signalBars, soundLine, wifiLine, type HostAction, type HostStatus } from '../kernel/hostStatus'
+import { EMPTY_PASSWORD_FORM, parsePasswordReply, passwordChangeMessage, passwordProblem, passwordWarning, type PasswordForm, type PasswordReply } from '../kernel/linuxPassword'
+import { AppGlyph } from '../shell/icons'
+import { AppPage, Section } from './ui'
+import { SettingsLayout, SettingsGroup } from './SettingsLayout'
+import { BluetoothSection } from './BluetoothSettings'
+import { SOSSettingsSection } from '../shell/SOS'
+import { AssistantSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
+export default fn Settings({ target }: AppProps) {
+  const wallpaper = system.use(s => s.wallpaper)
+  const appTint = system.use(s => s.appTint)
+  const appearance = system.use(s => s.appearance)
+  const accent = system.use(s => s.accent)
+  const appVolumes = system.use(s => s.appVolumes)
+  const startupApps = system.use(s => s.startupApps)
+  const refreshRate = system.use(s => s.refreshRate)
+  const homeLayout = system.use(s => s.homeLayout)
+  const savedFolders = system.use(s => s.folders)
+  const folders = getHomeFolders(savedFolders)
+  const [customTint, setCustomTint] = useState(appTint ?? '#a78bfa')
+  const [customAccent, setCustomAccent] = useState(accent ?? DEFAULT_ACCENT)
+  const autoLock = system.use(s => s.autoLockMinutes)
+  const theft = antiTheft.use(s => s)
+  const [recovery, setRecovery] = useState({ message: theft.recoveryMessage, contact: theft.recoveryContact })
+  const perf = system.use(s => s.perf)
+  const [share, setShare] = useState(analyticsEnabled)
+  const [report, setReport] = useState(storageReport)
+  const [confirming, setConfirming] = useState<string | null>(null)
+  const [optimized, setOptimized] = useState<string | null>(null)
+  const [quota, setQuota] = useState<{ usage?: number; quota?: number }>({})
+  const refreshStorage = () => setReport(storageReport())
+  useEffect(() => {
+    void navigator.storage?.estimate().then(value => setQuota(value)).catch(() => {
+
+    })
+  }, [])
+  const runOptimize = () => {
+    const r = optimizeNow()
+    setReport(storageReport())
+    setOptimized(r.closedApps or r.freedBytes ? `Closed ${r.closedApps} background app${r.closedApps == 1 ? '' : 's'}${r.freedBytes ? ` and freed ${formatBytes(r.freedBytes)}` : ''}.` : 'Already optimized. Nothing to free.')
+  }
+  const toggle = (key: keyof Perf) => commands.setPerf({ [key]: not perf[key] })
+  const battery = useBattery()
+  const ff = useFormFactor()
+  const [, force] = useState(0)
+  const [pc, setPc] = useState({ current: '', next: '', msg: '' })
+  const changePasscode = async () => {
+    if not /^\d{4,8}$/.test(pc.next) {
+      return setPc({ ...pc, msg: 'Use 4 to 8 digits.' })
+    }
+    if not (await verifyPasscode(pc.current)) {
+      return setPc({ ...pc, msg: 'Current passcode is wrong.' })
+    }
+    await setPasscode(pc.next)
+    setPc({ current: '', next: '', msg: 'Passcode changed.' })
+  }
+  const granted = getRegisteredApps().flatMap(a => (a.permissions ?? []).filter(p => hasPermission(a.id, p)).map(p => ({ app: a, p })))
+  const accentNow = accent ?? DEFAULT_ACCENT
+  const previewWalls = resolveScheme(appearance, useDeviceDark()) == 'light' ? LIGHT_WALLPAPERS : WALLPAPERS
+  const buttonContrast = contrastRatio(accentTokens(accentNow, 'light').fill, '#ffffff')
+  return (<AppPage title="Settings" reveal={target}>
+    <SettingsLayout target={target}>
+    <SettingsGroup category="appearance">
+    <Section label="Appearance">
+      <div className="segmented" aria-label="Appearance">{([['auto', 'Automatic'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([mode, label]) => (<button key={mode} className={appearance == mode ? 'on' : ''} aria-pressed={appearance == mode} onClick={() => commands.setAppearance(mode as Appearance)}>{label}</button>))}</div>
+      <p className="muted small">{appearance == 'auto' ? 'Follows your device, so it switches with the time of day.' : appearance == 'light' ? 'Light surfaces everywhere, always.' : 'Dark surfaces everywhere, always.'}</p>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="appearance">
+    <Section label="Accent color">
+      <div className="tint-presets accent-presets">{ACCENT_PRESETS.map(({ name, color }) => (<button key={color} className={`tint-swatch ${accentNow.toLowerCase() == color ? 'selected' : ''}`} style={{ background: color }} aria-label={`${name} accent`} aria-pressed={accentNow.toLowerCase() == color} onClick={() => {
+        setCustomAccent(color)
+        commands.setAccent(color == DEFAULT_ACCENT ? null : color)
+      }}>{accentNow.toLowerCase() == color ? '✓' : ''}</button>))}</div>
+      <label className="tint-custom">
+        Custom color
+        <input type="color" aria-label="Custom accent color" value={customAccent} onChange={e => {
+          setCustomAccent(e.target.value)
+          commands.setAccent(e.target.value)
+        }} />
+        <span className="muted small">{accentNow.toUpperCase()}</span>
+      </label>
+      <div className="accent-preview" aria-label="Accent preview"><button className="btn">Button</button><span className="accent-link">Link</span><span className="switch on" aria-hidden="true" /></div>
+      <p className="muted small">Used for buttons, links and selections across every app. Shades are adjusted automatically so text stays readable ({buttonContrast.toFixed(1)}:1 on buttons).</p>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="appearance">
+    <Section label="Wallpaper"><div className="wall-picker">{(Object.keys(WALLPAPERS) as WallpaperId[]).map(id => (<button key={id} aria-label={id} className={`wall-swatch ${wallpaper == id ? 'active' : ''}`} style={{ background: previewWalls[id] }} onClick={() => commands.setWallpaper(id)} />))}</div></Section>
+    </SettingsGroup>
+    <SettingsGroup category="appearance"><MusicGlowSection /></SettingsGroup>
+    <SettingsGroup category="appearance"><MusicReactiveSection /></SettingsGroup>
+    <SettingsGroup category="appearance">
+    <Section label="App icon style">
+      <div className="segmented" aria-label="App icon appearance">
+        <button aria-pressed={appTint == null} className={appTint == null ? 'on' : ''} onClick={() => commands.setAppTint(null)}>Original</button>
+        <button aria-pressed={appTint != null} className={appTint != null ? 'on' : ''} onClick={() => commands.setAppTint(customTint)}>Tinted</button>
+      </div>
+      <p className="muted small">One color for your app icons and Clock widget, on every screen.</p>
+      <div className="tint-presets">{([['Purple', '#a78bfa'], ['Pink', '#f472b6'], ['Blue', '#60a5fa'], ['Mint', '#34d399'], ['Yellow', '#fbbf24'], ['Orange', '#fb923c'], ['White', '#f5f5f7']] as const).map(([name, color]) => (<button key={color} className={`tint-swatch ${appTint == color ? 'selected' : ''}`} style={{ background: color }} aria-label={`${name} tint`} aria-pressed={appTint == color} onClick={() => {
+        setCustomTint(color)
+        commands.setAppTint(color)
+      }}>{appTint == color ? '✓' : ''}</button>))}</div>
+      <label className="tint-custom">
+        Custom color
+        <input type="color" aria-label="Custom app tint" value={appTint ?? customTint} onChange={e => {
+          setCustomTint(e.target.value)
+          commands.setAppTint(e.target.value)
+        }} />
+        <span className="muted small">{(appTint ?? customTint).toUpperCase()}</span>
+      </label>
+      <div className="tint-preview" aria-label="Live app icon preview">{getApps().slice(0, 4).map(app => <AppIcon key={app.id} app={app} size={48} />)}</div>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="appearance">
+    <Section label="Home layout">
+      <div className="segmented" aria-label="Home screen layout">{([['standard', 'Standard'], ['dense', 'Dense'], ['list', 'List']] as const).map(([layout, label]) => (<button key={layout} className={homeLayout == layout ? 'on' : ''} aria-pressed={homeLayout == layout} onClick={() => commands.setHomeLayout(layout as HomeLayout)}>{label}</button>))}</div>
+      <p className="muted small">Choose how apps are arranged on the phone and tablet home screen. Your Clock widget stays at the top.</p>
+      <div className={`layout-preview layout-preview-${homeLayout}`} aria-label={`${homeLayout} layout preview`}>
+        <span>◷</span>
+        <span>✉</span>
+        <span>✎</span>
+        <span>±</span>
+        <span>⚙</span>
+      </div>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="appearance">
+    <Section label="Home folders">
+      <p className="muted small">Group apps into folders on your phone or tablet home screen.</p>
+      <button className="btn" onClick={() => {
+        const name = window.prompt('Folder name')
+        if name {
+          commands.createFolder(name)
+        }
+      }}>New folder</button>
+      <div className="folder-settings-list">
+        {folders.map(folder => <div className="folder-setting" key={folder.id}>
+          <div className="row between"><strong>{folder.name}</strong><span className="row gap-sm"><button className="btn ghost" onClick={() => {
+            const name = window.prompt('Rename folder', folder.name)
+            if name {
+              commands.renameFolder(folder.id, name)
+            }
+          }}>Rename</button><button className="btn danger" onClick={() => commands.deleteFolder(folder.id)}>Delete</button></span></div>
+          <div className="folder-apps">{getApps().map(app => <label key={app.id}><input type="checkbox" checked={folder.appIds.includes(app.id)} onChange={event => commands.setFolderApp(folder.id, app.id, event.target.checked)} />{app.name}</label>)}</div>
+        </div>)}
+        {not folders.length and <p className="muted small">No folders yet.</p>}
+      </div>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="apps">
+    <Section label="App volume">
+      <p className="muted small">Set each app’s audio level independently. This controls audio routed through VeynorOS; your device’s hardware volume still applies.</p>
+      <div className="volume-list">{getApps().map(app => {
+        const value = appVolumes[app.id] ?? 1
+        return <div className="volume-row" key={app.id}>
+          <div className="volume-label"><span className="volume-icon"><AppGlyph app={app} size={20} /></span><span>{app.name}</span><strong>{Math.round(value * 100)}%</strong></div>
+          <input type="range" min="0" max="1" step="0.01" value={value} aria-label={`${app.name} volume`} onChange={event => commands.setAppVolume(app.id, Number(event.target.value))} />
+        </div>
+      })}</div>
+      <button className="btn ghost" onClick={() => getApps().forEach(app => commands.setAppVolume(app.id, 1))}>Reset all volumes</button>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="apps">
+    <Section label="Startup apps">
+      {hasLinuxDesktop ? <p className="muted small">Manage apps that start at login in XFCE Settings under Session and Startup.</p> : <>
+      <p className="muted small">Choose apps to open automatically after you unlock VeynorOS.</p>
+      <div className="startup-list">{getApps().map(app => {
+        const enabled = startupApps.some(id => getAppOwner(id) == app.id)
+        return <div className="toggle-row" key={app.id}>
+          <span className="startup-app-name"><span className="volume-icon"><AppGlyph app={app} size={20} /></span>{app.name}<span className="muted">{enabled ? 'Opens at unlock' : 'Manual launch'}</span></span>
+          <button role="switch" aria-checked={enabled} aria-label={`Open ${app.name} at startup`} className={`switch ${enabled ? 'on' : ''}`} onClick={() => commands.setStartupApp(app.id, not enabled)} />
+        </div>
+      })}</div>
+      </>}
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="security">
+    <Section label="Passcode">
+      <p className="muted small">Device access and saved logins are managed here.</p>
+      <button className="btn ghost" onClick={() => commands.openApp('passwords')}>Manage saved passwords</button>
+      {hasLinuxDesktop ? <LinuxPasswordSection /> : <>
+      <input className="field" type="password" inputMode="numeric" aria-label="Current passcode" autoComplete="current-password" placeholder="Current passcode" value={pc.current} onChange={e => setPc({ ...pc, current: e.target.value })} />
+      <input className="field" type="password" inputMode="numeric" aria-label="New passcode" autoComplete="new-password" placeholder="New passcode" value={pc.next} onChange={e => setPc({ ...pc, next: e.target.value })} />
+      <div className="row gap">
+        <button className="btn" onClick={changePasscode}>Change passcode</button>
+        <button className="btn ghost" onClick={() => commands.lock()}>Lock now</button>
+      </div>
+      {pc.msg and <p className="muted small">{pc.msg}</p>}
+      </>}
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="security">
+    <SOSSettingsSection />
+    <Section label="Anti-theft protection">
+      <div className="toggle-row">
+        <span>Protect this device<span className="muted">Locks Veynor when its tab is hidden and after a short idle period.</span></span>
+        <button role="switch" aria-checked={theft.enabled} aria-label="Anti-theft protection" className={`switch ${theft.enabled ? 'on' : ''}`} onClick={() => setAntiTheftEnabled(not theft.enabled)} />
+      </div>
+      <div className="segmented" aria-label="Anti-theft idle lock time">{([1, 5, 15] as const).map(minutes => <button key={minutes} className={theft.idleLockMinutes == minutes ? 'on' : ''} aria-pressed={theft.idleLockMinutes == minutes} disabled={not theft.enabled} onClick={() => setAntiTheftIdleLock(minutes)}>{minutes} min</button>)}</div>
+      <p className="muted small">Uses the Veynor passcode. This timer applies while protection is on; the regular auto-lock setting still applies when it is off.</p>
+      <label className="field-label">Recovery message<input className="field" maxLength={100} placeholder="Please call if found. Thank you!" aria-label="Lost device recovery message" value={recovery.message} onChange={event => setRecovery({ ...recovery, message: event.target.value })} /></label>
+      <label className="field-label">Contact information<input className="field" maxLength={80} placeholder="Email or alternate phone number" aria-label="Lost device recovery contact" value={recovery.contact} onChange={event => setRecovery({ ...recovery, contact: event.target.value })} /></label>
+      <div className="row gap"><button className="btn ghost" onClick={() => {
+        setRecoveryDetails(recovery.message, recovery.contact)
+        commands.toast('Recovery details saved')
+      }}>Save recovery details</button>{theft.lostMode and <button className="btn ghost" onClick={() => {
+        setLostMode(false)
+        commands.toast('Lost mode turned off')
+      }}>I found my device</button>}</div>
+      {!theft.lostMode and <button className="btn danger" onClick={() => {
+        setRecoveryDetails(recovery.message, recovery.contact)
+        setLostMode(true)
+        commands.lock()
+      }}>Mark device as lost &amp; lock</button>}
+      {theft.lostMode and <p className="small" role="status">Lost mode is on. Veynor is locked and your recovery details appear on the lock screen. Enter your passcode to return to Settings and turn it off.</p>}
+      <p className="muted small">This browser-based OS can lock its own session only. It cannot track location, lock the underlying phone/computer, or erase it remotely. Keep your device passcode private and use your platform’s device-finding service for those protections.</p>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="performance">
+    <Section label="Performance">
+      <div className="toggle-row">
+        <span>Low Power Mode<span className="muted">Turns off motion and blur, and checks the battery less often.</span></span>
+        <button role="switch" aria-checked={perf.lowPower} aria-label="Low Power Mode" className={`switch ${perf.lowPower ? 'on' : ''}`} onClick={() => toggle('lowPower')} />
+      </div>
+      <div className="toggle-row">
+        <span>Reduce Motion<span className="muted">No opening or sliding animations.</span></span>
+        <button role="switch" aria-checked={perf.reduceMotion or perf.lowPower} aria-label="Reduce Motion" disabled={perf.lowPower} className={`switch ${perf.reduceMotion or perf.lowPower ? 'on' : ''}`} onClick={() => toggle('reduceMotion')} />
+      </div>
+      <div className="toggle-row">
+        <span>Reduce Transparency<span className="muted">Solid backgrounds instead of blur. Blur is the heaviest effect on the graphics chip.</span></span>
+        <button role="switch" aria-checked={perf.reduceTransparency or perf.lowPower} aria-label="Reduce Transparency" disabled={perf.lowPower} className={`switch ${perf.reduceTransparency or perf.lowPower ? 'on' : ''}`} onClick={() => toggle('reduceTransparency')} />
+      </div>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="performance">
+    <TuningSection />
+    </SettingsGroup>
+    <SettingsGroup category="performance">
+    <BottleneckSection />
+    </SettingsGroup>
+    <SettingsGroup category="performance">
+    <Section label="Refresh rate">
+      <div className="segmented" aria-label="Display refresh rate">{(['auto', 30, 60, 120] as RefreshRate[]).map(rate => (<button key={rate} className={refreshRate == rate ? 'on' : ''} aria-pressed={refreshRate == rate} onClick={() => commands.setRefreshRate(rate)}>{rate == 'auto' ? 'Auto' : `${rate} Hz`}</button>))}</div>
+      <p className="muted small">Auto follows the browser/device preference. Lower rates reduce motion updates and save battery; higher rates make supported animations feel smoother. The physical display’s refresh limit still applies.</p>
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="performance">
+    <EinkSection />
+    </SettingsGroup>
+    <SettingsGroup category="storage">
+    <Section label="Storage">
+      <div className="row gap"><button className="btn ghost" onClick={() => commands.openApp('duplicates')}>Find duplicate files</button><button className="btn ghost" onClick={() => commands.openApp('large-photos')}>Review large photos</button><button className="btn ghost" onClick={() => commands.openApp('screenshot-cleaner')}>Clean screenshots</button><button className="btn ghost" onClick={() => commands.openApp('maintenance')}>Maintenance guides</button></div>
+      <div className="row between"><span>Used by Veynor OS</span><strong>{formatBytes(report.total)}</strong></div>
+      <div className="bar"><span style={{ width: `${Math.min(100, quota.quota ? ((quota.usage ?? report.total) / quota.quota) * 100 : (report.total / (5 * 1024 * 1024)) * 100)}%` }} /></div>
+      <p className="muted small">{quota.quota ? `${formatBytes(quota.usage ?? report.total)} of ${formatBytes(quota.quota)} browser storage used.` : 'Storage is measured from VeynorOS app data.'}</p>
+      <div className="row gap"><button className="btn ghost" onClick={refreshStorage}>Refresh usage</button><button className="btn" onClick={runOptimize}>Optimize now</button></div>
+      {report.apps.map(a => (<div className="row between" key={a.appId}>
+        <span>{a.name}<span className="muted small">{formatBytes(a.bytes)}</span></span>
+        {confirming == a.appId ? (<span className="row gap-sm">
+          <button className="btn ghost" onClick={() => setConfirming(null)}>Keep</button>
+          <button className="btn danger" onClick={() => {
+            clearAppData(a.appId)
+            setConfirming(null)
+            setReport(storageReport())
+          }}>Delete data</button>
+        </span>) : (<button className="btn ghost" onClick={() => setConfirming(a.appId)}>Clear</button>)}
+      </div>))}
+      <div className="kv"><span>System settings</span><span>{formatBytes(report.system)}</span></div>
+      {optimized and <p className="muted small">{optimized}</p>}
+      <p className="muted small">Optimize closes apps running in the background and removes data left by apps that are no longer installed. It never deletes your notes, messages or other app data; use Clear for that.</p>
+    </Section>
+    </SettingsGroup>
+    {not hasLinuxDesktop and <SettingsGroup category="security">
+    <Section label="Auto-lock">
+      <div className="segmented">{[1, 5, 15, 0].map(m => (<button key={m} className={autoLock == m ? 'on' : ''} onClick={() => commands.setAutoLock(m)}>{m == 0 ? 'Never' : `${m} min`}</button>))}</div>
+      <p className="muted small">Also locks when you leave the device for more than 30 seconds.</p>
+    </Section>
+    </SettingsGroup>}
+    <SettingsGroup category="security">
+    <Section label="Privacy · analytics"><div className="toggle-row">
+      <span>Share anonymous usage<span className="muted">Counts which apps get opened so Veynor OS can improve. Never your notes, messages or numbers, and no IP address or device ID is kept.</span></span>
+      <button role="switch" aria-checked={share} aria-label="Share anonymous usage" className={`switch ${share ? 'on' : ''}`} onClick={() => {
+        setAnalyticsEnabled(not share)
+        setShare(not share)
+      }} />
+    </div></Section>
+    </SettingsGroup>
+    <SettingsGroup category="security">
+    <Section label="Privacy · app permissions">
+      {granted.length == 0 and <p className="muted small">No app has been granted a permission.</p>}
+      {granted.map(({ app, p }) => (<div className="row between" key={app.id + p}>
+        <span>{app.name}· {p}</span>
+        <button className="btn ghost" onClick={() => {
+          revokePermission(app.id, p)
+          force(n => n + 1)
+        }}>Revoke</button>
+      </div>))}
+    </Section>
+    </SettingsGroup>
+    <SettingsGroup category="connected">{hasLinuxDesktop ? <ThisComputerSection /> : <BluetoothSection />}</SettingsGroup>
+    <SettingsGroup category="connected"><ComputerSyncSection /></SettingsGroup>
+    <SettingsGroup category="connected">
+    <AssistantSection />
+    </SettingsGroup>
+    <SettingsGroup category="connected">
+    <HomeCloudSection />
+    </SettingsGroup>
+    <SettingsGroup category="connected">
+    <EcosystemSection />
+    </SettingsGroup>
+    <SettingsGroup category="membership"><PremiumSection /></SettingsGroup>
+    <SettingsGroup category="performance">
+    <SoftwareUpdatesSection />
+    </SettingsGroup>
+    <SettingsGroup category="performance">
+    <DriversSection />
+    </SettingsGroup>
+    <SettingsGroup category="about">
+    <Section label="About this device">
+      <div className="kv"><span>System</span><span>Veynor OS 0.1</span></div>
+      <div className="kv"><span>Platform</span><span>{platform().name}</span></div>
+      <div className="kv"><span>Layout</span><span>{ff}</span></div>
+      <div className="kv"><span>Battery</span><span>{battery ? `${Math.round(battery.level * 100)}%${battery.charging ? ' · charging' : ''}` : 'Not reported'}</span></div>
+      <div className="kv"><span>Network</span><span>{platform().online() ? 'Online' : 'Offline'}</span></div>
+      <DeveloperRows />
+    </Section>
+    <Section label="Help shape Veynor">
+      <div className="feature-settings-link"><div><strong>Have an idea?</strong><p className="muted small">Share a suggestion on Veynor’s public idea page. No sign-in required.</p></div><a className="btn ghost" href="/features" target="_blank" rel="noreferrer">Suggest a feature <span aria-hidden="true">↗</span></a></div>
+    </Section>
+    </SettingsGroup>
+    </SettingsLayout>
+  </AppPage>)
+}
+
+# Linux login password: change it here instead of in a terminal. Your Linux login also protects
+# notes, so the same password unlocks this desktop and its vault.
+fn LinuxPasswordSection() {
+  const [form, setForm] = useState<PasswordForm>(EMPTY_PASSWORD_FORM)
+  const [busy, setBusy] = useState<'change' | 'policy' | null>(null)
+  const [reply, setReply] = useState<PasswordReply | null>(null)
+  useEffect(() => {
+    const on = (e: Event) => {
+      const r = parsePasswordReply((e as CustomEvent<unknown>).detail)
+      if not r { return }
+      setBusy(null)
+      setReply(r)
+      if r.ok and r.step == 'change' { setForm(EMPTY_PASSWORD_FORM) }
+    }
+    window.addEventListener('veynor-password', on)
+    return () => window.removeEventListener('veynor-password', on)
+  }, [])
+  const problem = passwordProblem(form)
+  const warning = passwordWarning(form.next)
+  const field = (key: keyof PasswordForm, label: string, auto: string) =>
+    <input className="field" type="password" aria-label={label} placeholder={label} autoComplete={auto} value={form[key]} onChange={e => { setForm({ ...form, [key]: e.target.value }); setReply(null) }} />
+  return <>
+    <p className="muted small">This is your Linux login password. It unlocks the desktop, admin actions and your encrypted notes.</p>
+    {field('current', 'Current password', 'current-password')}
+    {field('next', 'New password (4 or more characters)', 'new-password')}
+    {field('confirm', 'Type the new password again', 'new-password')}
+    {warning and <p className="muted small">{warning}</p>}
+    {form.next and problem and <p className="muted small" role="status">{problem}</p>}
+    <div className="row gap">
+      <button className="btn" disabled={Boolean(problem) or busy != null} onClick={() => { setBusy('change'); setReply(null); postDesktop(passwordChangeMessage(form)) }}>{busy == 'change' ? 'Changing...' : 'Change password'}</button>
+      <button className="btn ghost" disabled={busy != null} onClick={() => { setBusy('policy'); setReply(null); postDesktop('password-policy') }}>{busy == 'policy' ? 'Waiting for admin password...' : 'Allow short passwords'}</button>
+    </div>
+    <p className="muted small">Debian asks for 12 characters by default. Allow short passwords lowers that to 4 (digits only is fine). It asks for your current password once, in a system window, and can be undone.</p>
+    {reply and <p className="small" role="status"><strong>{reply.message}</strong></p>}
+  </>
+}
+
+# Wi-Fi, Bluetooth, battery and sound of the computer Veynor runs on. In the VM: the Mac's, read-only.
+# On a real PC: this computer's, with join and pair controls. Refreshed every 15 seconds.
+fn ThisComputerSection() {
+  const [host, setHost] = useState<HostStatus | null>(null)
+  const [heard, setHeard] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [joining, setJoining] = useState<string | null>(null)
+  const [password, setPassword] = useState('')
+  useEffect(() => {
+    const on = (e: Event) => { setHost(parseHostStatus((e as CustomEvent<unknown>).detail)); setHeard(true); setBusy(false) }
+    window.addEventListener('veynor-host', on)
+    postDesktop('host-status')
+    const timer = window.setInterval(() => postDesktop('host-status'), 15000)
+    return () => { window.removeEventListener('veynor-host', on); window.clearInterval(timer) }
+  }, [])
+  const act = (a: HostAction) => { setBusy(true); postDesktop(hostActionMessage(a)) }
+  const row = (name: string, value: string) => <div className="toggle-row"><span>{name}</span><span className="muted">{value}</span></div>
+  if not heard { return <Section label="Wi-Fi & Bluetooth"><p className="muted small">Checking...</p></Section> }
+  if not host { return <Section label="Wi-Fi & Bluetooth"><p className="muted small">The Mac is not sharing its status. On the Mac, start the hand tracker (bash mac/run-mac.sh); it shares Wi-Fi, Bluetooth, battery and sound too.</p></Section> }
+  if not host.local {
+    return <Section label="Wi-Fi & Bluetooth">
+      {row('Wi-Fi', wifiLine(host.wifi))}
+      {row('Bluetooth', bluetoothLine(host.bluetooth))}
+      {row('Battery', batteryLine(host.battery))}
+      {row('Sound', soundLine(host.sound))}
+      <p className="muted small">This is the Mac running Veynor. Change these on the Mac; Veynor only shows them.</p>
+    </Section>
+  }
+  const wifi = host.wifi
+  const bt = host.bluetooth
+  return <>
+    <Section label="Wi-Fi">
+      {wifi?.wired and row('Cable', 'Connected')}
+      {not wifi or not wifi.adapter ? <p className="muted small">No Wi-Fi adapter found{wifi?.wired ? '. This computer is online through a cable.' : '.'}</p> : <>
+        <div className="toggle-row"><span>{wifiLine(wifi)}</span>
+          <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: wifi.on ? 'wifi-off' : 'wifi-on' })}>{wifi.on ? 'Turn off' : 'Turn on'}</button></div>
+        {wifi.on and wifi.networks.map(n => <div key={n.ssid}>
+          <div className="toggle-row">
+            <span>{signalBars(n.signal)} {n.ssid}{n.secure ? ' 🔒' : ''}</span>
+            {n.ssid == wifi.name
+              ? <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: 'wifi-disconnect' })}>Disconnect</button>
+              : <button type="button" className="btn ghost" disabled={busy} onClick={() => n.secure and not wifi.saved.includes(n.ssid) ? (setJoining(n.ssid), setPassword('')) : act({ do: 'wifi-connect', ssid: n.ssid })}>Join</button>}
+          </div>
+          {joining == n.ssid and <form className="toggle-row" onSubmit={e => { e.preventDefault(); act({ do: 'wifi-connect', ssid: n.ssid, password }); setJoining(null); setPassword('') }}>
+            <input type="password" autoFocus placeholder={`Password for ${n.ssid}`} value={password} onChange={e => setPassword(e.target.value)} />
+            <button type="submit" className="btn" disabled={busy or password.length < 8}>Connect</button>
+          </form>}
+        </div>)}
+        {wifi.on and <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: 'wifi-scan' })}>Look for networks</button>}
+        {wifi.saved.length > 0 and <details><summary className="muted small">Saved networks ({wifi.saved.length})</summary>
+          {wifi.saved.map(n => <div className="toggle-row" key={n}><span>{n}</span><button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: 'wifi-forget', ssid: n })}>Forget</button></div>)}
+        </details>}
+      </>}
+    </Section>
+    <Section label="Bluetooth">
+      {not bt ? <p className="muted small">No Bluetooth adapter found.</p> : <>
+        <div className="toggle-row"><span>{bt.on ? 'On' : 'Off'}</span>
+          <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: bt.on ? 'bt-off' : 'bt-on' })}>{bt.on ? 'Turn off' : 'Turn on'}</button></div>
+        {bt.on and bt.devices.map(d => <div className="toggle-row" key={d.mac}>
+          <span>{d.name}<span className="muted small">{d.connected ? ' · connected' : d.paired ? ' · paired' : ''}</span></span>
+          <span>
+            {not d.paired and <button type="button" className="btn" disabled={busy} onClick={() => act({ do: 'bt-pair', mac: d.mac })}>Pair</button>}
+            {d.paired and <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: d.connected ? 'bt-disconnect' : 'bt-connect', mac: d.mac })}>{d.connected ? 'Disconnect' : 'Connect'}</button>}
+            {d.paired and <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: 'bt-remove', mac: d.mac })}>Remove</button>}
+          </span>
+        </div>)}
+        {bt.on and <button type="button" className="btn ghost" disabled={busy} onClick={() => act({ do: 'bt-scan' })}>{busy ? 'Looking...' : 'Look for devices'}</button>}
+      </>}
+    </Section>
+    <Section label="Battery & sound">
+      {row('Battery', batteryLine(host.battery))}
+      {row('Sound', soundLine(host.sound))}
+    </Section>
+    {host.reply and <p className={host.reply.ok ? 'muted small' : 'error small'} role="status">{host.reply.message}</p>}
+  </>
+}

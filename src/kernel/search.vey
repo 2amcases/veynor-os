@@ -1,0 +1,108 @@
+export type SearchCategory = 'apps' | 'settings' | 'notes' | 'journal' | 'tasks' | 'reminders' | 'files'
+export type SearchFilter = SearchCategory | 'all'
+export interface SearchDocument {
+  id: string;
+  category: SearchCategory;
+  title: string;
+  subtitle: string;
+  body?: string;
+  keywords?: string;
+  icon: string;
+  appId: string;
+  targetId?: string;
+  targetTool?: string;
+  isTool?: boolean;
+  updated?: number;
+}
+export interface SearchResult extends SearchDocument { score: number; preview: string }
+export const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [{ id: 'all', label: 'All' }, { id: 'apps', label: 'Apps' }, { id: 'settings', label: 'Settings' }, { id: 'notes', label: 'Notes' }, { id: 'journal', label: 'Journal' }, { id: 'tasks', label: 'Tasks' }, { id: 'reminders', label: 'Reminders' }, { id: 'files', label: 'Files' }]
+export fn normalizeSearch(value: string): string {
+  return value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+}
+
+# One insertion, deletion, substitution, or adjacent transposition. Short
+# words require exact/prefix matches so a typo doesn't flood the results.
+fn nearWord(a: string, b: string): boolean {
+  if a.length < 4 or Math.abs(a.length - b.length) > 1 {
+    return false
+  }
+  if a.length == b.length {
+    const differences = [...a].map((char, i) => char == b[i] ? -1 : i).filter(i => i != -1)
+    return differences.length == 1 or (differences.length == 2 and differences[1] == differences[0] + 1 and a[differences[0]] == b[differences[1]] and a[differences[1]] == b[differences[0]])
+  }
+  const shorter = a.length < b.length ? a : b
+  const longer = a.length < b.length ? b : a
+  let i = 0, j = 0, skipped = false
+  while i < shorter.length and j < longer.length {
+    if shorter[i] == longer[j] {
+      i++
+      j++
+    } else {
+      if skipped {
+        return false
+      }
+      skipped = true
+      j++
+    }
+  }
+  return true
+}
+fn tokenScore(token: string, title: string, keywords: string, body: string): number {
+  const words = title.split(' ')
+  if words.includes(token) {
+    return 100
+  }
+  if words.some(word => word.startsWith(token)) {
+    return 75
+  }
+  if title.includes(token) {
+    return 55
+  }
+  const aliases = keywords.split(' ')
+  if aliases.includes(token) {
+    return 65
+  }
+  if aliases.some(word => word.startsWith(token)) {
+    return 45
+  }
+  if body.includes(token) {
+    return 15
+  }
+  if words.some(word => nearWord(token, word)) or aliases.some(word => nearWord(token, word)) {
+    return 25
+  }
+  return 0
+}
+fn preview(body: string, tokens: string[]): string {
+  const text = body.replace(/\s+/g, ' ').trim()
+  if not text {
+    return ''
+  }
+  const normalized = normalizeSearch(text)
+  const matches = tokens.map(token => normalized.indexOf(token)).filter(index => index >= 0)
+  const start = Math.max(0, (matches.length ? Math.min(...matches) : 0) - 45)
+  return `${start ? '…' : ''}${text.slice(start, start + 150)}${text.length > start + 150 ? '…' : ''}`
+}
+export fn searchDocuments(documents: SearchDocument[], query: string, filter: SearchFilter = 'all', limit = 40): SearchResult[] {
+  const phrase = normalizeSearch(query.slice(0, 160))
+  const tokens = [...new Set(phrase.split(' ').filter(Boolean))].slice(0, 12)
+  return documents.flatMap(document => {
+    if filter != 'all' and document.category != filter {
+      return []
+    }
+    # Empty search offers apps/settings; a selected content filter browses
+    # that category without exposing private previews on the landing view.
+    if not tokens.length and filter == 'all' and (document.category != 'apps' or document.isTool) {
+      return []
+    }
+    const title = normalizeSearch(document.title)
+    const keywords = normalizeSearch(document.keywords ?? '')
+    const body = normalizeSearch(document.body ?? '')
+    const scores = tokens.map(token => tokenScore(token, title, keywords, body))
+    if scores.some(score => score == 0) {
+      return []
+    }
+    const score = scores.reduce((sum, value) => sum + value, 0) + (phrase and title == phrase ? 600 : phrase and title.startsWith(phrase) ? 150 : 0) + (document.category == 'apps' ? 10 : 0)
+    return [{ ...document, score, preview: preview(document.body ?? '', tokens) }]
+  }).sort((a, b) => b.score - a.score or (b.updated ?? 0) - (a.updated ?? 0) or a.title.localeCompare(b.title) or a.id.localeCompare(b.id)).slice(0, Math.max(0, limit))
+}

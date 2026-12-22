@@ -1,0 +1,83 @@
+export interface ScoreLeague { id: string; label: string; sport: string; league: string }
+export interface ScoreTeam { name: string; abbreviation: string; score: string; homeAway: 'home' | 'away'; winner: boolean }
+export interface ScoreGame { id: string; leagueId: string; leagueLabel: string; name: string; date: number; state: 'live' | 'scheduled' | 'final'; status: string; clock: string; period: string; teams: ScoreTeam[]; link: string }
+
+export const SCORE_LEAGUES: ScoreLeague[] = [
+  { id: 'nfl', label: 'NFL', sport: 'football', league: 'nfl' },
+  { id: 'ncaaf', label: 'College football', sport: 'football', league: 'college-football' },
+  { id: 'nba', label: 'NBA', sport: 'basketball', league: 'nba' },
+  { id: 'wnba', label: 'WNBA', sport: 'basketball', league: 'wnba' },
+  { id: 'ncaam', label: 'College basketball', sport: 'basketball', league: 'mens-college-basketball' },
+  { id: 'mlb', label: 'MLB', sport: 'baseball', league: 'mlb' },
+  { id: 'nhl', label: 'NHL', sport: 'hockey', league: 'nhl' },
+  { id: 'mls', label: 'MLS', sport: 'soccer', league: 'usa.1' },
+  { id: 'epl', label: 'Premier League', sport: 'soccer', league: 'eng.1' },
+]
+
+export fn scoreboardUrl(league: ScoreLeague): string {
+  return `https://site.api.espn.com/apis/site/v2/sports/${league.sport}/${league.league}/scoreboard`
+}
+
+type JsonObject = Record<string, unknown>
+fn object(value: unknown): JsonObject {
+  return value and typeof value == 'object' and not Array.isArray(value) ? value as JsonObject : {}
+}
+fn list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+fn str(value: unknown): string {
+  return typeof value == 'string' or typeof value == 'number' ? String(value) : ''
+}
+
+# Parse ESPN's public scoreboard shape defensively; the provider is unofficial
+# and may add, omit, or rename fields without notice.
+export fn parseScoreboard(payload: unknown, league: ScoreLeague): ScoreGame[] {
+  const root = object(payload)
+  return list(root.events).flatMap(raw => {
+    const event = object(raw)
+    const competition = object(list(event.competitions)[0])
+    const status = object(competition.status ?? event.status)
+    const statusType = object(status.type)
+    const stateValue = str(statusType.state)
+    const state: ScoreGame['state'] = stateValue == 'in' ? 'live' : stateValue == 'post' ? 'final' : 'scheduled'
+    const teams: ScoreTeam[] = list(competition.competitors).flatMap((rawTeam): ScoreTeam[] => {
+      const competitor = object(rawTeam)
+      const team = object(competitor.team)
+      const name = str(team.displayName) || str(team.name)
+      const side = str(competitor.homeAway)
+      const homeAway: 'home' | 'away' | null = side == 'home' ? 'home' : side == 'away' ? 'away' : null
+      if not name or homeAway == null { return [] }
+      return [{ name, abbreviation: str(team.abbreviation) || name.slice(0, 3).toUpperCase(), score: str(competitor.score), homeAway, winner: competitor.winner == true }]
+    })
+    const id = str(event.id)
+    if not id or teams.length != 2 { return [] }
+    const links = list(event.links)
+    const candidate = str(object(links.find(item => list(object(item).rel).includes('desktop'))).href)
+    let link = `https://www.espn.com/${league.sport}/${league.league}/scoreboard`
+    try {
+      const parsed = new URL(candidate)
+      if parsed.protocol == 'https:' and (parsed.hostname == 'espn.com' or parsed.hostname.endsWith('.espn.com')) { link = parsed.href }
+    } catch {
+    }
+    return [{
+      id: `${league.id}:${id}`,
+      leagueId: league.id,
+      leagueLabel: league.label,
+      name: str(event.shortName) || str(event.name) || `${teams[0].name} vs ${teams[1].name}`,
+      date: Date.parse(str(event.date)) || 0,
+      state,
+      status: str(statusType.shortDetail) || str(statusType.detail) || str(statusType.description) || 'Scheduled',
+      clock: str(status.displayClock),
+      period: status.period ? `Period ${str(status.period)}` : '',
+      teams,
+      link,
+    }]
+  })
+}
+
+export fn sortScoreGames(games: ScoreGame[]): ScoreGame[] {
+  return [...games].sort((a, b) => {
+    const rank = (state: ScoreGame['state']) => state == 'live' ? 0 : state == 'scheduled' ? 1 : 2
+    return rank(a.state) - rank(b.state) || a.date - b.date || a.leagueLabel.localeCompare(b.leagueLabel)
+  })
+}

@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { Point } from '../src/kernel/gestures'
+import { INTENT_CONFIG, INTENT_START, STATS_START, mergeStats, stepIntent, tallyStep, type IntentState } from '../src/kernel/gestureIntent'
+
+# Invented hands (same layout as gestures.test): wrist at y 0.8, hand 0.2 tall. dx shifts the whole hand.
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+const makeHand = (open: boolean[], thumbToIndex: number, dx = 0): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[0] = at(0.5, 0.8)
+  hand[9] = at(0.5, 0.6)
+  const slots = [[8, 6, 0.44], [12, 10, 0.5], [16, 14, 0.46], [20, 18, 0.4]]
+  slots.forEach(([tip, joint, x], i) => {
+    hand[joint] = at(x, 0.8 - 0.14)
+    hand[tip] = open[i] ? at(x, 0.8 - 0.3) : at(x, 0.8 - 0.1)
+  })
+  hand[5] = at(0.44, 0.65)
+  hand[4] = at(hand[8].x + thumbToIndex * 0.2, hand[8].y)
+  return hand.map(p => at(p.x + dx, p.y))
+}
+const open = (dx = 0) => makeHand([true, true, true, true], 1.2, dx)
+const pinch = (dx = 0) => makeHand([true, true, true, true], 0.05, dx)
+const fist = () => makeHand([false, false, false, false], 1.2)
+
+# Feed frames at 30 fps. Returns the events and the final state.
+fn run(frames: (Point[] | null)[], start: IntentState = INTENT_START, t0 = 0) {
+  let state = start
+  let stats = STATS_START
+  const events: number[] = []
+  const feedback: string[] = []
+  frames.forEach((hand, i) => {
+    const now = t0 + i * 33
+    const step = stepIntent(state, hand, now)
+    stats = tallyStep(stats, state, step, now)
+    if step.event { events.push(now) }
+    feedback.push(step.feedback)
+    state = step.state
+  })
+  return { events, state, stats, feedback }
+}
+const repeat = <T,>(n: number, f: () => T): T[] => Array.from({ length: n }, f)
+const ready = () => run(repeat(15, () => open())).state
+
+test('a neutral hand arms it, and one quick pinch opens Smart Search once', () => {
+  const r = run([...repeat(15, () => open()), ...repeat(5, () => pinch()), ...repeat(5, () => open())])
+  assert.equal(r.events.length, 1)
+  assert.ok(r.feedback.includes('ready') and r.feedback.includes('registered'))
+  assert.equal(r.stats.events, 1)
+})
+
+test('a pinch before the hand was neutral does nothing', () => {
+  const r = run([...repeat(3, () => open()), ...repeat(5, () => pinch()), ...repeat(5, () => open())])
+  assert.equal(r.events.length, 0)
+})
+
+test('holding a pinch never fires, and never repeats', () => {
+  const r = run([...repeat(60, () => pinch()), ...repeat(5, () => open())], ready())
+  assert.equal(r.events.length, 0)
+  assert.ok(r.feedback.includes('rejected'))
+})
+
+test('two pinches need a neutral hand between them', () => {
+  const tap = () => [...repeat(4, () => pinch()), ...repeat(2, () => open())]
+  const fast = run([...tap(), ...tap(), ...tap()], ready())
+  assert.equal(fast.events.length, 1, 'rapid pinches fire once')
+  const spaced = run([...tap(), ...repeat(40, () => open()), ...tap()], ready())
+  assert.equal(spaced.events.length, 2)
+})
+
+test('a moving hand (typing, waving) cannot pinch', () => {
+  const wave = Array.from({ length: 20 }, (_, i) => i % 2 ? pinch(i * 0.03) : open(i * 0.03))
+  assert.equal(run(wave, ready()).events.length, 0)
+})
+
+test('losing the hand cancels a pinch and needs a neutral hand again', () => {
+  const r = run([...repeat(3, () => pinch()), ...repeat(15, () => null), ...repeat(3, () => pinch()), ...repeat(3, () => open())], ready())
+  assert.equal(r.events.length, 0)
+  assert.equal(r.feedback[r.feedback.length - 1], 'waiting')
+})
+
+test('a brief tracking dropout during rest changes nothing', () => {
+  const r = run([...repeat(2, () => null), ...repeat(3, () => open())], ready())
+  assert.equal(r.state.phase, 'ready')
+})
+
+test('rest, fists and no hand never fire (accident test)', () => {
+  const rest = [...repeat(300, () => open()), ...repeat(100, () => fist()), ...repeat(100, () => null), ...repeat(300, () => open())]
+  const r = run(rest)
+  assert.equal(r.events.length, 0)
+  assert.equal(r.stats.pinchesSeen, 0)
+})
+
+test('the config keeps a pinch quick', () => {
+  assert.ok(INTENT_CONFIG.maxHoldMs < 1000 and INTENT_CONFIG.minHoldMs < 100)
+})
+
+test('an empty stats object from the host stays at zero, so the counters are not NaN', () => {
+  const empty = mergeStats(STATS_START, {})
+  assert.deepEqual(empty, STATS_START)
+  assert.equal(empty.events - 0, 0)
+  assert.equal(Number.isNaN(empty.pinchesSeen - 0), false)
+  const kept = mergeStats({ events: 4, rejected: 1, pinchesSeen: 2, lastDelayMs: 90 }, { rejected: 5 })
+  assert.deepEqual(kept, { events: 4, rejected: 5, pinchesSeen: 2, lastDelayMs: 90 })
+  const full = mergeStats(STATS_START, { events: 2, rejected: 1, pinchesSeen: 3, lastDelayMs: 180 })
+  assert.deepEqual(full, { events: 2, rejected: 1, pinchesSeen: 3, lastDelayMs: 180 })
+  assert.equal(mergeStats(STATS_START, { events: 'nope', lastDelayMs: null }).lastDelayMs, null)
+  assert.deepEqual(mergeStats(null, null), STATS_START)
+})

@@ -1,0 +1,288 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Focus: custom status, quiet alerts, and the safe auto-reply (roadmap #244).
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const F = await import('../src/kernel/focus.vey')
+after(() => {
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+const NOW = 1_800_000_000_000
+beforeEach(() => {
+  F.turnFocusOff()
+  F.resetHandled()
+  F.updateFocus({ status: 'At school', autoReply: true })
+})
+const on = (over: Partial<ReturnType<typeof F.focus.get>> = {}) => ({ ...F.focus.get(), on: true, until: null, startedAt: NOW - 1000, autoReply: true, status: 'At school', repliedTo: [], allowed: [], sent: 0, ...over })
+const msg = (over = {}) => ({ address: '+15551234567', name: 'Mom', body: 'where are you?', ...over })
+
+test('cleanStatus keeps short plain text: no links, no line breaks, no trailing full stop, at most 60 characters', () => {
+  assert.equal(F.cleanStatus('  At   school  '), 'At school')
+  assert.equal(F.cleanStatus('At the gym!!'), 'At the gym')
+  assert.equal(F.cleanStatus('at school\nsee https://evil.example/x now'), 'at school see now')
+  assert.equal(F.cleanStatus('x'.repeat(100)).length, F.MAX_STATUS)
+  assert.equal(F.cleanStatus(undefined), '')
+  assert.equal(F.cleanStatus('www.spam.com'), '')
+})
+
+test('the auto-reply is plain text that a Veynor phone can read back, even when the status has a full stop in it', () => {
+  const text = F.autoReplyText('At school. Back at 4')
+  assert.equal(text, "Focus on: At school. Back at 4. Reply NOTIFY if it's urgent. (Veynor Focus)")
+  assert.equal(F.parseFocusReply(text), 'At school. Back at 4')
+  assert.ok(/^[\x20-\x7e]+$/.test(F.autoReplyText('At the gym')), 'ASCII only, so it stays one cheap text message')
+  assert.ok(F.autoReplyText('x'.repeat(200)).length < 160, 'fits in a single text message')
+  assert.equal(F.autoReplyText(''), "Focus on: At school. Reply NOTIFY if it's urgent. (Veynor Focus)")
+})
+
+test('parseFocusReply only accepts the exact format', () => {
+  for (const body of ['hello', 'Focus on: At school', "Focus on: . Reply NOTIFY if it's urgent. (Veynor Focus)", "Focus on: a\nb. Reply NOTIFY if it's urgent. (Veynor Focus)", `Focus on: ${'x'.repeat(61)}. Reply NOTIFY if it's urgent. (Veynor Focus)`, "I am Focus on: At school. Reply NOTIFY if it's urgent. (Veynor Focus)", '']) {
+    assert.equal(F.parseFocusReply(body), null, body)
+  }
+  assert.equal(F.parseFocusReply("  Focus on: In the gym. Reply NOTIFY if it's urgent. (Veynor Focus) "), 'In the gym')
+})
+
+test('NOTIFY requests: the word on its own counts, a sentence that merely contains it does not', () => {
+  for (const body of ['NOTIFY', 'notify', ' Notify! ', 'Notify anyway', 'notify anyway.']) {
+    assert.equal(F.isNotifyRequest(body), true, body)
+  }
+  for (const body of ['please notify me tomorrow', 'notifying you', 'notify mom', '', 'urgent']) {
+    assert.equal(F.isNotifyRequest(body), false, body)
+  }
+})
+
+test('only real phone numbers get a reply: not short codes, emails or names', () => {
+  for (const ok of ['+15551234567', '5551234567', '(555) 123-4567', '+442071234567']) {
+    assert.equal(F.isReplyableAddress(ok), true, ok)
+  }
+  for (const bad of ['12345', '227898', 'Verizon', 'a@b.com', '', '+1', '12345678901234567890', '*611']) {
+    assert.equal(F.isReplyableAddress(bad), false, bad)
+  }
+})
+
+test('decideIncoming: the whole rule table', () => {
+  assert.deepEqual(F.decideIncoming(on({ on: false }), msg(), NOW), { action: 'none' })
+  assert.deepEqual(F.decideIncoming(on({ until: NOW - 1 }), msg(), NOW), { action: 'none' })
+  const reply = F.decideIncoming(on(), msg(), NOW)
+  assert.equal(reply.action, 'reply')
+  assert.equal(reply.reply, F.autoReplyText('At school'))
+  assert.equal(F.decideIncoming(on({ autoReply: false }), msg(), NOW).action, 'silence')
+  assert.equal(F.decideIncoming(on(), msg({ name: '' }), NOW).action, 'silence')                // not a saved contact
+  assert.equal(F.decideIncoming(on(), msg({ address: '227898' }), NOW).action, 'silence')       // short code
+  assert.equal(F.decideIncoming(on(), msg({ address: 'AMAZON' }), NOW).action, 'silence')
+  assert.equal(F.decideIncoming(on({ repliedTo: ['5551234567'] }), msg(), NOW).action, 'silence')   // one reply each
+  assert.equal(F.decideIncoming(on({ sent: 20 }), msg(), NOW).action, 'silence')                // session cap
+  assert.equal(F.decideIncoming(on({ status: '' }), msg(), NOW).action, 'silence')
+  assert.deepEqual(F.decideIncoming(on(), msg({ body: F.autoReplyText('In the gym') }), NOW), { action: 'none' })   // never answer an auto-reply
+})
+
+test('NOTIFY gets through only for someone who was told about Focus, and only once decided', () => {
+  const told = on({ repliedTo: ['5551234567'] })
+  assert.equal(F.decideIncoming(told, msg({ body: 'NOTIFY' }), NOW).action, 'breakthrough')
+  assert.equal(F.decideIncoming(on(), msg({ body: 'NOTIFY' }), NOW).action, 'reply')           // not told yet: this is a first contact
+  assert.equal(F.decideIncoming(on({ autoReply: false }), msg({ body: 'NOTIFY' }), NOW).action, 'silence')
+  assert.equal(F.decideIncoming(on({ repliedTo: ['5551234567'], allowed: ['5551234567'] }), msg({ body: 'hi again' }), NOW).action, 'none')
+})
+
+test('a number written +1 555... or 555... is the same person', () => {
+  assert.equal(F.decideIncoming(on({ repliedTo: ['5551234567'] }), msg({ address: '+1 (555) 123-4567' }), NOW).action, 'silence')
+  assert.equal(F.decideIncoming(on({ repliedTo: ['5551234567'] }), msg({ address: '+15551234567', body: 'notify' }), NOW).action, 'breakthrough')
+})
+
+test('isSilenced quiets reminders, updates and messages while Focus is on, but never alarms or SOS', () => {
+  assert.equal(F.isSilenced('reminder', NOW, on()), true)
+  assert.equal(F.isSilenced('update', NOW, on()), true)
+  assert.equal(F.isSilenced('message', NOW, on()), true)
+  assert.equal(F.isSilenced('alarm', NOW, on()), false)
+  assert.equal(F.isSilenced('sos', NOW, on()), false)
+  assert.equal(F.isSilenced('reminder', NOW, on({ on: false })), false)
+  assert.equal(F.isSilenced('reminder', NOW, on({ until: NOW - 1 })), false)
+})
+
+test('turning Focus on and off: status is cleaned, the end time is set, the session lists start empty and persist', () => {
+  F.turnFocusOn({ status: '  In   the gym! ', minutes: 60, autoReply: true }, NOW)
+  const s = F.focus.get()
+  assert.deepEqual([s.on, s.status, s.until, s.startedAt, s.autoReply, s.repliedTo, s.sent], [true, 'In the gym', NOW + 3_600_000, NOW, true, [], 0])
+  assert.equal(JSON.parse(values.get('veynor:system.focus:state')!).status, 'In the gym')
+  F.turnFocusOn({ status: '   ', minutes: null }, NOW)
+  assert.equal(F.focus.get().status, 'At school')       // a blank status falls back to something sensible
+  assert.equal(F.focus.get().until, null)
+  F.turnFocusOn({ minutes: 100000 }, NOW)
+  assert.equal(F.focus.get().until, NOW + 24 * 60 * 60_000)   // never longer than a day
+  F.turnFocusOff()
+  assert.equal(F.focus.get().on, false)
+})
+
+test('Focus ends by itself at its end time and then forgets who it answered', () => {
+  F.turnFocusOn({ status: 'At school', minutes: 30 }, NOW)
+  F.focus.set({ repliedTo: ['5551234567'], sent: 1 })
+  assert.equal(F.isFocusOn(F.focus.get(), NOW + 29 * 60_000), true)
+  assert.equal(F.isFocusOn(F.focus.get(), NOW + 30 * 60_000), false)
+  assert.equal(F.refreshFocus(NOW + 31 * 60_000), false)
+  assert.deepEqual([F.focus.get().on, F.focus.get().repliedTo, F.focus.get().sent], [false, [], 0])
+})
+
+// ── with a pretend phone ─────────────────────────────────────────────────────────────────────────────────────────
+interface Msg { id: string; body: string; date: number; outgoing: boolean }
+const fakePhone = (initial: { id: string; address: string; name: string; msgs: Msg[] }[], sendOk = true) => {
+  const threads = initial
+  const sent: { to: string; body: string }[] = []
+  const listeners = new Set<() => void>()
+  return {
+    sent, listeners, threads,
+    sms: {
+      threads: async () => threads.map(t => ({ id: t.id, address: t.address, name: t.name, snippet: '', date: Math.max(...t.msgs.map(m => m.date)), unread: true })),
+      messages: async (id: string) => threads.find(t => t.id == id)!.msgs,
+      send: async (to: string, body: string) => { sent.push({ to, body }); return sendOk },
+      onIncoming: (cb: () => void) => { listeners.add(cb); return () => listeners.delete(cb) },
+    },
+    receive(id: string, body: string, date: number) {
+      threads.find(t => t.id == id)!.msgs.push({ id: `m${date}`, body, date, outgoing: false })
+    },
+  }
+}
+
+test('processIncoming: one reply to a saved contact, none to old texts, strangers, or repeats', async () => {
+  F.turnFocusOn({ status: 'At school', autoReply: true }, NOW)
+  const phone = fakePhone([
+    { id: 't1', address: '+15551234567', name: 'Mom', msgs: [{ id: 'old', body: 'before focus', date: NOW - 5000, outgoing: false }, { id: 'a', body: 'where are you?', date: NOW + 1000, outgoing: false }] },
+    { id: 't2', address: '+15559876543', name: '', msgs: [{ id: 'b', body: 'hey who is this', date: NOW + 2000, outgoing: false }] },
+    { id: 't3', address: '227898', name: 'Bank', msgs: [{ id: 'c', body: 'your code is 123', date: NOW + 3000, outgoing: false }] },
+  ])
+  const first = await F.processIncoming(phone.sms, NOW + 5000)
+  assert.deepEqual(phone.sent, [{ to: '+15551234567', body: F.autoReplyText('At school') }])
+  assert.deepEqual(first.map(h => h.action).sort(), ['reply', 'silence', 'silence'])
+  await F.processIncoming(phone.sms, NOW + 6000)
+  assert.equal(phone.sent.length, 1)
+  phone.receive('t1', 'hello??', NOW + 7000)
+  await F.processIncoming(phone.sms, NOW + 8000)
+  assert.equal(phone.sent.length, 1, 'one reply per person per session')
+  assert.equal(F.focus.get().sent, 1)
+  assert.deepEqual(F.focus.get().repliedTo, ['5551234567'])
+})
+
+test('processIncoming: NOTIFY after the reply lets that person through', async () => {
+  F.turnFocusOn({ status: 'At the gym', autoReply: true }, NOW)
+  const phone = fakePhone([{ id: 't1', address: '+15551234567', name: 'Dad', msgs: [{ id: 'a', body: 'call me', date: NOW + 1000, outgoing: false }] }])
+  await F.processIncoming(phone.sms, NOW + 2000)
+  phone.receive('t1', 'NOTIFY', NOW + 3000)
+  const out = await F.processIncoming(phone.sms, NOW + 4000)
+  assert.deepEqual(out.map(h => h.action), ['breakthrough'])
+  assert.deepEqual(F.focus.get().allowed, ['5551234567'])
+  assert.equal(phone.sent.length, 1)
+})
+
+test('processIncoming: two checks at the same moment still send only one reply', async () => {
+  F.turnFocusOn({ status: 'Busy', autoReply: true }, NOW)
+  const phone = fakePhone([{ id: 't1', address: '+15551234567', name: 'Mom', msgs: [{ id: 'a', body: 'hi', date: NOW + 1000, outgoing: false }] }])
+  await Promise.all([F.processIncoming(phone.sms, NOW + 2000), F.processIncoming(phone.sms, NOW + 2000), F.processIncoming(phone.sms, NOW + 2000)])
+  assert.equal(phone.sent.length, 1)
+})
+
+test('processIncoming: a failed send is not counted as sent', async () => {
+  F.turnFocusOn({ status: 'Busy', autoReply: true }, NOW)
+  const phone = fakePhone([{ id: 't1', address: '+15551234567', name: 'Mom', msgs: [{ id: 'a', body: 'hi', date: NOW + 1000, outgoing: false }] }], false)
+  await F.processIncoming(phone.sms, NOW + 2000)
+  assert.deepEqual([F.focus.get().sent, F.focus.get().repliedTo], [0, []])
+})
+
+test('processIncoming: does nothing when Focus is off or auto-reply is off', async () => {
+  const phone = fakePhone([{ id: 't1', address: '+15551234567', name: 'Mom', msgs: [{ id: 'a', body: 'hi', date: NOW + 1000, outgoing: false }] }])
+  assert.deepEqual(await F.processIncoming(phone.sms, NOW + 2000), [])
+  F.turnFocusOn({ status: 'Busy', autoReply: false }, NOW)
+  await F.processIncoming(phone.sms, NOW + 2000)
+  assert.equal(phone.sent.length, 0)
+})
+
+test('startFocusAutoReply: replies only when the device has SMS and Messages was allowed, and can be stopped', async () => {
+  assert.equal(typeof F.startFocusAutoReply(() => true, null), 'function')
+  F.turnFocusOn({ status: 'Busy', autoReply: true }, Date.now() - 1000)
+  const phone = fakePhone([{ id: 't1', address: '+15551234567', name: 'Mom', msgs: [{ id: 'a', body: 'hi', date: Date.now(), outgoing: false }] }])
+  let allowed = false
+  const stop = F.startFocusAutoReply(() => allowed, phone.sms)
+  phone.listeners.forEach(cb => cb())
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(phone.sent.length, 0, 'no permission, no reply')
+  allowed = true
+  phone.listeners.forEach(cb => cb())
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(phone.sent.length, 1)
+  stop()
+  assert.equal(phone.listeners.size, 0)
+})
+
+// ── the conversation view: Focus is a pop-up at the bottom, never a chat bubble ──────────────────────────────────
+const reply = (id: string, date: number, outgoing = false, status = 'At school until 3:30') => ({ id, body: F.autoReplyText(status), date, outgoing })
+const text = (id: string, body: string, date: number, outgoing = false) => ({ id, body, date, outgoing })
+
+test('the other person\'s Focus reply is not drawn as a bubble; it becomes the pop-up', () => {
+  const messages = [text('a', 'coming to practice?', NOW - 3_600_000, true), reply('b', NOW - 600_000)]
+  const view = F.conversationView(messages, NOW)
+  assert.deepEqual(view.visible.map(m => m.id), ['a'])
+  assert.equal(view.status, 'At school until 3:30')
+  assert.equal(view.notified, false)
+})
+
+test('Notify Anyway: the NOTIFY text is hidden too, and the pop-up remembers you pressed it', () => {
+  const messages = [text('a', 'hi', NOW - 3_000_000, true), reply('b', NOW - 600_000), text('c', 'NOTIFY', NOW - 300_000, true)]
+  const view = F.conversationView(messages, NOW)
+  assert.deepEqual(view.visible.map(m => m.id), ['a'])
+  assert.equal(view.status, 'At school until 3:30')
+  assert.equal(view.notified, true)
+})
+
+test('on the Focus owner\'s own phone, their auto-reply and the other person\'s NOTIFY are hidden as well', () => {
+  const messages = [text('a', 'where are you', NOW - 900_000), reply('b', NOW - 899_000, true), text('c', 'notify', NOW - 800_000)]
+  const view = F.conversationView(messages, NOW)
+  assert.deepEqual(view.visible.map(m => m.id), ['a'])
+  assert.equal(view.status, null, 'the owner does not get a pop-up about their own Focus')
+})
+
+test('an ordinary text that says notify is still shown when no Focus reply exists', () => {
+  const view = F.conversationView([text('a', 'notify', NOW - 1000, true), text('b', 'ok', NOW - 500)], NOW)
+  assert.deepEqual(view.visible.map(m => m.id), ['a', 'b'])
+  assert.equal(view.status, null)
+})
+
+test('the pop-up goes away when they text normally afterwards, or when the reply is more than 12 hours old', () => {
+  const normal = [reply('a', NOW - 600_000), text('b', 'ok I am out now', NOW - 100_000)]
+  assert.equal(F.conversationView(normal, NOW).status, null)
+  assert.deepEqual(F.conversationView(normal, NOW).visible.map(m => m.id), ['b'])
+  assert.equal(F.conversationView([reply('a', NOW - 13 * 3_600_000)], NOW).status, null)
+  assert.equal(F.conversationView([reply('a', NOW - 11 * 3_600_000)], NOW).status, 'At school until 3:30')
+})
+
+test('empty and odd conversations never throw', () => {
+  assert.deepEqual(F.conversationView([], NOW), { visible: [], status: null, notified: false })
+  assert.equal(F.conversationView([text('a', '', NOW)], NOW).visible.length, 1)
+})
+
+test('the list preview shows a short label instead of protocol text', () => {
+  assert.equal(F.previewLabel(F.autoReplyText('At the gym')), 'Focus on: At the gym')
+  assert.equal(F.previewLabel('Notify'), 'Notify Anyway')
+  assert.equal(F.previewLabel('see you at 4'), 'see you at 4')
+  assert.equal(F.previewLabel(''), '')
+})

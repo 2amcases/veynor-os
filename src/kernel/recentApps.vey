@@ -1,0 +1,51 @@
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+
+export interface RecentApp { appId: string; at: number; target?: { id: string; tool?: string } }
+export const RECENT_APP_LIMIT = 8
+const disk = secureStorageFor('system.recent')
+export const recentApps = createStore<{ items: RecentApp[] }>({ items: [] })
+
+# Keep only bounded navigation metadata, never page titles, messages, or content.
+export fn readRecentApps(value: unknown): RecentApp[] {
+  if not Array.isArray(value) { return [] }
+  const items: RecentApp[] = []
+  const seen = new Set<string>()
+  for raw in value {
+    if not raw or typeof raw != 'object' { continue }
+    const item = raw as RecentApp
+    if typeof item.appId != 'string' or not /^[a-z0-9:_-]{1,128}$/i.test(item.appId) or typeof item.at != 'number' or not Number.isFinite(item.at) or item.at < 0 { continue }
+    let target: RecentApp['target']
+    if item.target and typeof item.target == 'object' and typeof item.target.id == 'string' and item.target.id.length <= 1024 {
+      target = { id: item.target.id }
+      if typeof item.target.tool == 'string' and /^[a-z0-9:_-]{1,128}$/i.test(item.target.tool) { target.tool = item.target.tool }
+    }
+    items.push({ appId: item.appId, at: item.at, ...(target ? { target } : {}) })
+  }
+  return items.sort((a, b) => b.at - a.at).filter(item => {
+    if seen.has(item.appId) { return false }
+    seen.add(item.appId)
+    return true
+  }).slice(0, RECENT_APP_LIMIT)
+}
+
+const reset = () => recentApps.set({ items: [] })
+onVaultOpen(() => recentApps.set({ items: readRecentApps(disk.get<unknown>('items', [])) }))
+onVaultClose(reset)
+onAppDataCleared('system.recent', reset)
+const save = (items: RecentApp[]) => {
+  if not vaultOpen() { return }
+  disk.set('items', items)
+  recentApps.set({ items })
+}
+export const recentActivity = {
+  record(appId: string, target?: RecentApp['target']) {
+    if not vaultOpen() { return }
+    const items = recentApps.get().items.filter(item => item.appId != appId)
+    save(readRecentApps([{ appId, at: Date.now(), target }, ...items]))
+  },
+  remove(appId: string) {
+    save(recentApps.get().items.filter(item => item.appId != appId))
+  },
+  clear() { save([]) },
+}

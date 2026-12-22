@@ -1,0 +1,55 @@
+import { platform } from './platform'
+
+# The device's MADI code (major access developer integrator). It is made at the factory and kept by the host, never invented by
+# the OS: a browser build has none and says so. The code pairs this device to a developer's IDE. It is a secret like a password, so
+# the screen shows it masked until the owner asks to see it. Same alphabet and rules as the server (no I, L, O or U).
+export const MADI_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
+/** The 16 plain characters of a code, or null. Case, spaces, dashes and the look-alikes O, I and L are forgiven. */
+export fn normalizeMadi(value: unknown): string | null {
+  if typeof value != 'string' or value.length > 64 { return null }
+  let text = value.toUpperCase().replace(/[\s-]/g, '')
+  if text.startsWith('MADI') { text = text.slice(4) }
+  text = text.replace(/O/g, '0').replace(/[IL]/g, '1')
+  if text.length != 16 { return null }
+  for ch in text { if MADI_ALPHABET.indexOf(ch) < 0 { return null } }
+  return text
+}
+export fn formatMadi(raw: string): string { return `MADI-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12)}` }
+/** What the screen shows until the owner asks: only the last four characters. */
+export fn maskMadi(raw: string): string { return `MADI-••••-••••-••••-${raw.slice(12)}` }
+const TEST_KEY = 'veynor:test-madi'
+const DEMO_KEY = 'veynor:demo-madi'
+/** True only on a developer's own computer (localhost). A real device or a hosted copy never allows a typed-in test code. */
+export fn isLocalBuild(hostname: unknown): boolean { return hostname == 'localhost' or hostname == '127.0.0.1' or hostname == '[::1]' }
+export fn testCodeAllowed(): boolean { try { return isLocalBuild(window.location.hostname) } catch { return false } }
+/** The demo code the IDE handed to this tab, or null. Allowed on any address, because the developer opened this tab from the IDE. */
+export fn demoMadi(): string | null { try { return normalizeMadi(sessionStorage.getItem(DEMO_KEY)) } catch { return null } }
+export fn setDemoMadi(value: unknown): boolean {
+  const raw = normalizeMadi(value)
+  if not raw { return false }
+  try { sessionStorage.setItem(DEMO_KEY, raw); return true } catch { return false }
+}
+/** The test code typed into this tab (local build only) or a demo code handed over by the IDE. Lives in this tab only and is gone when it closes. */
+export fn testMadi(): string | null {
+  const demo = demoMadi()
+  if demo { return demo }
+  if not testCodeAllowed() { return null }
+  try { return normalizeMadi(sessionStorage.getItem(TEST_KEY)) } catch { return null }
+}
+/** Keeps a typed test code for this tab. False when the code is not a code or test codes are not allowed here. */
+export fn setTestMadi(value: string): boolean {
+  const raw = normalizeMadi(value)
+  if not raw or not testCodeAllowed() { return false }
+  try { sessionStorage.setItem(TEST_KEY, raw); return true } catch { return false }
+}
+export fn clearTestMadi() { try { sessionStorage.removeItem(TEST_KEY); sessionStorage.removeItem(DEMO_KEY) } catch {} }
+/** The code the host keeps for this device, or null when it has none (every browser build). */
+export async fn hostMadi(): Promise<string | null> {
+  try {
+    const value = await platform().identity?.madi()
+    return normalizeMadi(value)
+  } catch { return null }
+}
+/** This device's code: the host's own first, then a test code on a local build. Null when there is none. */
+export async fn deviceMadi(): Promise<string | null> { return (await hostMadi()) ?? testMadi() }

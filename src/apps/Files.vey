@@ -1,0 +1,13 @@
+import { lazy } from 'react'
+import type { AppProps } from '../kernel/system'
+import Workspace, { type WorkspaceSection } from './Workspace'
+const sections: WorkspaceSection[] = [
+  { id: 'main', label: 'Browse', component: lazy(() => import('./FileLibrary')) },
+  { id: 'finder', label: 'Find', component: lazy(() => import('./Finder')) },
+  { id: 'unzipper', label: 'Unzip', component: lazy(() => import('./Unzipper')) },
+  { id: 'markdown-pdf', label: 'PDF', component: lazy(() => import('./MarkdownToPdf')) },
+  { id: 'duplicates', label: 'Duplicates', component: lazy(() => import('./DuplicateFinder')) },
+]
+export default fn Files(props: AppProps) {
+  return <Workspace {...props} title="Files" sections={sections} />
+}

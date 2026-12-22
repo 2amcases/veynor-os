@@ -1,0 +1,566 @@
+import type { ComponentType } from 'react'
+import { lazy } from 'react'
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { closeVault } from './vault'
+import { track } from './analytics'
+import { isHexColor, type Appearance } from './theme'
+import { installedShopApps, shopAppId, tintFor } from './shopApps'
+import { DEV_APP_ID, currentDevProgram } from './devProgram'
+import { recentActivity, recentApps } from './recentApps'
+export type Permission = 'system.control' | 'camera' | 'microphone' | 'location' | 'network' | 'contacts' | 'phone' | 'sms' | 'storage'
+export interface AppTarget { id: string; tool?: string }
+export interface AppProps { appId: string; windowId: string; target?: AppTarget }
+export interface AppDef {
+  id: string;
+  name: string;
+  icon: string;        // single glyph, rendered on a gradient tile
+  tint: [string, string];
+  component: ComponentType<AppProps>;
+  permissions?: Permission[];
+  inDock?: boolean;
+  embeddedIn?: string; // Utilities open inside this app, while retaining their IDs and data.
+}
+export interface Win {
+  id: string;
+  appId: string;
+  target?: AppTarget;
+  minimized: boolean;
+  minimizedAt?: number;
+  maximized?: boolean;   // fills the whole desktop area; its normal rect is kept for restoring
+  z: number;
+  rect: { x: number; y: number; w: number; h: number };
+}
+export interface PermissionRequest {
+  appId: string;
+  permission: Permission;
+  resolve: (granted: boolean) => void;
+}
+export type WallpaperId = 'aurora' | 'ember' | 'tide' | 'midnight'
+export type RefreshRate = 'auto' | 30 | 60 | 120
+export type HomeLayout = 'standard' | 'dense' | 'list'
+export interface AppFolder { id: string; name: string; appIds: string[] }
+interface SystemState {
+  locked: boolean;
+  windows: Win[];
+  focused: string | null;
+  switcherOpen: boolean;
+  searchOpen: boolean;
+  wallpaper: WallpaperId;
+  appTint: string | null;
+  appearance: Appearance;   // light, dark, or follow the device
+  accent: string | null;    // accent color chosen by the user; null means the default violet
+  appVolumes: Record<string, number>;
+  startupApps: string[];
+  refreshRate: RefreshRate;
+  homeLayout: HomeLayout;
+  folders: AppFolder[];
+  prompt: PermissionRequest | null;
+  toast: string | null;
+  toastAction: { label: string; run: () => void } | null;
+  autoLockMinutes: number; // 0 = never
+  perf: Perf;
+  eink: boolean;            // #68 E-ink display mode, opt-in, follows the user across devices
+  tuning: Tuning;           // #71 user-set performance limits, kept per device
+}
+export interface Perf {
+  lowPower: boolean;          // fewer background updates, no motion or blur
+  reduceMotion: boolean;
+  reduceTransparency: boolean; // solid surfaces instead of blur (blur is the heaviest effect on a phone GPU)
+}
+
+# #71 Performance limits. These are the limits a laptop or PC user can set
+# for how much of the machine Veynor is allowed to use. Every limit here is
+# enforced by the OS itself, not just advisory: window caps are applied in
+# openApp, idle suspension closes minimized apps, and the thread cap is
+# handed to workers (Subtitles) and reported in the bottleneck check.
+export type TuningProfile = 'battery' | 'balanced' | 'performance' | 'custom'
+export interface Tuning {
+  profile: TuningProfile;
+  maxWindows: number;       // 0 = unlimited. Oldest minimized app closes when the cap is reached.
+  suspendMinutes: number;   // 0 = never. Minimized apps are closed after this long.
+  workerThreads: number;    // 0 = auto (all cores). Caps heavy workers such as Subtitles.
+  onBattery: 'keep' | 'battery'; // switch to the Battery saver profile when the charger is unplugged
+}
+export const TUNING_PROFILES: Record<Exclude<TuningProfile, 'custom'>, Omit<Tuning, 'profile' | 'onBattery'>> = {
+  battery: { maxWindows: 3, suspendMinutes: 10, workerThreads: 2 },
+  balanced: { maxWindows: 8, suspendMinutes: 60, workerThreads: 0 },
+  performance: { maxWindows: 0, suspendMinutes: 0, workerThreads: 0 },
+}
+const prefs = storageFor('system.prefs')
+const grants = storageFor('system.permissions')
+const clampInt = (value: unknown, fallback: number, min: number, max: number) => typeof value == 'number' and Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback
+fn readTuning(): Tuning {
+  const raw = prefs.get<Partial<Tuning> | null>('tuning', null)
+  const t = raw and typeof raw == 'object' ? raw : {}
+  const profile: TuningProfile = t.profile == 'battery' or t.profile == 'performance' or t.profile == 'custom' ? t.profile : 'balanced'
+  const base = profile == 'custom' ? TUNING_PROFILES.balanced : TUNING_PROFILES[profile]
+  return {
+    profile,
+    maxWindows: clampInt(t.maxWindows, base.maxWindows, 0, 32),
+    suspendMinutes: clampInt(t.suspendMinutes, base.suspendMinutes, 0, 24 * 60),
+    workerThreads: clampInt(t.workerThreads, base.workerThreads, 0, 64),
+    onBattery: t.onBattery == 'battery' ? 'battery' : 'keep',
+  }
+}
+
+# Everything the user has chosen, read from system prefs with validation.
+# Used at boot and again after Home Cloud Sync writes new values (#72).
+fn readPrefs() {
+  return {
+    wallpaper: (() => {
+      const id = prefs.get<unknown>('wallpaper', 'aurora')
+      return id == 'ember' or id == 'tide' or id == 'midnight' ? id : 'aurora'
+    })() as WallpaperId,
+    appTint: (() => {
+      const color = prefs.get<unknown>('appTint', null)
+      return typeof color == 'string' and /^#[0-9a-f]{6}$/i.test(color) ? color : null
+    })(),
+    appearance: (() => {
+      const mode = prefs.get<unknown>('appearance', 'light')
+      return mode == 'light' or mode == 'dark' ? mode : 'auto'
+    })() as Appearance,
+    accent: (() => {
+      const color = prefs.get<unknown>('accent', null)
+      return isHexColor(color) ? color : null
+    })(),
+    appVolumes: (() => {
+      const volumes = prefs.get<unknown>('appVolumes', {})
+      if not volumes or typeof volumes != 'object' {
+        return {}
+      }
+      return Object.fromEntries(Object.entries(volumes).filter(([, value]) => typeof value == 'number' and Number.isFinite(value)).map(([id, value]) => [id, Math.max(0, Math.min(1, value as number))]))
+    })(),
+    startupApps: (() => {
+      const apps = prefs.get<unknown>('startupApps', [])
+      return Array.isArray(apps) ? apps.filter((id): id is string => typeof id == 'string') : []
+    })(),
+    refreshRate: (() => {
+      const rate = prefs.get<unknown>('refreshRate', 'auto')
+      return rate == 30 or rate == 60 or rate == 120 ? rate : 'auto'
+    })() as RefreshRate,
+    homeLayout: (() => {
+      const layout = prefs.get<unknown>('homeLayout', 'standard')
+      return layout == 'dense' or layout == 'list' ? layout : 'standard'
+    })() as HomeLayout,
+    folders: (() => {
+      const folders = prefs.get<unknown>('folders', [])
+      return Array.isArray(folders) ? folders.filter((folder): folder is AppFolder => !!folder and typeof folder == 'object' and typeof (folder as AppFolder).id == 'string' and typeof (folder as AppFolder).name == 'string' and Array.isArray((folder as AppFolder).appIds)) : []
+    })(),
+    autoLockMinutes: clampInt(prefs.get<unknown>('autoLockMinutes', 5), 5, 0, 60),
+    perf: (() => {
+      const p = prefs.get<Partial<Perf> | null>('perf', null)
+      return { lowPower: p?.lowPower == true, reduceMotion: p?.reduceMotion == true, reduceTransparency: p?.reduceTransparency == true }
+    })(),
+    eink: prefs.get<unknown>('eink', false) == true,
+    tuning: readTuning(),
+  }
+}
+export const system = createStore<SystemState>({
+  locked: true,
+  windows: [],
+  focused: null,
+  switcherOpen: false,
+  searchOpen: false,
+  prompt: null,
+  toast: null,
+  toastAction: null,
+  ...readPrefs(),
+})
+const reloadListeners = new Set<() => void>()
+/** Fires after Home Cloud Sync rewrites preferences, so modules that keep their own copy can re-read. */
+export const onPrefsReload = (l: () => void) => {
+  reloadListeners.add(l)
+  return () => reloadListeners.delete(l)
+}
+let registry: AppDef[] = []
+const ShopAppRunner = lazy(() => import('../apps/ShopAppRunner'))
+# Apps installed from the shop. They declare camera, network and storage; each is still asked on first use.
+fn shopAppDefinitions(): AppDef[] {
+  return installedShopApps().map(item => ({ id: shopAppId(item.sku), name: item.name, icon: item.icon, tint: tintFor(item.sku), component: ShopAppRunner, permissions: ['camera', 'network', 'storage'] }))
+}
+# The program a developer sent from the IDE, only while one is loaded.
+fn devAppDefinitions(): AppDef[] {
+  const program = currentDevProgram()
+  return program ? [{ id: DEV_APP_ID, name: program.name, icon: '⚙', tint: ['#64748b', '#334155'], component: ShopAppRunner, permissions: ['camera', 'network', 'storage'] }] : []
+}
+export const registerApps = (apps: AppDef[]) => {
+  registry = apps
+}
+export const getApp = (id: string) => registry.find(a => a.id == id) ?? shopAppDefinitions().find(a => a.id == id) ?? devAppDefinitions().find(a => a.id == id)
+export const getRegisteredApps = () => [...registry, ...shopAppDefinitions(), ...devAppDefinitions()]
+export const getAppOwner = (id: string) => {
+  const parent = getApp(id)?.embeddedIn
+  return parent and getApp(parent) ? parent : id
+}
+export const getApps = () => getRegisteredApps().filter(app => getAppOwner(app.id) == app.id)
+# Older folders can contain several tools now belonging to the same app.
+# Present that app once, in its first folder, without rewriting saved prefs.
+export fn getHomeFolders(folders = system.get().folders): AppFolder[] {
+  const placed = new Set<string>()
+  return folders.map(folder => ({ ...folder, appIds: folder.appIds.map(getAppOwner).filter(id => {
+    if placed.has(id) {
+      return false
+    }
+    placed.add(id)
+    return true
+  }) }))
+}
+let zCounter = 1
+let idCounter = 0
+let lastClosed: { appId: string; target?: AppTarget }[] = []
+const rememberClosed = (wins: Win[]) => {
+  if wins.length {
+    lastClosed = wins.map(w => ({ appId: w.appId, target: w.target }))
+  }
+  return wins.length
+}
+const announceClosed = (n: number) => {
+  if not n {
+    return
+  }
+  commands.toast(`Closed ${n} app${n == 1 ? '' : 's'}`, { label: 'Reopen', run: () => commands.reopenClosed() })
+}
+
+# #71 Window cap. When the limit is reached, the app that has been minimized
+# the longest closes first, then the oldest window that isn't focused.
+# `reserve` is 1 when a new window is about to open and needs a free slot.
+fn enforceWindowLimit(reserve = 0) {
+  const { maxWindows } = system.get().tuning
+  if not maxWindows {
+    return
+  }
+  while system.get().windows.length + reserve > maxWindows {
+    const { windows, focused } = system.get()
+    const victim = [...windows].sort((a, b) => Number(b.minimized) - Number(a.minimized) or (a.minimizedAt ?? 0) - (b.minimizedAt ?? 0) or a.z - b.z).find(w => w.id != focused) ?? windows[0]
+    if not victim {
+      return
+    }
+    commands.closeWindow(victim.id)
+  }
+}
+
+# ── The command bus. Everything that changes the system goes through here —
+# taps in the shell and the assistant call the exact same functions, which is
+# what lets the assistant control the whole OS. ─────────────────────────────
+# A host with real windows (the Linux desktop) can take an app into its own
+# window. Returning true means the host opened it; false keeps it here.
+let appRouter: ((appId: string, target?: AppTarget) => boolean) | null = null
+export fn setAppRouter(router: ((appId: string, target?: AppTarget) => boolean) | null) {
+  appRouter = router
+}
+export const commands = {
+  openApp(appId: string, target?: AppTarget): boolean {
+    if not getApp(appId) {
+      return false
+    }
+    track('app_open', appId)
+    const owner = getAppOwner(appId)
+    if owner != appId {
+      target = { ...target, id: target?.id ?? '', tool: appId }
+      appId = owner
+    }
+    if appRouter and appRouter(appId, target) {
+      return true
+    }
+    const existing = system.get().windows.find(w => w.appId == appId)
+    if existing {
+      if not target and existing.target?.tool {
+        target = { id: '', tool: 'main' }
+      }
+      if target {
+        system.set(s => ({ windows: s.windows.map(w => w.id == existing.id ? { ...w, target } : w) }))
+      }
+      commands.focus(existing.id)
+      return true
+    }
+    enforceWindowLimit(1)
+    const n = system.get().windows.length
+    const win: Win = {
+      id: `w${++idCounter}`,
+      appId,
+      target,
+      minimized: false,
+      z: ++zCounter,
+      rect: { x: 48 + (n % 5) * 28, y: 32 + (n % 5) * 24, w: typeof window != 'undefined' and window.innerWidth >= 1100 ? Math.min(['settings', 'browser', 'files', 'photos'].includes(appId) ? 800 : 620, window.innerWidth - 220) : 420, h: typeof window != 'undefined' and window.innerHeight >= 600 ? Math.min(680, window.innerHeight - 160) : 560 },
+    }
+    system.set(s => ({ windows: [...s.windows, win], focused: win.id, switcherOpen: false }))
+    if not system.get().locked { recentActivity.record(win.appId, win.target) }
+    return true
+  },
+  resumeRecent(appId: string): boolean {
+    if system.get().locked { return false }
+    const app = getApp(appId)
+    const recent = recentApps.get().items.find(item => item.appId == appId)
+    if not app or not recent { return false }
+    const existing = system.get().windows.find(win => win.appId == getAppOwner(appId))
+    if existing {
+      # A running window knows its current section and unsaved state. Never
+      # replace that with an older saved destination merely to bring it forward.
+      commands.focus(existing.id)
+      return true
+    }
+    const target = recent.target
+    const validTool = not target?.tool or target.tool == 'main' or getAppOwner(target.tool) == getAppOwner(appId)
+    return commands.openApp(appId, validTool ? target : undefined)
+  },
+  closeWindow(id: string) {
+    system.set(s => {
+      const windows = s.windows.filter(w => w.id != id)
+      const top = [...windows].filter(w => not w.minimized).sort((a, b) => b.z - a.z)[0]
+      return { windows, focused: s.focused == id ? top?.id ?? null : s.focused }
+    })
+  },
+  closeApp(appId: string) {
+    appId = getAppOwner(appId)
+    system.get().windows.filter(w => w.appId == appId).forEach(w => commands.closeWindow(w.id))
+  },
+  clearAppTarget(windowId: string) {
+    system.set(s => ({ windows: s.windows.map(w => w.id == windowId ? { ...w, target: w.target?.tool ? { id: '', tool: w.target.tool } : undefined } : w) }))
+  },
+  closeAll() {
+    const closed = rememberClosed(system.get().windows)
+    system.set({ windows: [], focused: null, switcherOpen: false })
+    announceClosed(closed)
+  },
+  closeOthers(keepId?: string | null) {
+    const { windows, focused } = system.get()
+    const keep = keepId ?? focused
+    const victims = windows.filter(w => w.id != keep)
+    const closed = rememberClosed(victims)
+    victims.forEach(w => commands.closeWindow(w.id))
+    announceClosed(closed)
+    return victims.length
+  },
+  closeMinimized() {
+    const victims = system.get().windows.filter(w => w.minimized)
+    const closed = rememberClosed(victims)
+    victims.forEach(w => commands.closeWindow(w.id))
+    announceClosed(closed)
+    return victims.length
+  },
+  reopenClosed(): number {
+    const list = lastClosed
+    lastClosed = []
+    system.set({ toast: null, toastAction: null })
+    list.forEach(c => commands.openApp(c.appId, c.target))
+    return list.length
+  },
+  lastClosedCount: () => lastClosed.length,
+  focus(id: string) {
+    const win = system.get().windows.find(window => window.id == id)
+    if not win { return }
+    system.set(s => ({
+      windows: s.windows.map(w => (w.id == id ? { ...w, minimized: false, minimizedAt: undefined, z: ++zCounter } : w)),
+      focused: id,
+      switcherOpen: false,
+    }))
+    if not system.get().locked { recentActivity.record(win.appId, win.target) }
+  },
+  minimize(id: string) {
+    system.set(s => ({
+      windows: s.windows.map(w => (w.id == id ? { ...w, minimized: true, minimizedAt: Date.now() } : w)),
+      focused: s.focused == id ? null : s.focused,
+    }))
+  },
+  goHome() {
+    system.get().windows.forEach(w => commands.minimize(w.id))
+    system.set({ switcherOpen: false })
+  },
+  toggleMaximize(id: string) {
+    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, maximized: not w.maximized, z: ++zCounter } : w)), focused: id }))
+  },
+  moveWindow(id: string, rect: Partial<Win['rect']>) {
+    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, rect: { ...w.rect, ...rect } } : w)) }))
+  },
+  toggleSwitcher(open?: boolean) {
+    system.set(s => ({ switcherOpen: open ?? not s.switcherOpen }))
+  },
+  toggleSearch(open?: boolean) {
+    if system.get().locked {
+      return
+    }
+    system.set(s => ({ searchOpen: open ?? not s.searchOpen, switcherOpen: false }))
+  },
+  lock() {
+    system.set({ locked: true, switcherOpen: false, searchOpen: false, prompt: null })
+    void closeVault()
+  },
+  unlock() {
+    system.set({ locked: false })
+  },
+  setWallpaper(id: WallpaperId) {
+    prefs.set('wallpaper', id)
+    system.set({ wallpaper: id })
+  },
+  setAppTint(color: string | null) {
+    if color != null and not /^#[0-9a-f]{6}$/i.test(color) {
+      return
+    }
+    prefs.set('appTint', color)
+    system.set({ appTint: color })
+  },
+  setAppearance(mode: Appearance) {
+    if mode != 'auto' and mode != 'light' and mode != 'dark' {
+      return
+    }
+    prefs.set('appearance', mode)
+    system.set({ appearance: mode })
+  },
+  setAccent(color: string | null) {
+    if color != null and not isHexColor(color) {
+      return
+    }
+    prefs.set('accent', color)
+    system.set({ accent: color })
+  },
+  setAppVolume(appId: string, volume: number) {
+    if not getApp(appId) or not Number.isFinite(volume) {
+      return
+    }
+    const value = Math.max(0, Math.min(1, volume))
+    const appVolumes = { ...system.get().appVolumes, [appId]: value }
+    prefs.set('appVolumes', appVolumes)
+    system.set({ appVolumes })
+  },
+  setStartupApp(appId: string, enabled: boolean) {
+    if not getApp(appId) {
+      return
+    }
+    const current = system.get().startupApps
+    const startupApps = enabled ? [...new Set([...current, appId])] : current.filter(id => getAppOwner(id) != getAppOwner(appId))
+    prefs.set('startupApps', startupApps)
+    system.set({ startupApps })
+  },
+  setRefreshRate(rate: RefreshRate) {
+    prefs.set('refreshRate', rate)
+    system.set({ refreshRate: rate })
+  },
+  setHomeLayout(layout: HomeLayout) {
+    prefs.set('homeLayout', layout)
+    system.set({ homeLayout: layout })
+  },
+  createFolder(name: string) {
+    const trimmed = name.trim().slice(0, 24)
+    if not trimmed {
+      return
+    }
+    const folders = [...system.get().folders, { id: `folder-${Date.now()}`, name: trimmed, appIds: [] }]
+    prefs.set('folders', folders)
+    system.set({ folders })
+  },
+  renameFolder(id: string, name: string) {
+    const trimmed = name.trim().slice(0, 24)
+    if not trimmed {
+      return
+    }
+    const folders = system.get().folders.map(folder => folder.id == id ? { ...folder, name: trimmed } : folder)
+    prefs.set('folders', folders)
+    system.set({ folders })
+  },
+  deleteFolder(id: string) {
+    const folders = system.get().folders.filter(folder => folder.id != id)
+    prefs.set('folders', folders)
+    system.set({ folders })
+  },
+  setFolderApp(folderId: string, appId: string, enabled: boolean) {
+    if not getApp(appId) {
+      return
+    }
+    appId = getAppOwner(appId)
+    const folders = getHomeFolders().map(folder => {
+      if folder.id != folderId {
+        return { ...folder, appIds: folder.appIds.filter(id => id != appId) }
+      }
+      return { ...folder, appIds: enabled ? [...new Set([...folder.appIds, appId])] : folder.appIds.filter(id => id != appId) }
+    })
+    prefs.set('folders', folders)
+    system.set({ folders })
+  },
+  setPerf(patch: Partial<Perf>) {
+    const perf = { ...system.get().perf, ...patch }
+    prefs.set('perf', perf)
+    system.set({ perf })
+  },
+  setAutoLock(minutes: number) {
+    prefs.set('autoLockMinutes', minutes)
+    system.set({ autoLockMinutes: minutes })
+  },
+  setEink(on: boolean) {
+    prefs.set('eink', on == true)
+    system.set({ eink: on == true })
+  },
+  setTuning(patch: Partial<Tuning>) {
+    const current = system.get().tuning
+    const next: Tuning = {
+      profile: patch.profile ?? 'custom',
+      maxWindows: clampInt(patch.maxWindows, current.maxWindows, 0, 32),
+      suspendMinutes: clampInt(patch.suspendMinutes, current.suspendMinutes, 0, 24 * 60),
+      workerThreads: clampInt(patch.workerThreads, current.workerThreads, 0, 64),
+      onBattery: patch.onBattery ?? current.onBattery,
+    }
+    prefs.set('tuning', next)
+    system.set({ tuning: next })
+    enforceWindowLimit()
+  },
+  setTuningProfile(profile: TuningProfile) {
+    if profile == 'custom' {
+      commands.setTuning({ profile: 'custom' })
+      return
+    }
+    commands.setTuning({ profile, ...TUNING_PROFILES[profile] })
+  },
+  suspendIdleWindows(now = Date.now()): number {
+    const { suspendMinutes } = system.get().tuning
+    if not suspendMinutes {
+      return 0
+    }
+    const stale = system.get().windows.filter(w => w.minimized and w.minimizedAt and now - w.minimizedAt >= suspendMinutes * 60_000)
+    stale.forEach(w => commands.closeWindow(w.id))
+    return stale.length
+  },
+  reloadPrefs() {
+    system.set(readPrefs())
+    enforceWindowLimit()
+    reloadListeners.forEach(l => l())
+  },
+  toast(message: string, action: { label: string; run: () => void } | null = null) {
+    system.set({ toast: message, toastAction: action })
+    setTimeout(() => {
+      if system.get().toast == message {
+        system.set({ toast: null, toastAction: null })
+      }
+    }, action ? 6000 : 2600)
+  },
+}
+
+# ── Permissions. An app must declare a permission in its AppDef, and the user
+# must grant it once through a system prompt. Undeclared = always denied. ───
+export fn hasPermission(appId: string, permission: Permission): boolean {
+  return grants.get<Permission[]>(appId, []).includes(permission)
+}
+export fn requestPermission(appId: string, permission: Permission): Promise<boolean> {
+  const app = getApp(appId)
+  if not app?.permissions?.includes(permission) {
+    return Promise.resolve(false)
+  }
+  if hasPermission(appId, permission) {
+    return Promise.resolve(true)
+  }
+  return new Promise(resolve => {
+    system.set({ prompt: {
+      appId,
+      permission,
+      resolve: granted => {
+        if granted {
+          grants.set(appId, [...grants.get<Permission[]>(appId, []), permission])
+        }
+        system.set({ prompt: null })
+        resolve(granted)
+      },
+    } })
+  })
+}
+export fn revokePermission(appId: string, permission: Permission) {
+  grants.set(appId, grants.get<Permission[]>(appId, []).filter(p => p != permission))
+}

@@ -1,0 +1,71 @@
+import { useMemo, useState } from 'react'
+import type { AppProps } from '../kernel/system'
+import { useAppNavigation } from '../kernel/navigation'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { createStore } from '../kernel/store'
+import { AppPage } from './ui'
+import { Icon } from '../shell/icons'
+export interface JournalEntry { id: string; title: string; body: string; mood: string; created: number; updated: number }
+const disk = secureStorageFor('journal')
+export const journalStore = createStore<{ entries: JournalEntry[] }>({ entries: [] })
+let loading = false
+onVaultOpen(() => {
+  loading = true
+  journalStore.set({ entries: disk.get<JournalEntry[]>('entries', []) })
+  loading = false
+})
+onVaultClose(() => {
+  loading = true
+  journalStore.set({ entries: [] })
+  loading = false
+})
+onAppDataCleared('journal', () => {
+  loading = true
+  journalStore.set({ entries: [] })
+  loading = false
+})
+journalStore.subscribe(() => {
+  if not loading {
+    disk.set('entries', journalStore.get().entries)
+  }
+})
+const prompts = ['What felt meaningful today?', 'What are you carrying that you can put down?', 'What is one small win from today?', 'What do you want tomorrow-you to remember?']
+const saveEntry = (entry: JournalEntry) => journalStore.set(state => ({ entries: [{ ...entry, updated: Date.now() }, ...state.entries.filter(item => item.id != entry.id)] }))
+export default fn Journal({ target, windowId }: AppProps) {
+  const entries = journalStore.use(state => state.entries)
+  const [editing, setEditing] = useState<JournalEntry | null>(() => target ? journalStore.get().entries.find(entry => entry.id == target.id) ?? null : null)
+  const [query, setQuery] = useState('')
+  useAppNavigation(windowId, ({ id }) => {
+    if editing?.id == id {
+      return
+    }
+    const entry = journalStore.get().entries.find(item => item.id == id)
+    if not entry {
+      return
+    }
+    if editing {
+      saveEntry(editing)
+    }
+    setEditing(entry)
+  }, 'journal')
+  const filtered = useMemo(() => entries.filter(entry => `${entry.title} ${entry.body} ${entry.mood}`.toLowerCase().includes(query.toLowerCase())), [entries, query])
+  if editing {
+    return <AppPage title={editing.title or 'New entry'} actions={<><button className="btn ghost" onClick={() => {
+      journalStore.set(state => ({ entries: state.entries.filter(entry => entry.id != editing.id) }))
+      setEditing(null)
+    }}>Delete</button><button className="btn" onClick={() => {
+      saveEntry(editing)
+      setEditing(null)
+    }}>Save</button></>}>
+      <div className="journal-date">{new Date(editing.created).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}</div>
+      <input className="field title-field" placeholder="Title" value={editing.title} onChange={event => setEditing({ ...editing, title: event.target.value })} />
+      <div className="mood-picker" aria-label="Mood">{['😄', '🙂', '😐', '😕', '😣'].map(mood => <button key={mood} className={editing.mood == mood ? 'mood selected' : 'mood'} aria-pressed={editing.mood == mood} onClick={() => setEditing({ ...editing, mood })}>{mood}</button>)}</div>
+      <textarea className="field body-field journal-body" autoFocus placeholder={prompts[editing.created % prompts.length]} value={editing.body} onChange={event => setEditing({ ...editing, body: event.target.value })} />
+    </AppPage>
+  }
+  return <AppPage title="Journal" actions={<button className="btn" onClick={() => setEditing({ id: crypto.randomUUID(), title: '', body: '', mood: '😐', created: Date.now(), updated: Date.now() })}>New</button>}>
+    {entries.length > 0 and <input className="field" placeholder="Search journal" value={query} onChange={event => setQuery(event.target.value)} />}
+    {not entries.length and <div className="journal-empty"><div className="journal-mark"><Icon name="journal" size={28} weight={1.6} /></div><strong>Your private journal</strong><p className="muted small">Entries are encrypted with VeynorOS app storage and cleared from memory when the device locks.</p><button className="btn" onClick={() => setEditing({ id: crypto.randomUUID(), title: '', body: '', mood: '😐', created: Date.now(), updated: Date.now() })}>Write first entry</button></div>}
+    <div className="list">{filtered.map(entry => <button className="list-row journal-row" key={entry.id} onClick={() => setEditing(entry)}><div className="list-title">{entry.mood}{entry.title or 'Untitled entry'}</div><div className="muted small ellipsis">{entry.body or 'Empty entry'}</div><div className="note-meta">{new Date(entry.updated).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}</div></button>)}</div>
+  </AppPage>
+}

@@ -1,0 +1,268 @@
+import { createStore } from './store'
+import { commands, getApp, system, type Perf, type TuningProfile, type WallpaperId, type Win } from './system'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+import { platform } from './platform'
+import { clock } from './clock'
+import { speak } from './speech'
+
+# Routines: "when this happens, do these things". Every action goes through
+# the same command bus the shell and the Assistant use, so a routine can do
+# exactly what a person tapping could do, and nothing more. Routines are
+# stored encrypted and only run while the device is unlocked.
+export type Trigger =
+  | { type: 'manual' }
+  | { type: 'time'; at: string; days: number[] }      // days: 0 = Sunday
+  | { type: 'unlock' }
+  | { type: 'battery'; below: number }
+  | { type: 'charging' }
+  | { type: 'appOpen'; appId: string }
+export type Action =
+  | { type: 'openApp'; appId: string }
+  | { type: 'closeAll' }
+  | { type: 'perf'; key: keyof Perf; on: boolean }
+  | { type: 'eink'; on: boolean }
+  | { type: 'profile'; profile: TuningProfile }
+  | { type: 'wallpaper'; id: WallpaperId }
+  | { type: 'timer'; minutes: number }
+  | { type: 'toast'; text: string }
+  | { type: 'speak'; text: string }
+  | { type: 'lock' }
+export interface Routine { id: string; name: string; enabled: boolean; trigger: Trigger; actions: Action[]; lastRun?: number }
+export interface RunLog { routine: string; at: number; why: string; result: string }
+const store = secureStorageFor('automation')
+export const automation = createStore<{ routines: Routine[]; log: RunLog[] }>({ routines: [], log: [] })
+const valid = (r: unknown): r is Routine => !!r and typeof r == 'object' and typeof (r as Routine).id == 'string' and typeof (r as Routine).name == 'string' and !!(r as Routine).trigger and Array.isArray((r as Routine).actions)
+onVaultOpen(() => {
+  const routines = store.get<unknown>('routines', [])
+  const log = store.get<unknown>('log', [])
+  automation.set({ routines: Array.isArray(routines) ? routines.filter(valid) : [], log: Array.isArray(log) ? log.slice(0, 50) as RunLog[] : [] })
+})
+onVaultClose(() => automation.set({ routines: [], log: [] }))
+onAppDataCleared('automation', () => automation.set({ routines: [], log: [] }))
+fn save(patch: Partial<{ routines: Routine[]; log: RunLog[] }>) {
+  automation.set(patch)
+  if patch.routines {
+    store.set('routines', patch.routines)
+  }
+  if patch.log {
+    store.set('log', patch.log)
+  }
+}
+export const routines = {
+  add(r: Omit<Routine, 'id'>) {
+    const routine = { ...r, id: crypto.randomUUID() }
+    save({ routines: [...automation.get().routines, routine] })
+    return routine
+  },
+  update(id: string, patch: Partial<Routine>) {
+    save({ routines: automation.get().routines.map(r => r.id == id ? { ...r, ...patch } : r) })
+  },
+  remove(id: string) {
+    save({ routines: automation.get().routines.filter(r => r.id != id) })
+  },
+  clearLog() {
+    save({ log: [] })
+  },
+}
+export const PROFILE_NAMES: Record<TuningProfile, string> = { battery: 'Battery saver', balanced: 'Balanced', performance: 'Performance', custom: 'Custom' }
+export fn describeTrigger(t: Trigger): string {
+  switch t.type {
+    case 'manual':
+      return 'When I tap Run or ask the Assistant'
+    case 'time':
+      {
+        const days = t.days.length == 7 ? 'every day' : t.days.join() == '1,2,3,4,5' ? 'weekdays' : t.days.join() == '0,6' ? 'weekends' : t.days.map(d => 'Sun Mon Tue Wed Thu Fri Sat'.split(' ')[d]).join(', ')
+        return `At ${t.at}, ${days}`
+      }
+    case 'unlock':
+      return 'When I unlock Veynor'
+    case 'battery':
+      return `When battery drops below ${t.below}%`
+    case 'charging':
+      return 'When I plug in the charger'
+    case 'appOpen':
+      return `When I open ${getApp(t.appId)?.name ?? t.appId}`
+  }
+}
+export fn describeAction(a: Action): string {
+  switch a.type {
+    case 'openApp':
+      return `Open ${getApp(a.appId)?.name ?? a.appId}`
+    case 'closeAll':
+      return 'Close all apps'
+    case 'perf':
+      return `Turn ${{ lowPower: 'Low Power', reduceMotion: 'Reduce Motion', reduceTransparency: 'Reduce Transparency' }[a.key]} ${a.on ? 'on' : 'off'}`
+    case 'eink':
+      return `Turn E-ink mode ${a.on ? 'on' : 'off'}`
+    case 'profile':
+      return `Use the ${PROFILE_NAMES[a.profile]} performance profile`
+    case 'wallpaper':
+      return `Set wallpaper to ${a.id}`
+    case 'timer':
+      return `Start a ${a.minutes}-minute timer`
+    case 'toast':
+      return `Show "${a.text}"`
+    case 'speak':
+      return `Say "${a.text}"`
+    case 'lock':
+      return 'Lock the device'
+  }
+}
+fn perform(a: Action) {
+  switch a.type {
+    case 'openApp':
+      commands.openApp(a.appId)
+      break
+    case 'closeAll':
+      commands.closeAll()
+      break
+    case 'perf':
+      commands.setPerf({ [a.key]: a.on })
+      break
+    case 'eink':
+      commands.setEink(a.on)
+      break
+    case 'profile':
+      commands.setTuningProfile(a.profile)
+      break
+    case 'wallpaper':
+      commands.setWallpaper(a.id)
+      break
+    case 'timer':
+      clock.startTimer(a.minutes * 60_000)
+      break
+    case 'toast':
+      commands.toast(a.text)
+      break
+    case 'speak':
+      void speak(a.text, 'en', 'automation')
+      break
+    case 'lock':
+      setTimeout(commands.lock, 400)
+      break
+  }
+}
+
+/** Runs a routine now. Lock always runs last so the other actions finish first. */
+export fn runRoutine(id: string, why = 'Run by hand'): string {
+  const r = automation.get().routines.find(x => x.id == id)
+  if not r {
+    return 'That routine no longer exists.'
+  }
+  if system.get().locked {
+    return 'Unlock Veynor to run routines.'
+  }
+  const ordered = [...r.actions.filter(a => a.type != 'lock'), ...r.actions.filter(a => a.type == 'lock')]
+  ordered.forEach(perform)
+  const result = `${r.name}: ${r.actions.length ? r.actions.map(describeAction).join(', ') : 'nothing to do'}.`
+  const now = Date.now()
+  save({
+    routines: automation.get().routines.map(x => x.id == id ? { ...x, lastRun: now } : x),
+    log: [{ routine: r.name, at: now, why, result }, ...automation.get().log].slice(0, 50),
+  })
+  return result
+}
+export const findRoutine = (name: string) => {
+  const q = name.trim().toLowerCase()
+  return automation.get().routines.find(r => r.name.toLowerCase() == q) ?? automation.get().routines.find(r => r.name.toLowerCase().includes(q))
+}
+
+# ── The engine. Watches for triggers and fires matching routines. ─────────
+const recent = new Map<string, number>()  # stops a routine firing twice in 10s (and routine loops)
+fn fire(match: (t: Trigger) => boolean, why: string) {
+  if system.get().locked {
+    return
+  }
+  for r in automation.get().routines {
+    if not r.enabled or not match(r.trigger) {
+      continue
+    }
+    if Date.now() - (recent.get(r.id) ?? 0) < 10_000 {
+      continue
+    }
+    recent.set(r.id, Date.now())
+    commands.toast(`Routine · ${r.name}`)
+    runRoutine(r.id, why)
+  }
+}
+let started = false
+export fn automationOpenApps(windows: Win[]): Set<string> {
+  return new Set(windows.flatMap(window => {
+    const tool = window.target?.tool
+    return tool and getApp(tool)?.embeddedIn == window.appId ? [window.appId, tool] : [window.appId]
+  }))
+}
+export fn startAutomation() {
+  if started {
+    return
+  }
+  started = true
+  let wasLocked = system.get().locked
+  let openApps = automationOpenApps(system.get().windows)
+  system.subscribe(() => {
+    const s = system.get()
+    if wasLocked and not s.locked {
+      setTimeout(() => fire(t => t.type == 'unlock', 'Unlocked'), 300)
+    }
+    wasLocked = s.locked
+    const now = automationOpenApps(s.windows)
+    for id in now {
+      if not openApps.has(id) {
+        fire(t => t.type == 'appOpen' and t.appId == id, `Opened ${getApp(id)?.name ?? id}`)
+      }
+    }
+    openApps = now
+  })
+
+  # Time: checked every 15s; each routine fires at most once per day.
+  const today = () => new Date().toDateString()
+  setInterval(() => {
+    const d = new Date()
+    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    fire(t => t.type == 'time' and t.at == hhmm and t.days.includes(d.getDay()) and not automation.get().routines.some(r => r.trigger == t and r.lastRun and new Date(r.lastRun).toDateString() == today()), `It's ${hhmm}`)
+  }, 15_000)
+
+  # Battery: fires when the level crosses below the line, or the charger goes in.
+  let last: { level: number; charging: boolean } | null = null
+  const pollBattery = () => {
+    platform().battery().then(b => {
+      if b and last {
+        const pct = Math.round(b.level * 100), before = Math.round(last.level * 100)
+        fire(t => t.type == 'battery' and pct < t.below and before >= t.below, `Battery at ${pct}%`)
+        if b.charging and not last.charging {
+          fire(t => t.type == 'charging', 'Charger connected')
+        }
+      }
+      if b {
+        last = b
+      }
+    }).catch(() => {
+
+    })
+  }
+  pollBattery()
+  setInterval(pollBattery, 30_000)
+}
+
+/** Starter routines, written for how the founder actually works. */
+export const TEMPLATES: Omit<Routine, 'id'>[] = [{
+  name: 'Morning build block',
+  enabled: true,
+  trigger: { type: 'time', at: '08:45', days: [1, 2, 3, 4, 5] },
+  actions: [{ type: 'perf', key: 'lowPower', on: false }, { type: 'openApp', appId: 'todo' }, { type: 'toast', text: 'Build block. Finish before switching.' }],
+}, {
+  name: 'Coach called',
+  enabled: true,
+  trigger: { type: 'manual' },
+  actions: [{ type: 'closeAll' }, { type: 'timer', minutes: 60 }, { type: 'speak', text: 'Gym time. Everything is saved. Go.' }],
+}, {
+  name: 'Wind down',
+  enabled: true,
+  trigger: { type: 'time', at: '21:30', days: [0, 1, 2, 3, 4, 5, 6] },
+  actions: [{ type: 'wallpaper', id: 'midnight' }, { type: 'perf', key: 'reduceMotion', on: true }, { type: 'toast', text: 'Wind down. A tired founder ships nothing.' }],
+}, {
+  name: 'Battery saver',
+  enabled: true,
+  trigger: { type: 'battery', below: 20 },
+  actions: [{ type: 'perf', key: 'lowPower', on: true }, { type: 'toast', text: 'Low Power is on to save battery.' }],
+}]

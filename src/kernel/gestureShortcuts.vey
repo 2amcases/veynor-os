@@ -1,0 +1,77 @@
+# Gesture shortcuts: a dock of big tiles you point at and pinch, like the dock in the Holo Desk and
+# Touchless Computing videos. Pure rules with no camera and no real windows, so every rule is tested.
+# Three kinds of tile: open an app, jump to the next window, jump to the previous window.
+# Nothing here acts on its own: Gesture Lab only calls these after a confirmed pinch click (see gestures.vey)
+# and only while the shortcut dock is switched on and Gesture Lab is the front window.
+import { hitTarget, type Point, type Target } from './gestures'
+
+export type ShortcutKind = 'open' | 'next' | 'prev'
+
+export interface Tile extends Target { id: string; label: string; icon: string; kind: ShortcutKind; appId?: string }
+
+export interface DockApp { id: string; name: string; icon: string }
+
+export const MAX_APP_TILES = 4
+# Pause after any shortcut, so one pinch can never run two actions.
+export const COOLDOWN_MS = 1200
+
+# Previous, up to four apps, Next: a row along the bottom of the stage, each tile an equal share.
+export fn dockTiles(apps: DockApp[]): Tile[] {
+  const shown = apps.slice(0, MAX_APP_TILES)
+  const count = shown.length + 2
+  const gap = 0.012
+  const w = (1 - gap * (count + 1)) / count
+  const make = (i: number, tile: Omit<Tile, 'x' | 'y' | 'w' | 'h'>): Tile => ({ ...tile, x: gap + i * (w + gap), y: 0.86, w, h: 0.12 })
+  return [
+    make(0, { id: 'prev', label: 'Previous window', icon: '◀', kind: 'prev' }),
+    ...shown.map((a, i) => make(i + 1, { id: `app:${a.id}`, label: a.name, icon: a.icon, kind: 'open', appId: a.id })),
+    make(count - 1, { id: 'next', label: 'Next window', icon: '▶', kind: 'next' }),
+  ]
+}
+
+# Which tile is the (anchored) ring over? Little give, because the tiles already touch the screen edge.
+export fn tileAt(cursor: Point | null, tiles: Tile[]): Tile | null {
+  const i = hitTarget(cursor, tiles, 0.005)
+  return i >= 0 ? tiles[i] : null
+}
+
+export interface WindowInfo { id: string; minimized: boolean }
+
+# The window to jump to from the focused one, in the order the windows were opened, wrapping around.
+# Returns null when there is nowhere to go (fewer than two windows).
+export fn cycleWindow(windows: WindowInfo[], focused: string | null, direction: 1 | -1): string | null {
+  if windows.length < 2 { return null }
+  const at = windows.findIndex(w => w.id == focused)
+  const from = at < 0 ? (direction == 1 ? -1 : 0) : at
+  return windows[(from + direction + windows.length) % windows.length].id
+}
+
+# The only two things shortcuts may do to the system. Tests pass fakes.
+export interface ShortcutCommands { openApp: (appId: string) => boolean; focus: (windowId: string) => void }
+
+export interface ShortcutResult { ran: boolean; message: string }
+
+export fn runShortcut(tile: Tile, commands: ShortcutCommands, windows: WindowInfo[], focused: string | null): ShortcutResult {
+  if tile.kind == 'open' and tile.appId {
+    return commands.openApp(tile.appId) ? { ran: true, message: `Opened ${tile.label}.` } : { ran: false, message: `${tile.label} could not be opened.` }
+  }
+  const target = cycleWindow(windows, focused, tile.kind == 'next' ? 1 : -1)
+  if not target { return { ran: false, message: 'Only one window is open, so there is nowhere to switch to.' } }
+  commands.focus(target)
+  return { ran: true, message: tile.kind == 'next' ? 'Switched to the next window.' : 'Switched to the previous window.' }
+}
+
+# Decides if a shortcut may run right now. `enabled` is the founder's switch AND "Gesture Lab is the front window".
+export interface Gate { allow: (now: number, enabled: boolean) => boolean; reset: () => void }
+
+export fn makeGate(cooldownMs: number = COOLDOWN_MS): Gate {
+  let last = -Infinity
+  return {
+    allow(now, enabled) {
+      if not enabled or now - last < cooldownMs { return false }
+      last = now
+      return true
+    },
+    reset() { last = -Infinity },
+  }
+}

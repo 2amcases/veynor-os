@@ -1,0 +1,93 @@
+import { useEffect, useState } from 'react'
+import { cleanNumber, platform, type CallState } from '../kernel/platform'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { secureStorageFor } from '../kernel/vault'
+import { handoff } from './handoff'
+import { AppPage, EmptyState } from './ui'
+import { Icon } from '../shell/icons'
+import { SOSButton } from '../shell/SOS'
+
+# Ported from MockApps.kt PhoneScreen: a keypad that hands the number to the
+# device's dialer, with real call status when the host reports it. Adds
+# recents, stored in the encrypted vault.
+interface Recent { number: string; at: number }
+const disk = secureStorageFor('phone')
+const KEYS: [string, string][] = [['1', ''], ['2', 'ABC'], ['3', 'DEF'], ['4', 'GHI'], ['5', 'JKL'], ['6', 'MNO'], ['7', 'PQRS'], ['8', 'TUV'], ['9', 'WXYZ'], ['*', ''], ['0', '+'], ['#', '']]
+export const formatNumber = (n: string) => {
+  const d = n.replace(/\D/g, '')
+  if n.startsWith('+') or d.length != 10 {
+    return n
+  }
+  return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`
+}
+export default fn Phone({ appId }: AppProps) {
+  const [tab, setTab] = useState<'keypad' | 'recents'>('keypad')
+  const [number, setNumber] = useState(() => handoff.get().dial ?? '')
+  const [recents, setRecents] = useState<Recent[]>(() => disk.get<Recent[]>('recents', []))
+  const [status, setStatus] = useState<string | null>(null)
+  const [callState, setCallState] = useState<CallState>('idle')
+  useEffect(() => {
+    const receive = () => {
+      const value = handoff.get().dial
+      if value != null {
+        setNumber(value)
+        handoff.set({ dial: null })
+      }
+    }
+    receive()
+    return handoff.subscribe(receive)
+  }, [])
+  useEffect(() => platform().telephony.onCallState?.(setCallState), [])
+  const call = async (raw: string) => {
+    const n = cleanNumber(raw)
+    if not n {
+      return
+    }
+    const allowed = hasPermission(appId, 'phone') or (await requestPermission(appId, 'phone'))
+    if not allowed {
+      setStatus('Phone access is off. Allow it in Settings → Privacy.')
+      return
+    }
+    const next = [{ number: n, at: Date.now() }, ...recents].slice(0, 50)
+    setRecents(next)
+    disk.set('recents', next)
+    setStatus(`Calling ${formatNumber(n)}…`)
+    await platform().telephony.dial(n)
+  }
+  const live = callState == 'ringing' ? 'Ringing…' : callState == 'offhook' ? 'In call' : null
+  return (<AppPage title="Phone" actions={<SOSButton />}>
+    <div className="segmented">
+      <button className={tab == 'keypad' ? 'on' : ''} onClick={() => setTab('keypad')}>Keypad</button>
+      <button className={tab == 'recents' ? 'on' : ''} onClick={() => setTab('recents')}>Recents</button>
+    </div>
+    {tab == 'keypad' ? (<div className="dialer">
+      <div className="dial-display">{number ? formatNumber(number) : <span className="muted">Enter a number</span>}</div>
+      <div className="dial-status">{live ?? status ?? ' '}</div>
+      <div className="dial-pad">{KEYS.map(([k, letters]) => (<button key={k} className="dial-key" onClick={() => {
+        setNumber(n => n + k)
+        setStatus(null)
+      }}>
+        <span className="dial-digit">{k}</span>
+        <span className="dial-letters">{letters or ' '}</span>
+      </button>))}</div>
+      <div className="dial-actions">
+        <span />
+        <button className="call-btn" aria-label="Call" disabled={not cleanNumber(number)} onClick={() => call(number)}><Icon name="phone" size={32} weight={1.6} /></button>
+        {number ? <button className="text-btn" aria-label="Delete" onClick={() => setNumber(n => n.slice(0, -1))}>⌫</button> : <span />}
+      </div>
+    </div>) : (<div className="list">
+      {recents.length == 0 and <EmptyState icon="phone" title="No recent calls">Calls you make will be listed here.</EmptyState>}
+      {recents.map((r, i) => (<div key={i} className="list-row row between">
+        <div>
+          <div className="list-title">{formatNumber(r.number)}</div>
+          <div className="muted small">{new Date(r.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</div>
+        </div>
+        <button className="btn ghost" onClick={() => call(r.number)}>Call</button>
+      </div>))}
+      {recents.length > 0 and (<button className="btn ghost" onClick={() => {
+        setRecents([])
+        disk.set('recents', [])
+      }}>Clear recents</button>)}
+    </div>)}
+  </AppPage>)
+}

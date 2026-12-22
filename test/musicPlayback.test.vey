@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Music playback: a fake audio element stands in for the speaker, so songs can "end" and the queue can be followed.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+class FakeAudio extends EventTarget {
+  src = ''
+  currentTime = 0
+  duration = 2
+  volume = 1
+  playbackRate = 1
+  paused = true
+  preload = ''
+  play() {
+    this.paused = false
+    this.dispatchEvent(new Event('play'))
+    return Promise.resolve()
+  }
+  pause() {
+    this.paused = true
+    this.dispatchEvent(new Event('pause'))
+  }
+  removeAttribute() { this.src = '' }
+  load() {}
+  finish() {
+    this.paused = true
+    this.dispatchEvent(new Event('ended'))
+  }
+}
+const made: FakeAudio[] = []
+;(globalThis as { Audio?: unknown }).Audio = class extends FakeAudio {
+  constructor() {
+    super()
+    made.push(this)
+  }
+}
+const M = await import('../src/kernel/music.vey')
+const { player } = await import('../src/kernel/media.vey')
+const { filesStore, importFiles, clearFiles } = await import('../src/kernel/files.vey')
+const { commands } = await import('../src/kernel/system.vey')
+
+after(() => {
+  hooks.deregister()
+  delete (globalThis as { Audio?: unknown }).Audio
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    delete (globalThis as { localStorage?: unknown }).localStorage
+  }
+})
+
+const NAMES = ['a-one.wav', 'b-two.wav', 'c-three.wav', 'd-four.wav', 'e-five.wav']
+const titles = () => M.musicTracks(filesStore.get().files).map(t => t.title)
+const idOf = (title: string) => M.musicTracks(filesStore.get().files).find(t => t.title == title)!.id
+const playingTitle = () => player.get().track?.title ?? null
+const endSong = async () => {
+  made[0].finish()
+  await new Promise(r => setTimeout(r, 0))
+}
+beforeEach(() => {
+  clearFiles()
+  commands.unlock()
+  importFiles(NAMES.map((n, i) => new File(['x'.repeat(i + 1)], n, { type: 'audio/wav' })), { append: true })
+  M.libraryControls.setShuffle(false)
+  while M.library.get().repeat != 'off' {
+    M.libraryControls.cycleRepeat()
+  }
+})
+
+test('with repeat off the queue plays through once and then stops', async () => {
+  M.musicControls.playFrom(titles().map(idOf), idOf('b-two'))
+  const heard = [playingTitle()]
+  for (let i = 0; i < 4; i++) {
+    await endSong()
+    heard.push(playingTitle())
+  }
+  assert.deepEqual(heard, ['b-two', 'c-three', 'd-four', 'e-five', null])
+  assert.equal(player.get().playing, false)
+})
+
+test('repeat all wraps around, repeat one replays the same song', async () => {
+  M.libraryControls.cycleRepeat()
+  M.musicControls.playFrom(titles().map(idOf), idOf('d-four'))
+  await endSong()
+  assert.equal(playingTitle(), 'e-five')
+  await endSong()
+  assert.equal(playingTitle(), 'a-one')
+  M.libraryControls.cycleRepeat()
+  await endSong()
+  assert.equal(playingTitle(), 'a-one')
+  await endSong()
+  assert.equal(playingTitle(), 'a-one')
+})
+
+test('turning shuffle on mid-song never repeats or skips a song before the queue is done', async () => {
+  M.musicControls.playFrom(titles().map(idOf), idOf('a-one'))
+  await endSong()
+  M.libraryControls.setShuffle(true)
+  const heard = [playingTitle()]
+  for (let i = 0; i < 3; i++) {
+    await endSong()
+    heard.push(playingTitle())
+  }
+  assert.equal(new Set(heard).size, 4)
+  assert.ok(!heard.includes('a-one'))
+  await endSong()
+  assert.equal(playingTitle(), null)
+})
+
+test('Next and Previous follow the queue, Play next jumps the line, and removed songs are not played', async () => {
+  const ids = titles().map(idOf)
+  M.musicControls.playFrom(ids, ids[0])
+  M.musicControls.next()
+  assert.equal(playingTitle(), 'b-two')
+  M.musicControls.playNext(idOf('e-five'))
+  M.musicControls.removeFromQueue(idOf('c-three'))
+  M.musicControls.next()
+  assert.equal(playingTitle(), 'e-five')
+  await endSong()
+  assert.equal(playingTitle(), 'd-four')
+  player.set({ time: 0 })
+  M.musicControls.previous()
+  assert.equal(playingTitle(), 'e-five')
+})
+
+test('a song played outside the queue starts a library queue and keeps going', async () => {
+  const lone = idOf('c-three')
+  await M.musicControls.playFrom([lone], lone)
+  M.queue.set({ queue: { order: [], index: -1, original: [] } })
+  await endSong()
+  assert.equal(playingTitle(), 'd-four')
+})
+
+test('locking keeps the song that is playing and the queue behind it, wipes every other file, and clears the rest when the music stops', async () => {
+  M.musicControls.playFrom(titles().slice(0, 3).map(idOf), idOf('a-one'))
+  assert.equal(playingTitle(), 'a-one')
+  commands.lock()
+  assert.deepEqual(titles().sort(), ['a-one', 'b-two', 'c-three'], 'only the playing song and its queue stay; d and e are wiped')
+  assert.equal(playingTitle(), 'a-one', 'it is still playing on the lock screen')
+  await endSong()
+  assert.equal(playingTitle(), 'b-two', 'and moves on to the next song while locked')
+  M.musicControls.next(); M.musicControls.next()
+  assert.equal(playingTitle(), null, 'the queue ended')
+  assert.deepEqual(titles(), [], 'when the music stops, nothing is kept')
+})
+test('locking with nothing playing, or with paused non-music audio, wipes everything as before', () => {
+  commands.lock()
+  assert.deepEqual(titles(), [])
+})

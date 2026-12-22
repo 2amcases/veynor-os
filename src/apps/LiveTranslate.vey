@@ -1,0 +1,166 @@
+import { useEffect, useRef, useState } from 'react'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { langName, translate } from '../kernel/translate'
+import { canListen, listen, speak, stopSpeaking } from '../kernel/speech'
+import { storageFor } from '../kernel/storage'
+import { LangSelect } from './TranslateText'
+import { AppPage, Section } from './ui'
+import { Icon } from '../shell/icons'
+
+# Live translation for calls and meetings. Two modes:
+#  • Conversation: two people take turns; each tap listens to one side,
+#    translates, and (optionally) speaks it aloud for the other person.
+#  • Meeting: listens continuously (put the call on speaker or join from
+#    this device) and streams translated captions, with a transcript to keep.
+interface Line { id: string; who: 'me' | 'them'; heard: string; said: string; lang: string; at: number; pending?: boolean }
+const prefs = storageFor('system.live-translate')  # language choice only; transcripts are never stored
+export default fn LiveTranslate({ appId }: AppProps) {
+  const [mode, setMode] = useState<'conversation' | 'meeting'>(prefs.get('mode', 'conversation'))
+  const [mine, setMine] = useState<string>(prefs.get('mine', 'en'))
+  const [theirs, setTheirs] = useState<string>(prefs.get('theirs', 'es'))
+  const [voice, setVoice] = useState<boolean>(prefs.get('voice', true))
+  const [lines, setLines] = useState<Line[]>([])
+  const [live, setLive] = useState<{ who: 'me' | 'them'; text: string } | null>(null)
+  const [status, setStatus] = useState('')
+  const stop = useRef<() => void>(undefined)
+  const end = useRef<HTMLDivElement>(null)
+  useEffect(() => () => {
+    stop.current?.()
+    stopSpeaking()
+  }, [])
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' })
+  }, [lines, live])
+  const remember = (k: string, v: unknown) => prefs.set(k, v)
+  const addLine = async (who: 'me' | 'them', heard: string) => {
+    const [src, dst] = who == 'me' ? [mine, theirs] : [theirs, mine]
+    const id = crypto.randomUUID()
+    setLines(l => [...l, { id, who, heard, said: '…', lang: dst, at: Date.now(), pending: true }])
+    try {
+      const r = await translate(heard, src, dst, appId)
+      setLines(l => l.map(x => x.id == id ? { ...x, said: r.text, pending: false } : x))
+      if voice and mode == 'conversation' {
+        await speak(r.text, dst, appId)
+      }
+    } catch (e) {
+      setLines(l => l.map(x => x.id == id ? { ...x, said: `(${(e as Error).message})`, pending: false } : x))
+    }
+  }
+  const ensureMic = async () => hasPermission(appId, 'microphone') or (await requestPermission(appId, 'microphone'))
+  const turn = async (who: 'me' | 'them') => {
+    if live {
+      stop.current?.()
+      return
+    }
+    if not (await ensureMic()) {
+      setStatus('Microphone access was not allowed.')
+      return
+    }
+    stopSpeaking()
+    setStatus('')
+    let finalText = ''
+    setLive({ who, text: '' })
+    stop.current = listen({
+      lang: who == 'me' ? mine : theirs,
+      onText: (t, final) => {
+        if final {
+          finalText = `${finalText} ${t}`.trim()
+        }
+        setLive({ who, text: final ? finalText : `${finalText} ${t}`.trim() })
+      },
+      onError: setStatus,
+      onEnd: () => {
+        setLive(null)
+        if finalText {
+          void addLine(who, finalText)
+        }
+      },
+    })
+  }
+  const meeting = async () => {
+    if live {
+      stop.current?.()
+      setLive(null)
+      return
+    }
+    if not (await ensureMic()) {
+      setStatus('Microphone access was not allowed.')
+      return
+    }
+    setStatus('Listening. Put the call on speaker near this device.')
+    setLive({ who: 'them', text: '' })
+    stop.current = listen({
+      lang: theirs,
+      continuous: true,
+      onText: (t, final) => {
+        if final {
+          setLive({ who: 'them', text: '' })
+          void addLine('them', t)
+        } else {
+          setLive({ who: 'them', text: t })
+        }
+      },
+      onError: m => {
+        setStatus(m)
+        setLive(null)
+      },
+      onEnd: () => setLive(null),
+    })
+  }
+  const download = () => {
+    const txt = lines.map(l => `[${new Date(l.at).toLocaleTimeString()}] ${l.who == 'me' ? 'Me' : 'Them'}: ${l.heard}
+    → ${l.said}`).join('\n')
+    const url = URL.createObjectURL(new Blob([txt], { type: 'text/plain' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `veynor-transcript-${new Date().toISOString().slice(0, 16).replace(':', '-')}.txt`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+  if not canListen() {
+    return <AppPage title="Live Translate"><Section label="Not supported"><p className="muted small">This browser can't recognise speech. Open Veynor in Chrome or Edge to use live translation.</p></Section></AppPage>
+  }
+  return (<AppPage title="Live Translate" actions={lines.length ? <><button className="btn ghost" onClick={download}>Save</button><button className="btn ghost" onClick={() => setLines([])}>Clear</button></> : undefined}>
+    <div className="segmented">
+      <button className={mode == 'conversation' ? 'on' : ''} onClick={() => {
+        stop.current?.()
+        setMode('conversation')
+        remember('mode', 'conversation')
+      }}>Conversation</button>
+      <button className={mode == 'meeting' ? 'on' : ''} onClick={() => {
+        stop.current?.()
+        setMode('meeting')
+        remember('mode', 'meeting')
+      }}>Call / meeting</button>
+    </div>
+    <div className="translate-langs">
+      <div><div className="muted small">{mode == 'meeting' ? 'Captions in' : 'I speak'}</div><LangSelect label="My language" value={mine} onChange={v => {
+        setMine(v)
+        remember('mine', v)
+      }} /></div>
+      <div><div className="muted small">{mode == 'meeting' ? 'They speak' : 'They speak'}</div><LangSelect label="Their language" value={theirs} onChange={v => {
+        setTheirs(v)
+        remember('theirs', v)
+      }} /></div>
+    </div>
+    {mode == 'conversation' and <label className="small row gap-sm"><input type="checkbox" checked={voice} onChange={e => {
+      setVoice(e.target.checked)
+      remember('voice', e.target.checked)
+    }} />Speak translations out loud</label>}
+    <div className="live-feed" aria-live="polite">
+      {not lines.length and not live and <p className="muted small empty">{mode == 'conversation' ? 'Tap your button, talk, then pause. The other person taps theirs to reply.' : 'Start listening and translated captions appear here.'}</p>}
+      {lines.map(l => (<div key={l.id} className={`live-line ${l.who}`}>
+        <div className="small muted">{l.heard}</div>
+        <div className="live-said" lang={l.lang}>{l.said}</div>
+      </div>))}
+      {live and <div className={`live-line ${live.who} interim`}><div className="small muted">{live.text or 'Listening…'}</div></div>}
+      <div ref={end} />
+    </div>
+    {status and <p className="muted small" role="status">{status}</p>}
+    {mode == 'conversation' ? (<div className="live-buttons">
+      <button className={`btn ${live?.who == 'me' ? 'rec' : ''}`} disabled={!!live and live.who != 'me'} onClick={() => turn('me')}>{live?.who == 'me' ? <><Icon name="stop" size={14} /> Done</> : <><Icon name="mic" size={18} /> Me · {langName(mine)}</>}</button>
+      <button className={`btn ghost ${live?.who == 'them' ? 'rec' : ''}`} disabled={!!live and live.who != 'them'} onClick={() => turn('them')}>{live?.who == 'them' ? <><Icon name="stop" size={14} /> Done</> : <><Icon name="mic" size={18} /> Them · {langName(theirs)}</>}</button>
+    </div>) : (<div className="live-buttons"><button className={`btn ${live ? 'rec' : ''}`} onClick={meeting}>{live ? <><Icon name="stop" size={14} /> Stop listening</> : <><Icon name="mic" size={18} /> Start live captions</>}</button></div>)}
+    <p className="muted small translate-note">Speech recognition is done by the browser's speech service and needs internet. Transcripts stay in this window and are deleted when you close it unless you tap Save. Tell people before you transcribe them.</p>
+  </AppPage>)
+}

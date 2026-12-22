@@ -1,0 +1,150 @@
+import { useEffect, useRef, useState } from 'react'
+import { createStore } from '../kernel/store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { commands, type AppProps } from '../kernel/system'
+import { LANGUAGES, langName, onDeviceAvailable, translate, type Engine } from '../kernel/translate'
+import { canListen, canSpeak, listen, speak } from '../kernel/speech'
+import { AppPage, Section } from './ui'
+import { Icon } from '../shell/icons'
+interface Saved { id: string; from: string; to: string; source: string; result: string; at: number }
+const store = secureStorageFor('translate')
+const history = createStore<{ items: Saved[]; from: string; to: string }>({ items: [], from: 'auto', to: 'es' })
+onVaultOpen(() => {
+  const items = store.get<unknown>('history', [])
+  history.set({ items: Array.isArray(items) ? items.slice(0, 30) as Saved[] : [], from: store.get('from', 'auto'), to: store.get('to', 'es') })
+})
+onVaultClose(() => history.set({ items: [] }))
+onAppDataCleared('translate', () => history.set({ items: [], from: 'auto', to: 'es' }))
+export fn LangSelect({ value, onChange, auto, label }: { value: string; onChange(v: string): void; auto?: boolean; label: string }) {
+  return (<select className="field lang-select" aria-label={label} value={value} onChange={e => onChange(e.target.value)}>
+    {auto and <option value="auto">Detect language</option>}
+    {LANGUAGES.map(l => <option key={l.code} value={l.code}>{l.name}</option>)}
+  </select>)
+}
+export const engineLabel = (e: Engine) => e == 'device' ? 'Translated on this device' : e == 'online' ? 'Translated online (MyMemory)' : ''
+export default fn Translate({ appId }: AppProps) {
+  const from = history.use(s => s.from)
+  const to = history.use(s => s.to)
+  const items = history.use(s => s.items)
+  const [text, setText] = useState('')
+  const [result, setResult] = useState('')
+  const [info, setInfo] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [listening, setListening] = useState(false)
+  const stop = useRef<() => void>(undefined)
+  useEffect(() => () => stop.current?.(), [])
+  const setLangs = (f: string, t: string) => {
+    history.set({ from: f, to: t })
+    store.set('from', f)
+    store.set('to', t)
+  }
+  const run = async (input = text) => {
+    if not input.trim() or busy {
+      return
+    }
+    setBusy(true)
+    setInfo('')
+    try {
+      const r = await translate(input, from, to, appId)
+      setResult(r.text)
+      setInfo([r.detected and from == 'auto' ? `Detected ${langName(r.detected)}` : '', engineLabel(r.engine)].filter(Boolean).join(' · '))
+      const entry = { id: crypto.randomUUID(), from: r.detected ?? from, to, source: input.trim(), result: r.text, at: Date.now() }
+      const next = [entry, ...history.get().items.filter(i => i.source != entry.source or i.to != to)].slice(0, 30)
+      history.set({ items: next })
+      store.set('history', next)
+    } catch (e) {
+      setResult('')
+      setInfo((e as Error).message)
+    }
+    setBusy(false)
+  }
+  const swap = () => {
+    if from == 'auto' {
+      return
+    }
+    setLangs(to, from)
+    setText(result)
+    setResult(text)
+  }
+  const dictate = () => {
+    if listening {
+      stop.current?.()
+      return
+    }
+    if from == 'auto' {
+      setInfo('Pick the language you\'ll speak first.')
+      return
+    }
+    setListening(true)
+    let finalText = ''
+    stop.current = listen({
+      lang: from,
+      onText: (t, final) => {
+        if final {
+          finalText = t
+          setText(t)
+        } else {
+          setText(t)
+        }
+      },
+      onError: m => setInfo(m),
+      onEnd: () => {
+        setListening(false)
+        if finalText {
+          void run(finalText)
+        }
+      },
+    })
+  }
+  return (<AppPage title="Translate">
+    <div className="translate-langs">
+      <LangSelect label="From" value={from} auto onChange={v => setLangs(v, to)} />
+      <button className="btn ghost" aria-label="Swap languages" disabled={from == 'auto'} onClick={swap}><Icon name="live-translate" size={18} /></button>
+      <LangSelect label="To" value={to} onChange={v => setLangs(from, v)} />
+    </div>
+    <textarea className="field translate-box" rows={4} placeholder="Type or paste text" value={text} maxLength={5000} onChange={e => setText(e.target.value)} onKeyDown={e => {
+      if e.key == 'Enter' and (e.metaKey or e.ctrlKey) {
+        void run()
+      }
+    }} />
+    <div className="row gap-sm translate-actions">
+      <button className="btn" disabled={not text.trim() or busy} onClick={() => run()}>{busy ? 'Translating…' : 'Translate'}</button>
+      {canListen() and <button className={`btn ghost ${listening ? 'rec' : ''}`} onClick={dictate}>{listening ? <><Icon name="stop" size={14} /> Stop</> : <><Icon name="mic" size={16} /> Speak</>}</button>}
+      {text and <button className="btn ghost" onClick={() => {
+        setText('')
+        setResult('')
+        setInfo('')
+      }}>Clear</button>}
+    </div>
+    {(result or info) and (<Section label={langName(to)}>
+      {result and <p className="translate-result" lang={to}>{result}</p>}
+      {info and <p className="muted small" role="status">{info}</p>}
+      {result and <div className="row gap">
+        {canSpeak() and <button className="btn ghost" onClick={() => speak(result, to, appId)}>🔊 Listen</button>}
+        <button className="btn ghost" onClick={() => navigator.clipboard.writeText(result).then(() => commands.toast('Copied'), () => {
+
+        })}>Copy</button>
+      </div>}
+    </Section>)}
+    {!!items.length and (<Section label="Recent">
+      <div className="list">{items.slice(0, 8).map(i => (<button className="list-row" key={i.id} onClick={() => {
+        setLangs(i.from, i.to)
+        setText(i.source)
+        setResult(i.result)
+        setInfo('')
+      }}>
+        <div className="small muted">{langName(i.from)}→ {langName(i.to)}</div>
+        <div className="list-title">{i.source.slice(0, 80)}</div>
+        <div className="small">{i.result.slice(0, 80)}</div>
+      </button>))}</div>
+      <div className="row gap"><button className="btn ghost" onClick={() => {
+        history.set({ items: [] })
+        store.set('history', [])
+      }}>Clear history</button></div>
+    </Section>)}
+    <p className="muted small translate-note">
+      {onDeviceAvailable() ? 'This browser can translate on-device for free and in private. ' : ''}
+      When on-device translation isn't available, Veynor asks before sending text to MyMemory's free service (about 5,000 words a day).
+    </p>
+  </AppPage>)
+}

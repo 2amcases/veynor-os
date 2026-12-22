@@ -1,0 +1,427 @@
+import { useEffect, useRef, useState } from 'react'
+import { BIND_ACTIONS, BIND_KEYS, BONES, HAND_OFF, REMAP_ACTIONS, SWITCHABLE_GESTURES, appBindCommand, appChoices, appClearCommand, bindCommand, gestureToggle, learnCommand, remapActionsFor, type AppBindAction, type BindAction, type RemapAction, describeHand, gestureStateLine, MAC_CAMERA_WORDS, LESSONS_START, advanceLessons, currentLesson, lessonsFor, parseLessons, skipLesson, type LessonProgress, parseHandStatus, TEST_GATES, TEST_MARKS, gateVerdict, markCommand, runStartCommand, type TestGate, type TestRun, type Timing, type HandCommand, type HandLinkStatus } from '../kernel/handLink'
+import { STATS_START, mergeStats, type IntentStats } from '../kernel/gestureIntent'
+import { postDesktop } from '../shell/LinuxWorkspace'
+
+# Gesture Control on the Linux desktop. The camera runs only in the small gesture hint window,
+# never here. This panel turns gestures on, pauses and stops them, explains the one gesture, and
+# shows the counters for the accident and intent tests.
+type Mode = 'off' | 'on' | 'paused'
+type Camera = 'off' | 'starting' | 'on' | 'muted'
+interface Status { mode: Mode; camera: Camera; notice: string; feedback: string; stats: IntentStats; searchOpened: number; searchDelayMs: number | null }
+const CAMERA_LABEL: Record<Camera, string> = { off: 'Off', starting: 'Starting…', on: 'On', muted: 'Muted' }
+
+export default fn DesktopGestures() {
+  const [status, setStatus] = useState<Status>({ mode: 'off', camera: 'off', notice: '', feedback: '', stats: STATS_START, searchOpened: 0, searchDelayMs: null })
+  const [baseline, setBaseline] = useState<Status | null>(null)
+  const [testStart, setTestStart] = useState<number | null>(null)
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const onStatus = (e: Event) => {
+      const d = (e as CustomEvent<Partial<Status>>).detail
+      if d and typeof d == 'object' {
+        setStatus(s => ({
+          mode: d.mode == 'on' or d.mode == 'paused' or d.mode == 'off' ? d.mode : s.mode,
+          camera: d.camera == 'off' or d.camera == 'starting' or d.camera == 'on' or d.camera == 'muted' ? d.camera : s.camera,
+          notice: typeof d.notice == 'string' ? d.notice : s.notice,
+          feedback: typeof d.feedback == 'string' ? d.feedback : s.feedback,
+          stats: mergeStats(s.stats, d.stats),
+          searchOpened: typeof d.searchOpened == 'number' ? d.searchOpened : s.searchOpened,
+          searchDelayMs: typeof d.searchDelayMs == 'number' ? d.searchDelayMs : s.searchDelayMs,
+        }))
+      }
+    }
+    window.addEventListener('veynor-gesture', onStatus)
+    postDesktop('gesture-status')
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => { window.removeEventListener('veynor-gesture', onStatus); clearInterval(timer) }
+  }, [])
+  const since = (key: 'events' | 'rejected' | 'pinchesSeen') => status.stats[key] - (baseline?.stats[key] ?? 0)
+  const elapsed = testStart ? Math.floor((now - testStart) / 1000) : 0
+  const startTest = () => { setBaseline(status); setTestStart(Date.now()) }
+  return <div className="app-pad desktop-gestures">
+    <h2>Gesture Control</h2>
+    <p className="muted" role="status">Search camera · {CAMERA_LABEL[status.camera]}<br />
+      Search gestures · {status.mode == 'on' ? (status.feedback == 'ready' ? 'Ready' : 'Waiting for a gesture') : status.mode == 'paused' ? 'Paused' : 'Off'}
+    </p>
+    {status.notice and <p className="muted small" role="status">{status.notice}</p>}
+    <p className="muted small">Search uses a camera available to Linux. If the Mac tracker is connected, stop it before starting the Search camera.</p>
+    <div className="row gap">
+      {status.mode == 'off' and <button className="btn" onClick={() => postDesktop('gesture-on')}>Turn on</button>}
+      {status.mode == 'on' and <button className="btn" onClick={() => postDesktop('gesture-pause')}>Pause</button>}
+      {status.mode == 'paused' and <button className="btn" onClick={() => postDesktop('gesture-on')}>Resume</button>}
+      {status.mode != 'off' and <button className="btn ghost" onClick={() => postDesktop('gesture-off')}>Turn off</button>}
+    </div>
+    <details className="settings-card gesture-settings-group">
+      <summary>Search gesture help</summary>
+      <ol className="muted small">
+        <li>Keep your elbow down and your hand relaxed in view of the camera.</li>
+        <li>Hold your hand open and still for a moment. The bar says "Ready".</li>
+        <li>Tap your thumb and index finger together once, quickly. Smart Search opens once and the Search camera turns off.</li>
+      </ol>
+      <p className="muted small">Holding a pinch, moving your hand, typing or resting does nothing. Resume the gesture bar and open your hand before trying again. A gesture never confirms, sends or deletes anything.</p>
+      <p className="muted small">Use the Pause button, the tray icon, or Super+G to pause the bar and turn off its camera. Locking the screen or turning off the bar also stops capture. Pictures stay on this computer and are never saved.</p>
+    </details>
+    <HandTracking />
+    <details className="settings-card gesture-settings-group">
+      <summary>Gesture counters</summary>
+      <p className="muted small">Accident test: press Start, then rest and type normally for 10 minutes. Searches opened should stay at 0. Intent test: press Start, then do 20 deliberate pinches, resuming the bar and opening your hand between attempts.</p>
+      <div className="row gap"><button className="btn ghost" onClick={startTest} disabled={status.mode != 'on'}>{testStart ? 'Restart test' : 'Start test'}</button>{testStart and <span className="muted small">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</span>}</div>
+      <p className="small">Searches opened: <b>{status.searchOpened - (baseline?.searchOpened ?? 0)}</b> · recognized: <b>{since('events')}</b> · pinches seen: <b>{since('pinchesSeen')}</b> · not counted: <b>{since('rejected')}</b>{status.searchDelayMs != null ? ` · last Search open ${status.searchDelayMs} ms after recognition` : ''}</p>
+    </details>
+  </div>
+}
+
+# Veynor Hand: bare-hand control of the pointer and desktop windows. The hand is
+# tracked on the Mac; the Rust daemon on Linux runs the gestures. This card shows it live.
+fn HandTracking() {
+  const [status, setStatus] = useState<HandLinkStatus>(HAND_OFF)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    const on = (e: Event) => setStatus(parseHandStatus((e as CustomEvent<unknown>).detail))
+    window.addEventListener('veynor-hand', on)
+    postDesktop('hand:status')
+    return () => window.removeEventListener('veynor-hand', on)
+  }, [])
+  useEffect(() => {
+    const c = canvas.current
+    const g = c?.getContext('2d')
+    if not c or not g { return }
+    const w = c.width, h = c.height
+    g.clearRect(0, 0, w, h)
+    const [x0, y0, x1, y1] = status.calibration
+    g.strokeStyle = '#888'
+    g.setLineDash([4, 4])
+    g.strokeRect(x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h)
+    g.setLineDash([])
+    status.hands.forEach((hand, i) => {
+      g.strokeStyle = i == 0 ? '#22c55e' : '#f59e0b'
+      g.lineWidth = 2
+      for (const [a, b] of BONES) {
+        g.beginPath()
+        g.moveTo(hand.pts[a][0] * w, hand.pts[a][1] * h)
+        g.lineTo(hand.pts[b][0] * w, hand.pts[b][1] * h)
+        g.stroke()
+      }
+      g.fillStyle = '#fff'
+      for (const [x, y] of hand.pts) { g.fillRect(x * w - 2, y * h - 2, 4, 4) }
+    })
+  }, [status])
+  const send = (cmd: HandCommand) => postDesktop('hand:' + cmd)
+  const [level, setLevel] = useState(Math.round(status.sensitivity * 100))
+  const dragging = useRef(false)
+  useEffect(() => {
+    if not dragging.current { setLevel(Math.round(status.sensitivity * 100)) }
+  }, [status.sensitivity])
+  const feel = level <= 50 ? 'Steady' : level >= 90 ? 'Quick' : 'Medium'
+  const controlsDisabled = not status.running or status.calibrating or Boolean(status.deskHand) or Boolean(status.learning)
+  const hold = status.holdFeedback
+  const holdLabel = hold?.kind == 'pause' ? 'Hold fist to pause' : hold?.kind == 'resume' ? 'Hold fist to resume' : 'Hold pinch to scroll'
+  const deskResult = /^(Left hand calibration|Right hand calibration|Hand calibration|Calibration timed out|Could not save hand calibration)/.test(status.message)
+  return <section className="settings-card">
+    <h3>Hand tracking</h3>
+    <p className="muted small" role="status">{status.macCamera ? MAC_CAMERA_WORDS[status.macCamera] : status.linked ? 'Mac tracker connected.' : 'No hand data from the Mac yet. On the Mac, open Terminal and run bash mac/run-mac.sh from linux/handtrack. If it says camera not available, allow Terminal under System Settings, Privacy & Security, Camera, then run it again.'}</p>
+    <p className="muted small"><kbd>Super</kbd> + <kbd>G</kbd> cancels the active gesture and pauses desktop tracking. Press Resume, or relax your hand and hold a fist again, to resume. After a long time with no hand, when the screen locks, or when hand tracking quits, the Mac camera turns off; then only Resume turns it back on.</p>
+    <p className="muted small" role="status">{describeHand(status)}</p>
+    {gestureStateLine(status) and <p className="small" role="status"><strong>{gestureStateLine(status)}</strong></p>}
+    <FirstUse status={status} />
+    {hold and <label className="small">{holdLabel} <progress aria-label={holdLabel} value={hold.percent} max={100} /></label>}
+    <div className="row gap">
+      {not status.running and <button className="btn" onClick={() => send('start')}>Start</button>}
+      {status.running and status.paused and <button className="btn" onClick={() => send('resume')}>Resume</button>}
+      {status.running and not status.paused and <button className="btn" onClick={() => send('pause')}>Pause</button>}
+      {status.running and <button className="btn ghost" onClick={() => send('stop')}>Stop</button>}
+      {status.running and <button className="btn ghost" onClick={() => send('undo-window')}>Undo last window action</button>}
+    </div>
+    <p className="muted small">Undo puts back the last switch, minimize, workspace change or tile made by a gesture, for 10 seconds afterwards. <kbd>Super</kbd> + <kbd>Z</kbd> does the same if that key was free when Veynor was installed. The dock still restores minimized windows, and Alt+Tab still switches back.</p>
+    {/^(Undid|Nothing to undo|Too late to undo|Could not undo|Undo is unavailable)/.test(status.message) and <p className="muted small" role="status">{status.message}</p>}
+    <details className="gesture-settings-group">
+      <summary>Quick gesture guide</summary>
+      <ul className="muted small">
+        <li><strong>Point and click.</strong> Point to aim. Tap your thumb and index finger together to click.</li>
+        <li><strong>Drag and scroll.</strong> Move as you pinch to drag. To scroll, hold a pinch still before moving up, down, or sideways.</li>
+        <li><strong>Switch workspaces.</strong> With three-finger swipe enabled, keep your wrist low and swipe sideways with your index, middle, and ring fingers extended.</li>
+        <li><strong>Open Smart Search.</strong> Tap your thumb with your index and middle fingers, or click the dock V.</li>
+        <li><strong>Take over.</strong> Move the mouse or trackpad, or press Super+G to cancel and pause.</li>
+      </ul>
+      <button className="btn ghost" onClick={() => window.dispatchEvent(new Event('veynor-lessons-restart'))}>Show the first-use lessons again</button>
+    </details>
+    <TestRuns status={status} />
+    <h4>Hand and pointer</h4>
+    <label className="small toggle-line">
+      Controlling hand
+      <select value={status.inputHand ?? 'right'} disabled={controlsDisabled} onChange={e => {
+        const hand = e.target.value
+        send(hand == 'left' ? 'hand-left' : hand == 'right' ? 'hand-right' : 'hand-auto')
+      }}>
+        <option value="auto">Automatic</option>
+        <option value="left">Left</option>
+        <option value="right">Right</option>
+      </select>
+    </label>
+    <label className="small toggle-line">
+      <input type="checkbox" checked={Boolean(status.oneHand)} disabled={controlsDisabled} onChange={e => send(e.target.checked ? 'one-hand-on' : 'one-hand-off')} />
+      Use one hand only
+    </label>
+    <p className="muted small">{status.oneHand ? 'Only the controlling hand can trigger gestures. Automatic uses one visible hand at a time.' : 'When both hands are visible, Left or Right chooses which hand controls the pointer.'}</p>
+    <label className="small toggle-line">
+      <input type="checkbox" checked={Boolean(status.shortReach)} disabled={controlsDisabled} onChange={e => send(e.target.checked ? 'short-reach-on' : 'short-reach-off')} />
+      Use smaller movements
+    </label>
+    <p className="muted small">Move the pointer farther and start drags, scrolling, and three-finger swipes with less hand travel.</p>
+    {/^(Could not save hand controls|Finish calibration or recording)/.test(status.message) and <p className="muted small" role="status">{status.message}</p>}
+    <label className="small toggle-line">
+      <input type="checkbox" checked={Boolean(status.feedbackSounds)} disabled={not status.running} onChange={e => send(e.target.checked ? 'sounds-on' : 'sounds-off')} />
+      Play gesture confirmation sounds
+    </label>
+    <p className="muted small">Uses the desktop bell for clicks, Smart Search, and pause or resume.</p>
+    {status.message.startsWith('Could not save gesture sound setting') and <p className="muted small" role="status">{status.message}</p>}
+    <details className="gesture-settings-group">
+      <summary>Calibration and hand preview</summary>
+      <canvas ref={canvas} width={320} height={240} className="hand-canvas" aria-label="Live hand skeleton" />
+      <div className="row gap">
+        <button className="btn ghost" disabled={controlsDisabled or not status.linked} onClick={() => send('calibrate')}>Calibrate pointer area</button>
+        <button className="btn ghost" onClick={() => send('skeleton')}>Floating hand view</button>
+      </div>
+      <h4>Desk pinch calibration</h4>
+    <p className="muted small">Rest your wrist on the desk with your thumb and index fingertip in view. Hold them comfortably apart, then make a small pinch when prompted.</p>
+    <div className="row gap">
+      <button className="btn ghost" disabled={not status.linked or status.calibrating or Boolean(status.deskHand)} onClick={() => send('desk-left')}>{status.deskLeftCalibrated ? 'Recalibrate left hand' : 'Calibrate left hand'}</button>
+      <button className="btn ghost" disabled={not status.linked or status.calibrating or Boolean(status.deskHand)} onClick={() => send('desk-right')}>{status.deskRightCalibrated ? 'Recalibrate right hand' : 'Calibrate right hand'}</button>
+      {status.deskHand and <button className="btn ghost" onClick={() => send('desk-cancel')}>Cancel calibration</button>}
+    </div>
+    <p className="muted small">{status.deskHand ? (status.deskHand == 'left' ? 'Calibrating left hand' : 'Calibrating right hand') : deskResult ? status.message : 'Each hand keeps its own calibration. At desk height, relax your fingers briefly between pinches.'}</p>
+    </details>
+    <label className="small">Pointer sensitivity · {feel} {level}%
+      <input type="range" min={35} max={125} step={5} value={level} disabled={controlsDisabled} aria-label="Pointer sensitivity" onPointerDown={() => { dragging.current = true }} onPointerUp={() => { dragging.current = false }} onPointerCancel={() => { dragging.current = false }} onBlur={() => { dragging.current = false }} onChange={e => {
+        const next = Number(e.target.value)
+        setLevel(next)
+        postDesktop('hand:sensitivity ' + (next / 100).toFixed(2))
+      }} />
+    </label>
+    <p className="muted small">Steady ignores small wobbles, so clicks land where you aimed. Quick follows every little move. The number is saved on this computer.</p>
+    <label className="small">
+      <input type="checkbox" checked={Boolean(status.relativePointer)} disabled={not status.running or status.calibrating or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'relative-on' : 'relative-off')} />
+      Enable relative pointing
+    </label>
+    <p className="muted small">Point and move slowly for precision or sweep quickly to travel farther. Relax your pointing finger to reposition your hand, then point again to pick up where the cursor stopped.</p>
+    {status.message.startsWith('Could not save pointer mode') and <p className="muted small" role="status">{status.message}</p>}
+    <label className="small toggle-line">
+      <input type="checkbox" checked={Boolean(status.targetSnapping)} disabled={not status.running or status.calibrating or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'target-snap-on' : 'target-snap-off')} />
+      Snap to nearby buttons and links
+    </label>
+    <p className="muted small">When you point close to a button, link, tab or menu item, the cursor moves onto it and a blue frame shows what a pinch will click. Point away to let go, or use the mouse as usual. It never snaps while you drag, scroll or use a window gesture. Button positions come from the Linux accessibility service; nothing else about the window is read.{status.targetSnapping and status.snapTarget ? ' Snapped now.' : ''}</p>
+    {/^(Target snapping|Could not save target snapping)/.test(status.message) and <p className="muted small" role="status">{status.message}</p>}
+    <details className="gesture-settings-group">
+    <summary>Windows and workspaces</summary>
+    <p className="muted small">Bring your index and middle fingers to your thumb. Let go quickly without moving to open Smart Search. Keep your wrist low in the camera view for window gestures.</p>
+    <ul className="muted small">
+      <li><strong>Switch windows.</strong> Slide sideways, then release when the window you want is highlighted. You can also use Alt+Tab.</li>
+      <li><strong>Minimize the front window.</strong> Slide down and release once the outline turns blue. You can also use Minimize in the window’s title-bar menu.</li>
+    </ul>
+    <p className="muted small">Slide back to where you started before releasing to cancel. Hold a fist for 1.2 seconds to pause or resume Hand tracking.</p>
+    <label className="small">
+      <input type="checkbox" checked={Boolean(status.windowSnapping)} disabled={not status.running or status.calibrating or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'snap-on' : 'snap-off')} />
+      Enable window snapping
+    </label>
+    <p className="muted small">Pinch the active window’s title bar and drag to the left, right, or top edge. Release with the outline showing to tile. Move away from the edge to clear the outline and keep dragging.</p>
+    {status.message.startsWith('Could not save window snapping') and <p className="muted small" role="status">{status.message}</p>}
+    <label className="small">
+      <input type="checkbox" checked={Boolean(status.threeFingerWorkspace)} disabled={not status.running or status.calibrating or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'workspace-swipe-on' : 'workspace-swipe-off')} />
+      Enable three-finger workspace swipe
+    </label>
+    <p className="muted small">Keep your wrist low. Extend your index, middle, and ring fingers, with your little finger curled and thumb clear of your fingertips. Make a short, level swipe left or right to switch one virtual desktop. The pointer stays still during the swipe. Relax your hand before swiping again.</p>
+    {status.message.startsWith('Could not save workspace swipe') and <p className="muted small" role="status">{status.message}</p>}
+    </details>
+    <details className="gesture-settings-group">
+    <summary>Volume and playback</summary>
+    <h4>Volume gesture</h4>
+    <label className="small">
+      <input type="checkbox" checked={Boolean(status.volumeGesture)} disabled={not status.running or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'volume-on' : 'volume-off')} />
+      Enable high-hand pinch for volume
+    </label>
+    <p className="muted small">Hold your hand higher in the camera view. Bring your index and middle fingers to your thumb, then move up or down. The bar shows the current Linux volume and mute state. Release to finish.</p>
+    {status.message.startsWith('Could not save volume setting') and <p className="muted small" role="status">{status.message}</p>}
+    <h4>Playback gestures</h4>
+    <label className="small">
+      <input type="checkbox" checked={Boolean(status.mediaGestures)} disabled={not status.running or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'media-on' : 'media-off')} />
+      Enable high-hand play, pause, and track skipping
+    </label>
+    <p className="muted small">Hold a raised open palm still for one second to play or pause. With your hand high, point with only your index finger and swipe right for next track or left for previous.</p>
+    {status.message.startsWith('Could not save media setting') and <p className="muted small" role="status">{status.message}</p>}
+    </details>
+    <h4>Gesture switches</h4>
+    <p className="muted small">Switch off any gesture that gets in your way; its keyboard or menu route still works. Pointing and the fist pause always stay on.</p>
+    {SWITCHABLE_GESTURES.map(g => <label key={g.id} className="small toggle-line">
+      <input type="checkbox" checked={not (status.disabledGestures ?? []).includes(g.id)} disabled={controlsDisabled or (g.id == 'zoom' and Boolean(status.oneHand))} onChange={e => postDesktop('hand:' + gestureToggle(g.id, e.target.checked))} />
+      {g.label}
+    </label>)}
+    <h4>Scrolling</h4>
+    <label className="small toggle-line">
+      <input type="checkbox" checked={Boolean(status.momentumScroll)} disabled={not status.running} onChange={e => send(e.target.checked ? 'momentum-on' : 'momentum-off')} />
+      Enable scroll momentum
+    </label>
+    <p className="muted small">Flick while pinch-scrolling, then release to coast briefly. Move or pinch your hand again, use the mouse, trackpad, or keyboard, or switch windows to stop.</p>
+    {status.message.startsWith('Could not save momentum scroll setting') and <p className="muted small" role="status">{status.message}</p>}
+    <label className="small toggle-line">
+      <input type="checkbox" checked={Boolean(status.zoneScroll)} disabled={not status.running} onChange={e => send(e.target.checked ? 'zone-on' : 'zone-off')} />
+      Zone scroll: hold an open palm high to scroll up, low to scroll down
+    </label>
+    <p className="muted small">Zone scroll holds the pointer still. It takes priority over Holo desk when both are enabled.</p>
+    <details className="gesture-settings-group">
+    <summary>Custom gestures and Holo desk</summary>
+    <h4>Change what a gesture does</h4>
+    <p className="muted small">These apply in every app unless the app has its own setting under Gestures per app. A gesture can only search, switch workspaces, show the desktop, zoom or control playback. It never deletes, sends, buys or confirms anything, so those still ask you as usual.</p>
+    {BIND_KEYS.map(k => <label key={k.id} className="small toggle-line">
+      {k.label}
+      <select value={status.bindings?.[k.id] ?? 'default'} disabled={not status.running} onChange={e => {
+        const cmd = bindCommand(k.id, e.target.value as RemapAction)
+        if cmd { postDesktop('hand:' + cmd) }
+      }}>
+        {remapActionsFor(k.id).map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+      </select>
+    </label>)}
+    {/^(App gestures|Could not save app gestures)/.test(status.message) and <p className="muted small" role="status">{status.message}</p>}
+    <AppProfiles status={status} />
+    <h4>Your own gesture</h4>
+    <p className="muted small">{status.learning ? 'Recording: hold your new hand shape still…' : status.customAction ? `Saved. Holding your shape for half a second does: ${BIND_ACTIONS.find(a => a.id == status.customAction)?.label}.` : 'Teach one hand shape of your own and choose what it does. It is checked against the built-in gestures so it cannot clash, and it stays on this computer.'}</p>
+    <div className="row gap">
+      <select id="custom-action" defaultValue="play-pause" disabled={not status.running or status.learning}>
+        {BIND_ACTIONS.filter(a => learnCommand(a.id)).map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+      </select>
+      {not status.learning and <button className="btn ghost" disabled={not status.running or not status.linked} onClick={() => {
+        const pick = (document.getElementById('custom-action') as HTMLSelectElement | null)?.value as BindAction | undefined
+        const cmd = pick ? learnCommand(pick) : null
+        if cmd { postDesktop('hand:' + cmd) }
+      }}>Record shape</button>}
+      {status.learning and <button className="btn ghost" onClick={() => send('learn-cancel')}>Cancel</button>}
+      {status.customAction and not status.learning and <button className="btn ghost" onClick={() => send('custom-delete')}>Delete</button>}
+    </div>
+    <h4>Holo desk</h4>
+    <label className="small">
+      <input type="checkbox" checked={Boolean(status.holoMode)} disabled={not status.running or Boolean(status.deskHand)} onChange={e => send(e.target.checked ? 'holo-on' : 'holo-off')} />
+      Floating panels you move by hand (off by default)
+    </label>
+    <p className="muted small">Raise your hand and hold an open palm toward the camera for a moment to show or hide the panels: Clock, Now playing, Quick note and Hand tracking. Pinch a panel and move to drag it; a quick pinch opens its app. Panels never take clicks and never change anything themselves. They hide after 30 seconds without a hand, and a fist still pauses. Raising your arm is tiring, so you'll get a reminder to rest after two minutes.</p>
+    </details>
+  </section>
+}
+
+# Per-app gestures. An app is told apart by its X11 window class (WM_CLASS), never its title.
+# Each gesture either follows the global setting or has its own action in that app.
+fn AppProfiles({ status }: { status: HandLinkStatus }) {
+  const choices = appChoices(status)
+  const [picked, setPicked] = useState<string | null>(null)
+  const app = picked and choices.includes(picked) ? picked : (status.profileApp ?? choices[0] ?? null)
+  const label = (id: string) => REMAP_ACTIONS.find(a => a.id == id)?.label ?? 'Default'
+  const own = app ? status.appProfiles?.[app] : undefined
+  const send = (cmd: string | null) => { if cmd { postDesktop('hand:' + cmd) } }
+  return <>
+    <h4>Gestures per app</h4>
+    <p className="muted small">Choose an app and give any gesture a different job there. It applies only while that app is in front; everywhere else the settings above apply. Switch to an app once to add it to the list.</p>
+    <p className="muted small" role="status">{status.profileApp ? `In front: ${status.profileApp}, using its own gestures.` : status.focusedApp ? `In front: ${status.focusedApp}, using the global gestures.` : 'Using the global gestures.'}</p>
+    {choices.length == 0 ? <p className="muted small">No apps yet. Start Hand tracking, then click into the app you want to set up.</p> : <>
+      <label className="small toggle-line">
+        App
+        <select value={app ?? ''} disabled={not status.running} onChange={e => setPicked(e.target.value)}>
+          {choices.map(c => <option key={c} value={c}>{c}{status.appProfiles?.[c] ? ' · own gestures' : ''}{c == status.focusedApp ? ' · in front' : ''}</option>)}
+        </select>
+      </label>
+      {app and BIND_KEYS.map(k => <label key={k.id} className="small toggle-line">
+        {k.label}
+        <select value={own?.[k.id] ?? 'global'} disabled={not status.running} onChange={e => send(appBindCommand(app, k.id, e.target.value as AppBindAction))}>
+          <option value="global">Same as everywhere ({label(status.bindings?.[k.id] ?? 'default')})</option>
+          {remapActionsFor(k.id).map(a => <option key={a.id} value={a.id}>{a.id == 'default' ? 'Built-in gesture' : a.label}</option>)}
+        </select>
+      </label>)}
+      {app and own and <div className="row gap"><button className="btn ghost" disabled={not status.running} onClick={() => send(appClearCommand(app))}>Use global gestures in {app}</button></div>}
+    </>}
+    <p className="muted small">When you switch to an app with different gestures, a gesture still in progress is canceled so it cannot finish in the new app. Open your hand to carry on. The mouse, trackpad and Super+G work the same in every app.</p>
+  </>
+}
+
+# Test runs for the release gates: pick one, press Start, try the gesture, and tap what happened
+# after each attempt. vhand adds its own counts and timings. Save writes one file of numbers.
+fn TestRuns({ status }: { status: HandLinkStatus }) {
+  const [gate, setGate] = useState<TestGate>('click')
+  const run = status.run
+  const send = (cmd: string | null) => { if cmd { postDesktop('hand:' + cmd) } }
+  const ms = (t: Timing) => t.n == 0 ? 'no data' : `median ${t.p50} ms · 95% under ${t.p95} ms · n ${t.n}`
+  const list = (m: Record<string, number>) => Object.entries(m).map(([k, v]) => `${k} ${v}`).join(' · ') or 'none'
+  const verdict = run ? gateVerdict(run) : null
+  const attempts = run ? (run.marks.hit ?? 0) + (run.marks.miss ?? 0) + (run.marks.wrong ?? 0) : 0
+  return <details className="gesture-settings-group">
+    <summary>Test runs</summary>
+    <p className="muted small">Measure a gesture against its target. Choose a test and press Start. For attempt tests, tap Hit, Miss or Wrong after every try; the tracker cannot tell when it missed. Only counts and timings are kept, never pictures, and nothing is saved until you press Save.</p>
+    <div className="row gap">
+      <select value={gate} disabled={not status.running or Boolean(run?.running)} onChange={e => setGate(e.target.value as TestGate)}>
+        {TEST_GATES.map(g => <option key={g.id} value={g.id}>{g.label}</option>)}
+      </select>
+      {not run?.running and <button className="btn ghost" disabled={not status.running} onClick={() => send(runStartCommand(gate))}>Start</button>}
+      {run?.running and <button className="btn ghost" onClick={() => send('run-stop')}>Stop</button>}
+      {run and <button className="btn ghost" onClick={() => send('run-save')}>Save</button>}
+    </div>
+    {run?.running and run.gate != 'rest' and <div className="row gap">
+      {TEST_MARKS.map(m => <button key={m} className="btn ghost" onClick={() => send(markCommand(m))}>{m[0].toUpperCase() + m.slice(1)}</button>)}
+    </div>}
+    {run and <RunSummary run={run} attempts={attempts} verdict={verdict} ms={ms} list={list} />}
+    {/^(Test run|Could not save the test run|Could not start the test run|No test run|Start a test run)/.test(status.message) and <p className="muted small" role="status">{status.message}</p>}
+  </details>
+}
+
+fn RunSummary({ run, attempts, verdict, ms, list }: { run: TestRun; attempts: number; verdict: 'pass' | 'fail' | null; ms: (t: Timing) => string; list: (m: Record<string, number>) => string }) {
+  return <div className="small">
+    <p>{TEST_GATES.find(g => g.id == run.gate)?.label} · {run.running ? 'running' : 'stopped'} · {Math.floor(run.seconds / 60)}:{String(Math.floor(run.seconds % 60)).padStart(2, '0')}{verdict ? ` · ${verdict == 'pass' ? 'Meets the target' : 'Misses the target'}` : ''}</p>
+    {run.gate != 'rest' and <p>Your marks: hit {run.marks.hit ?? 0} · miss {run.marks.miss ?? 0} · wrong {run.marks.wrong ?? 0} · duplicate {run.marks.duplicate ?? 0} ({attempts} of 20 attempts)</p>}
+    <p>Actions seen: {list(run.actions)}{run.duplicates ? ` · possible duplicates ${run.duplicates}` : ''}</p>
+    <p>Cancels: {list(run.cancels)}</p>
+    <p className="muted">Linux processing: {ms(run.frameMs)}<br />Frames with an action: {ms(run.dispatchMs)}<br />Mac capture to send: {ms(run.macMs)}{run.searchOpenMs.n > 0 or run.searchTimeouts > 0 ? <><br />Smart Search in front: {ms(run.searchOpenMs)}{run.searchTimeouts ? ` · did not open ${run.searchTimeouts}` : ''}</> : null}</p>
+    <p className="muted">Targets: processing under 20 ms (95%), 19 of 20 attempts with no wrong or duplicate actions, and no actions in 10 minutes of rest. Time on screen needs a camera or screen recording and is measured during hand testing.</p>
+  </div>
+}
+
+# First-use lessons: one hint at a time, finished by doing it, skippable. Once finished or
+# turned off they stay hidden; the Quick gesture guide can bring them back.
+const LESSON_KEY = 'veynor:gesture-control:lessons'
+fn loadLessons(): LessonProgress {
+  try {
+    return parseLessons(JSON.parse(localStorage.getItem(LESSON_KEY) ?? 'null'))
+  } catch {
+    return LESSONS_START
+  }
+}
+fn saveLessons(p: LessonProgress) {
+  try {
+    localStorage.setItem(LESSON_KEY, JSON.stringify(p))
+  } catch {
+  }
+}
+
+fn FirstUse({ status }: { status: HandLinkStatus }) {
+  const [progress, setProgress] = useState<LessonProgress>(loadLessons)
+  const update = (next: LessonProgress) => {
+    if next != progress {
+      setProgress(next)
+      saveLessons(next)
+    }
+  }
+  useEffect(() => { update(advanceLessons(progress, status)) }, [status])
+  useEffect(() => {
+    const restart = () => update(LESSONS_START)
+    window.addEventListener('veynor-lessons-restart', restart)
+    return () => window.removeEventListener('veynor-lessons-restart', restart)
+  }, [progress])
+  const lesson = currentLesson(progress, status)
+  if not lesson or not status.running { return null }
+  const all = lessonsFor(status)
+  const step = all.findIndex(l => l.id == lesson.id) + 1
+  return <div className="settings-card" role="status" aria-live="polite">
+    <p className="small"><strong>Try it ({step} of {all.length}): {lesson.title}</strong></p>
+    <p className="small">{not status.linked ? 'Start the Mac tracker first.' : status.paused ? 'Press Resume first.' : lesson.text}</p>
+    <div className="row gap">
+      <button className="btn ghost" onClick={() => update(skipLesson(progress, status))}>Skip</button>
+      <button className="btn ghost" onClick={() => update({ ...progress, baseline: null, finished: true })}>Stop showing these</button>
+    </div>
+  </div>
+}
+

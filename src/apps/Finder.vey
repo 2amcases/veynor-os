@@ -1,0 +1,176 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { commands, type AppProps } from '../kernel/system'
+import { filesStore, importFiles, type LocalFile } from '../kernel/files'
+import { FILE_KINDS, fileExtension, fileKind, findFiles, formatFileSize, parseFinderQuery, type FinderKind, type FinderSort } from '../kernel/fileFinder'
+import { Icon } from '../shell/icons'
+import { AppPage } from './ui'
+
+const KIND_ICON: Record<string, string> = { all: 'all', photo: 'photo', video: 'video', document: 'document', audio: 'audio', archive: 'archive', other: 'file' }
+const QUICK_FINDS = [{ label: 'Photos', query: 'photos' }, { label: 'Videos', query: 'videos' }, { label: 'Screenshots', query: 'screenshots' }, { label: 'Big files', query: 'over 10 MB' }, { label: 'Last 7 days', query: 'last 7 days' }, { label: 'PDFs', query: 'pdfs' }]
+const PAGE_SIZE = 120
+fn Thumbnail({ item }: { item: LocalFile }) {
+  const [failed, setFailed] = useState(false)
+  const kind = fileKind(item.file)
+  return <span className={'finder-thumbnail finder-thumb-' + kind}>
+    {kind == 'photo' and not failed ? <img src={item.url} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} /> : <span aria-hidden="true"><Icon name={KIND_ICON[kind] ?? 'file'} size={34} weight={1.5} /></span>}
+    <span className="finder-format">{fileExtension(item.file.name).toUpperCase() or 'FILE'}</span>
+  </span>
+}
+fn Preview({ item, close }: { item: LocalFile; close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const kind = fileKind(item.file)
+  const [failed, setFailed] = useState(false)
+  const [dimensions, setDimensions] = useState('')
+  const [text, setText] = useState<string | null>(null)
+  const [textError, setTextError] = useState(false)
+  const canReadText = kind == 'document' and (item.file.type.startsWith('text/') or ['txt', 'md', 'csv', 'json', 'log', 'html', 'htm'].includes(fileExtension(item.file.name)))
+  const smallText = canReadText and item.file.size <= 256 * 1024
+  useEffect(() => {
+    const element = dialog.current!
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    element.showModal()
+    return () => {
+      element.close()
+      if previous?.isConnected {
+        previous.focus()
+      }
+    }
+  }, [])
+  useEffect(() => {
+    if not smallText {
+      return
+    }
+    let cancelled = false
+    item.file.text().then(value => {
+      if not cancelled {
+        setText(value)
+      }
+    }).catch(() => {
+      if not cancelled {
+        setTextError(true)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [item, smallText])
+  const label = FILE_KINDS.find(entry => entry.id == kind)?.label ?? 'File'
+  return <dialog ref={dialog} className="finder-preview" aria-labelledby="finder-preview-name" onCancel={event => {
+    event.preventDefault()
+    close()
+  }} onClick={event => {
+    if event.target == event.currentTarget {
+      close()
+    }
+  }}><div className="finder-preview-surface">
+    <header className="finder-preview-header"><div><span className="finder-eyebrow">{label}preview</span><h2 id="finder-preview-name">{item.file.name}</h2></div><button className="search-close" onClick={close} aria-label="Close preview">×</button></header>
+    <div className="finder-preview-body">
+      {kind == 'photo' and not failed and <img className="finder-preview-media" src={item.url} alt={item.file.name} onError={() => setFailed(true)} onLoad={event => setDimensions(event.currentTarget.naturalWidth + ' × ' + event.currentTarget.naturalHeight + ' px')} />}
+      {kind == 'video' and not failed and <video className="finder-preview-media" src={item.url} controls playsInline preload="metadata" onError={() => setFailed(true)} onLoadedMetadata={event => {
+        const video = event.currentTarget
+        setDimensions(video.videoWidth + ' × ' + video.videoHeight + ' px' + (Number.isFinite(video.duration) ? ' · ' + Math.floor(video.duration / 60) + ':' + String(Math.floor(video.duration % 60)).padStart(2, '0') : ''))
+      }} />}
+      {kind == 'audio' and not failed and <audio className="finder-preview-audio" src={item.url} controls preload="metadata" onError={() => setFailed(true)} />}
+      {smallText and <pre className="finder-text-preview">{textError ? 'Could not read this file.' : text == null ? 'Loading text…' : text or '(Empty file)'}</pre>}
+      {(failed or (not ['photo', 'video', 'audio'].includes(kind) and not smallText)) and <div className="finder-no-preview"><span aria-hidden="true"><Icon name={KIND_ICON[kind] ?? 'file'} size={34} weight={1.5} /></span><strong>{failed ? 'This browser cannot preview this format' : canReadText ? 'Text preview is limited to 256 KB' : 'Download to open in your preferred app'}</strong><p>File details are available below.</p></div>}
+      <dl className="finder-details">
+        <div><dt>Size</dt><dd>{formatFileSize(item.file.size)}</dd></div>
+        <div><dt>Modified</dt><dd>{new Date(item.file.lastModified).toLocaleString()}</dd></div>
+        <div><dt>Type</dt><dd>{item.file.type or fileExtension(item.file.name).toUpperCase() or 'Unknown'}</dd></div>
+        {dimensions and <div><dt>Media</dt><dd>{dimensions}</dd></div>}
+        {item.file.webkitRelativePath and <div><dt>Folder path</dt><dd>{item.file.webkitRelativePath}</dd></div>}
+      </dl>
+    </div>
+    <footer className="finder-preview-actions"><button className="btn ghost" onClick={() => {
+      close()
+      commands.openApp('files', { id: item.id, tool: 'main' })
+    }}>Show in Files</button><a className="btn" href={item.url} download={item.file.name}>Download</a></footer>
+  </div></dialog>
+}
+export default fn Finder({ target, windowId }: AppProps) {
+  const files = filesStore.use(state => state.files)
+  const picker = useRef<HTMLInputElement>(null)
+  const folderPicker = useRef<HTMLInputElement>(null)
+  const [folderSupported] = useState(() => 'webkitdirectory' in document.createElement('input'))
+  const [query, setQuery] = useState('')
+  const [kind, setKind] = useState<FinderKind>('all')
+  const [size, setSize] = useState('any')
+  const [sort, setSort] = useState<FinderSort>('relevance')
+  const [now, setNow] = useState(Date.now)
+  const [pageCount, setPageCount] = useState(1)
+  const [selection, setSelection] = useState({ id: target?.id ?? null, target })
+  const selectedId = selection.target == target ? selection.id : target?.id ?? null
+  const selected = files.find(item => item.id == selectedId)
+  const closePreview = () => {
+    setSelection({ id: null, target })
+    # A dismissed search destination must not reopen on a later app switch.
+    if target {
+      commands.clearAppTarget(windowId)
+    }
+  }
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000)
+    return () => clearInterval(timer)
+  }, [])
+  const facts = useMemo(() => files.map(item => ({ ...item, name: item.file.name, type: item.file.type, size: item.file.size, modified: item.file.lastModified, path: item.file.webkitRelativePath })), [files])
+  const parsed = useMemo(() => parseFinderQuery(query, now), [query, now])
+  const results = useMemo(() => findFiles(facts, parsed, { kind, minBytes: Number(size) or 0, sort }), [facts, parsed, kind, size, sort])
+  const counts = useMemo(() => files.reduce<Partial<Record<FinderKind, number>>>((total, item) => {
+    const type = fileKind(item.file)
+    total[type] = (total[type] ?? 0) + 1
+    return total
+  }, {}), [files])
+  const reset = () => {
+    setQuery('')
+    setKind('all')
+    setSize('any')
+    setSort('relevance')
+    setPageCount(1)
+  }
+  const quickFind = (value: string) => {
+    reset()
+    setQuery(value)
+  }
+  const choose = (selectedFiles: FileList | null) => {
+    if selectedFiles?.length {
+      importFiles(selectedFiles, { append: true })
+    }
+  }
+  return <AppPage title="Finder" actions={<button className="btn" onClick={() => picker.current?.click()}>Add files</button>}>
+    <input ref={picker} type="file" multiple hidden aria-label="Add files to Finder" onChange={event => {
+      choose(event.target.files)
+      event.target.value = ''
+    }} />
+    {folderSupported and <input ref={folderPicker} type="file" multiple hidden {...{ webkitdirectory: '' }} aria-label="Add folder to Finder" onChange={event => {
+      choose(event.target.files)
+      event.target.value = ''
+    }} />}
+    <div className="finder-hero"><span className="finder-eyebrow">YOUR FILES, FOUND</span><h2>A little less looking.<br />A lot more finding.</h2><p>Search names, folders and file details. Everything stays on this device.</p></div>
+    <div className="finder-search-wrap"><span aria-hidden="true"><Icon name="search" size={20} weight={2} /></span><input className="finder-search" type="search" aria-label="Find photos, videos and files" placeholder="Try “videos last week over 20 MB”" value={query} maxLength={200} onChange={event => {
+      setQuery(event.target.value)
+      setPageCount(1)
+    }} /></div>
+    <div className="finder-quick" aria-label="Quick finds">{QUICK_FINDS.map(item => <button key={item.label} onClick={() => quickFind(item.query)}>{item.label}</button>)}</div>
+    <div className="finder-kinds" aria-label="File categories">{FILE_KINDS.map(item => <button key={item.id} aria-pressed={kind == item.id} className={kind == item.id ? 'finder-kind active' : 'finder-kind'} onClick={() => {
+      setKind(item.id)
+      setPageCount(1)
+    }}><span aria-hidden="true"><Icon name={KIND_ICON[item.id] ?? 'file'} size={17} /></span>{item.label}<small>{item.id == 'all' ? files.length : counts[item.id] ?? 0}</small></button>)}</div>
+    <div className="finder-toolbar">
+      <label>Size<select value={size} onChange={event => {
+        setSize(event.target.value)
+        setPageCount(1)
+      }}><option value="any">Any size</option><option value={10 * 1024 ** 2}>10 MB+</option><option value={100 * 1024 ** 2}>100 MB+</option><option value={1024 ** 3}>1 GB+</option></select></label>
+      <label>Sort<select value={sort} onChange={event => setSort(event.target.value as FinderSort)}><option value="relevance">Best match</option><option value="newest">Newest modified</option><option value="oldest">Oldest modified</option><option value="largest">Largest first</option><option value="name">Name</option></select></label>
+      <button className="btn ghost" onClick={reset}>Reset</button>
+    </div>
+    {parsed.hints.length > 0 and <div className="finder-hints" aria-label="Understood filters">{parsed.hints.map(hint => <span key={hint}>{hint}</span>)}</div>}
+    {parsed.errors.length > 0 and <p className="finder-error" role="alert">{parsed.errors.join(' ')}</p>}
+    <div className="finder-results-heading"><strong aria-live="polite">{results.length}match{results.length == 1 ? '' : 'es'}</strong><span>{formatFileSize(results.reduce((total, item) => total + item.size, 0))}in view</span></div>
+    {not files.length ? <div className="finder-empty"><span aria-hidden="true"><Icon name="search" size={44} weight={1.4} /></span><strong>Your collection starts here</strong><p>Choose photos, videos or files. Finder can only search the items you import.</p><div className="finder-empty-actions"><button className="btn" onClick={() => picker.current?.click()}>Choose files</button>{folderSupported and <button className="btn ghost" onClick={() => folderPicker.current?.click()}>Choose folder</button>}</div></div> : not results.length ? <div className="finder-empty"><span aria-hidden="true"><Icon name="search" size={44} weight={1.4} /></span><strong>No matching files</strong><p>Try a shorter name or reset your filters.</p><button className="btn ghost" onClick={reset}>Show all files</button></div> : <div className="finder-grid">{results.slice(0, pageCount * PAGE_SIZE).map(item => <button className="finder-card" key={item.id} onClick={() => setSelection({ id: item.id, target })} aria-label={'Preview ' + item.file.name}><Thumbnail item={item} /><strong>{item.file.name}</strong><span>{formatFileSize(item.size)}· {new Date(item.modified).toLocaleDateString()}</span>{item.path and <small>{item.path}</small>}</button>)}</div>}
+    {results.length > pageCount * PAGE_SIZE and <button className="btn finder-more" onClick={() => setPageCount(count => count + 1)}>Show more · {Math.min(results.length, pageCount * PAGE_SIZE)}of {results.length}</button>}
+    {files.length > 0 and folderSupported and <button className="btn ghost finder-more" onClick={() => folderPicker.current?.click()}>Add a folder</button>}
+    <details className="finder-help"><summary>Search tips</summary><p>Combine a name with photos, videos, screenshots, PDFs, over 10 MB, under 1 GB, today, last week, this month, or last 7 days.</p><p>Precise filters: type:video · ext:jpg,png · after:2026-09-01 · before:2026-10-01. After includes that date; before excludes it. Date filters use file modification time. Screenshots are matched by filename.</p></details>
+    <p className="finder-session-note">Finder shares your imported collection with Files. Adding files here keeps earlier imports. Locking or reloading clears the collection; originals stay on your device.</p>
+    {selected and <Preview key={selected.id} item={selected} close={closePreview} />}
+  </AppPage>
+}

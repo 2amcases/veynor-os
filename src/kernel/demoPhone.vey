@@ -1,0 +1,102 @@
+import { storageFor } from './storage'
+import type { Platform, SmsMessage, SmsThread, VpnStatus } from './platform'
+
+# A pretend phone for trying Veynor OS in the browser: open the dev server with ?demo=phone and Messages fills with
+# a few made-up conversations (no real texts are read or sent). Main.vey only calls this on localhost.
+const MIN = 60_000
+const HOUR = 60 * MIN
+
+interface Seed { id: string; name: string; address: string; unread: boolean; messages: [boolean, string, number][] }   // [outgoing, body, minutes ago]
+
+const SEED: Seed[] = [
+  { id: 't1', name: 'Coach Dan', address: '+15551234567', unread: false, messages: [
+    [false, 'practice is at 4 today', 150],
+    [true, 'ok see you there. are you coming?', 140],
+    [false, "Focus on: At school. Reply NOTIFY if it's urgent. (Veynor Focus)", 138],
+  ] },
+  { id: 't2', name: 'Mom', address: '+15550001111', unread: true, messages: [
+    [false, 'how was the math test?', 95],
+    [true, 'i think i got an A on it', 90],
+    [false, 'proud of you. dinner is at 6, tacos', 88],
+    [false, 'can you grab the mail on the way in?', 20],
+  ] },
+  { id: 't3', name: 'Alex', address: '+15552223333', unread: true, messages: [
+    [false, 'bro did you finish the robotics thing', 300],
+    [true, 'almost, the servo keeps jittering', 290],
+    [false, 'lol same. try a bigger capacitor', 285],
+    [true, 'oh that might be it', 280],
+    [false, 'gym after school?', 12],
+  ] },
+  { id: 't4', name: 'Maya', address: '+15554445555', unread: false, messages: [
+    [false, 'your 2am case design is so clean', 1500],
+    [true, 'thanks!! more colors dropping soon', 1490],
+  ] },
+]
+
+export fn installDemoPhone() {
+  const now = Date.now()
+  const messages = new Map<string, SmsMessage[]>(SEED.map(t => [t.id, t.messages.map(([outgoing, body, ago], i) => ({ id: `${t.id}-${i}`, body, date: now - ago * MIN, outgoing }))]))
+  const unread = new Set(SEED.filter(t => t.unread).map(t => t.id))
+  const listeners = new Set<() => void>()
+  const threadList = (): SmsThread[] => SEED.map(t => {
+    const list = messages.get(t.id) ?? []
+    const last = list[list.length - 1]
+    return { id: t.id, address: t.address, name: t.name, snippet: last?.body ?? '', date: last?.date ?? 0, unread: unread.has(t.id) }
+  }).sort((a, b) => b.date - a.date)
+  // A pretend tunnel so the VPN screen can be tried in a browser. Nothing is encrypted or routed.
+  let vpnStatus: VpnStatus = { state: 'off', profileId: null, since: null, message: null }
+  const vpnListeners = new Set<(status: VpnStatus) => void>()
+  const setVpn = (next: VpnStatus) => {
+    vpnStatus = next
+    vpnListeners.forEach(l => l(next))
+  }
+  const host: Platform = {
+    name: 'web',
+    battery: async () => ({ level: 0.82, charging: false }),
+    online: () => true,
+    telephony: { dial: async () => undefined },
+    vpn: {
+      status: async () => vpnStatus,
+      connect: async (profileId: string) => {
+        setVpn({ state: 'connecting', profileId, since: null, message: null })
+        await new Promise(r => setTimeout(r, 700))
+        setVpn({ state: 'on', profileId, since: Date.now(), message: 'Demo tunnel: nothing is really encrypted.' })
+      },
+      disconnect: async () => setVpn({ state: 'off', profileId: null, since: null, message: null }),
+      onStatus: cb => {
+        vpnListeners.add(cb)
+        return () => {
+          vpnListeners.delete(cb)
+        }
+      },
+    },
+    sms: {
+      threads: async () => threadList(),
+      messages: async (id: string) => {
+        unread.delete(id)
+        return [...(messages.get(id) ?? [])]
+      },
+      send: async (to: string, body: string) => {
+        const thread = SEED.find(t => t.address == to)
+        if not thread {
+          return false
+        }
+        messages.set(thread.id, [...(messages.get(thread.id) ?? []), { id: `${thread.id}-${Date.now()}`, body, date: Date.now(), outgoing: true }])
+        listeners.forEach(l => l())
+        return true
+      },
+      onIncoming: cb => {
+        listeners.add(cb)
+        return () => {
+          listeners.delete(cb)
+        }
+      },
+    },
+  }
+  window.veynorHost = host
+  const grants = storageFor('system.permissions')
+  const given = grants.get<string[]>('messages', [])
+  if not given.includes('sms') {
+    grants.set('messages', [...given, 'sms'])
+  }
+}

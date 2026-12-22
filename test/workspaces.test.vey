@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+import { buildSearchCatalog } from '../src/kernel/searchCatalog.vey'
+import { searchDocuments } from '../src/kernel/search.vey'
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { APPS } = await import('../src/apps/registry.vey')
+const { commands, getApp, getApps, getHomeFolders, getRegisteredApps, registerApps, system } = await import('../src/kernel/system.vey')
+const { filesStore, importFiles, clearFiles } = await import('../src/kernel/files.vey')
+const { optimizeNow } = await import('../src/kernel/optimize.vey')
+const { closeVault } = await import('../src/kernel/vault.vey')
+const { ecosystem, ecosystemControls, parseVeynorLink } = await import('../src/kernel/ecosystem.vey')
+const { appVolume } = await import('../src/kernel/audio.vey')
+const { musicTracks } = await import('../src/kernel/music.vey')
+const { player } = await import('../src/kernel/media.vey')
+const { automationOpenApps } = await import('../src/kernel/automation.vey')
+const { fitness, fitnessStore, localDay, workoutSummary } = await import('../src/kernel/fitness.vey')
+const { createVault, openVault, secureStorageFor } = await import('../src/kernel/vault.vey')
+registerApps(APPS)
+after(async () => {
+  clearFiles()
+  await closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+test('launcher lists shared apps while retaining every embedded utility registration', () => {
+  assert.equal(getRegisteredApps().length, 47)
+  assert.equal(getApps().length, 23)
+  for id in ['background-remover', 'large-photos', 'screenshot-cleaner', 'finder', 'unzipper', 'markdown-pdf', 'focus', 'vpn', 'duplicates', 'maintenance', 'screen-recorder', 'music', 'podcasts', 'audiobooks', 'steps', 'live-translate', 'subtitles', 'automation', 'voice-journal'] {
+    assert.ok(getApp(id), `${id} still exists for data and shortcuts`)
+    assert.equal(getApps().some(app => app.id == id), false)
+  }
+  for id in ['photos', 'files', 'settings', 'media', 'fitness', 'todo', 'notes', 'second-brain', 'translate', 'messages', 'chess', 'news', 'live-scores', 'creative-suite'] {
+    assert.ok(getApps().some(app => app.id == id))
+  }
+})
+test('legacy launches and links reuse the parent window and preserve tool and file targets', () => {
+  system.set({ windows: [], focused: null })
+  commands.unlock()
+  commands.openApp('photos')
+  const window = system.get().windows[0]
+  commands.minimize(window.id)
+  const link = parseVeynorLink('background-remover/photo-1')!
+  assert.equal(commands.openApp(link.appId, { id: link.targetId! }), true)
+  assert.equal(system.get().windows.length, 1)
+  assert.equal(system.get().windows[0].id, window.id)
+  assert.equal(system.get().windows[0].minimized, false)
+  assert.deepEqual(system.get().windows[0].target, { id: 'photo-1', tool: 'background-remover' })
+  commands.openApp('large-photos')
+  assert.deepEqual(system.get().windows[0].target, { id: '', tool: 'large-photos' })
+  commands.openApp('finder', { id: 'file-1' })
+  assert.equal(system.get().windows[1].appId, 'files')
+  commands.clearAppTarget(system.get().windows[1].id)
+  assert.deepEqual(system.get().windows[1].target, { id: '', tool: 'finder' }, 'dismissing a preview keeps Finder selected')
+  commands.closeApp('finder')
+  assert.deepEqual(system.get().windows.map(item => item.appId), ['photos'])
+})
+test('device handoff retains the embedded section and document destination', () => {
+  ecosystem.set({ incoming: { appId: 'settings', appName: 'Settings', tool: 'maintenance', targetId: 'Bottleneck check', device: 'Laptop', at: Date.now() } })
+  ecosystemControls.acceptHandoff()
+  const window = system.get().windows.find(item => item.appId == 'settings')!
+  assert.deepEqual(window.target, { id: 'Bottleneck check', tool: 'maintenance' })
+})
+test('older folders show each parent once and moving it clears legacy memberships', () => {
+  const saved = [{ id: 'creative', name: 'Creative', appIds: ['background-remover', 'large-photos'] }, { id: 'tools', name: 'Tools', appIds: ['screenshot-cleaner', 'unzipper', 'finder'] }]
+  system.set({ folders: saved })
+  assert.deepEqual(getHomeFolders().map(folder => folder.appIds), [['photos'], ['files']])
+  assert.deepEqual(saved[0].appIds, ['background-remover', 'large-photos'], 'viewing folders does not mutate saved choices')
+  commands.setFolderApp('tools', 'photos', true)
+  assert.deepEqual(system.get().folders.map(folder => folder.appIds), [[], ['files', 'photos']])
+  commands.setFolderApp('tools', 'photos', false)
+  assert.deepEqual(system.get().folders[1].appIds, ['files'])
+})
+test('disabling parent startup also disables its previously selected utilities', () => {
+  system.set({ startupApps: ['background-remover', 'large-photos', 'finder', 'notes'] })
+  commands.setStartupApp('photos', false)
+  assert.deepEqual(system.get().startupApps, ['finder', 'notes'])
+  commands.setStartupApp('photos', true)
+  assert.deepEqual(system.get().startupApps, ['finder', 'notes', 'photos'])
+})
+test('safe optimization preserves saved data for utilities removed from the launcher', () => {
+  values.set('veynor:duplicates:review', 'keep this review')
+  values.set('veynor:maintenance:guides', 'keep these choices')
+  values.set('veynor:removed-app:old', 'orphaned data')
+  optimizeNow()
+  assert.equal(values.get('veynor:duplicates:review'), 'keep this review')
+  assert.equal(values.get('veynor:maintenance:guides'), 'keep these choices')
+  assert.equal(values.has('veynor:removed-app:old'), false)
+})
+test('search finds embedded tools but quick launch stays uncluttered and photos open in Photos', () => {
+  const catalog = buildSearchCatalog({ unlocked: true, apps: getRegisteredApps(), files: [
+    { id: 'photo', name: 'portrait.jpg', type: '', size: 10, modified: 1 },
+    { id: 'document', name: 'work.pdf', type: 'application/pdf', size: 20, modified: 2 },
+  ] })
+  const tool = searchDocuments(catalog, 'background remover').find(item => item.id == 'app:background-remover')!
+  assert.equal(tool.subtitle, 'Photos · Tool')
+  assert.equal(getApps().length, 23)
+  assert.equal(tool.appId, 'background-remover')
+  assert.equal(searchDocuments(catalog, '').length, 23)
+  assert.ok(searchDocuments(catalog, '').every(item => not item.isTool))
+  assert.equal(catalog.find(item => item.id == 'file:photo')?.appId, 'photos')
+  assert.equal(catalog.find(item => item.id == 'file:document')?.appId, 'finder')
+  assert.ok(searchDocuments(catalog, 'screen recording', 'settings').some(item => item.appId == 'screen-recorder'))
+  assert.deepEqual(buildSearchCatalog({ unlocked: false, apps: getRegisteredApps() }), [])
+})
+test('photo tools share imported files across section changes and release them on lock', async () => {
+  commands.unlock()
+  importFiles([new File(['image bytes'], 'portrait.jpg', { type: 'image/jpeg' })], { append: true })
+  const photo = filesStore.get().files[0]
+  importFiles([new File(['document'], 'notes.txt')], { append: true })
+  commands.openApp('photos', { id: photo.id, tool: 'main' })
+  commands.openApp('background-remover', { id: photo.id })
+  commands.openApp('large-photos')
+  commands.openApp('screenshot-cleaner')
+  commands.openApp('finder')
+  assert.equal(filesStore.get().files.length, 2)
+  assert.equal(filesStore.get().files[0].id, photo.id)
+  assert.equal(await (await fetch(photo.url)).text(), 'image bytes')
+  commands.lock()
+  assert.equal(filesStore.get().files.length, 0)
+  await assert.rejects(fetch(photo.url))
+})
+test('listening, translation, accessibility, planning, fitness and voice links open their shared apps', () => {
+  system.set({ windows: [], focused: null })
+  commands.unlock()
+  for [id, parent] in [['music', 'media'], ['podcasts', 'media'], ['audiobooks', 'media'], ['live-translate', 'translate'], ['subtitles', 'settings'], ['steps', 'fitness'], ['automation', 'todo'], ['voice-journal', 'notes']] {
+    commands.openApp(id, { id: `${id}-record` })
+    const window = system.get().windows.find(item => item.appId == parent)!
+    assert.ok(window, `${id} opens ${parent}`)
+    assert.deepEqual(window.target, { id: `${id}-record`, tool: id })
+    assert.equal(system.get().windows.filter(item => item.appId == parent).length, 1)
+  }
+  commands.openApp('todo', { id: 'saved-task' })
+  assert.deepEqual(system.get().windows.find(item => item.appId == 'todo')?.target, { id: 'saved-task' })
+  commands.openApp('journal', { id: 'saved-entry' })
+  assert.deepEqual(system.get().windows.find(item => item.appId == 'notes')?.target, { id: 'saved-entry', tool: 'journal' })
+  assert.ok(getApp('live-translate')?.permissions?.includes('microphone'))
+  assert.ok(getApp('subtitles')?.permissions?.includes('network'))
+  assert.ok(getApp('voice-journal')?.permissions?.includes('microphone'))
+})
+test('search reaches Accessibility and keeps every listening or planning tool discoverable', () => {
+  const catalog = buildSearchCatalog({ unlocked: true, apps: getRegisteredApps() })
+  const result = searchDocuments(catalog, 'accessibility', 'settings')[0]
+  assert.equal(result.title, 'Accessibility')
+  assert.equal(result.appId, 'settings')
+  assert.equal(result.targetTool, 'subtitles')
+  for [query, id] in [['podcasts', 'podcasts'], ['audiobooks', 'audiobooks'], ['music', 'music'], ['fitness', 'fitness'], ['routines', 'automation'], ['voice journal', 'voice-journal'], ['live translate', 'live-translate']] {
+    assert.ok(searchDocuments(catalog, query).some(item => item.appId == id), query)
+  }
+})
+test('Media volume controls all listening sources and retains older source volumes until adjusted', () => {
+  system.set({ appVolumes: { podcasts: 0.3, audiobooks: 0.6 } })
+  assert.equal(appVolume('podcasts'), 0.3)
+  assert.equal(appVolume('audiobooks'), 0.6)
+  commands.setAppVolume('media', 0.75)
+  assert.equal(appVolume('podcasts'), 0.75)
+  assert.equal(appVolume('audiobooks'), 0.75)
+  assert.equal(appVolume('music'), 0.75)
+  commands.setAppVolume('translate', 0.2)
+  assert.equal(appVolume('live-translate'), 0.2)
+})
+test('app-open routines recognize the parent and currently selected tool', () => {
+  commands.openApp('podcasts')
+  let ids = automationOpenApps(system.get().windows)
+  assert.ok(ids.has('media') and ids.has('podcasts'))
+  assert.equal(ids.has('audiobooks'), false)
+  commands.openApp('audiobooks')
+  commands.openApp('automation')
+  ids = automationOpenApps(system.get().windows)
+  assert.ok(ids.has('media') and ids.has('audiobooks'))
+  assert.equal(ids.has('podcasts'), false)
+  assert.ok(ids.has('todo') and ids.has('automation'))
+})
+test('local music shares Files, recognizes audio extensions, and, when locked, keeps only the song that is playing', async () => {
+  clearFiles()
+  commands.unlock()
+  importFiles([new File(['audio'], 'z-song.mp3'), new File(['audio'], 'a-song.wav', { type: 'audio/wav' }), new File(['notes'], 'notes.txt')], { append: true })
+  const tracks = musicTracks(filesStore.get().files)
+  assert.deepEqual(tracks.map(item => item.title), ['a-song', 'z-song'])
+  assert.ok(tracks.every(item => item.appId == 'music' and item.src.startsWith('blob:')))
+  player.set({ track: tracks[0], playing: true })
+  assert.equal(await (await fetch(tracks[0].src)).text(), 'audio')
+  commands.lock()
+  // The song that is playing keeps playing on the lock screen; every other file is wiped from memory.
+  assert.equal(player.get().track?.id, tracks[0].id)
+  assert.equal(player.get().playing, true)
+  assert.equal(await (await fetch(tracks[0].src)).text(), 'audio')
+  await assert.rejects(fetch(tracks[1].src))
+  assert.deepEqual(musicTracks(filesStore.get().files).map(item => item.title), ['a-song'])
+  // When the music stops while locked, nothing is kept.
+  player.set({ track: null, playing: false })
+  assert.deepEqual(filesStore.get().files, [])
+  await assert.rejects(fetch(tracks[0].src))
+})
+test('Fitness keeps workouts and legacy step history encrypted across lock and unlock', async () => {
+  const history = [{ day: '2026-10-08', steps: 4321 }]
+  values.set('veynor:steps:history', JSON.stringify(history))
+  values.set('veynor:steps:goal', '8000')
+  await createVault('8642')
+  assert.equal(await openVault('8642'), true)
+  commands.unlock()
+  assert.deepEqual(secureStorageFor('steps').get('history', []), history)
+  assert.equal(secureStorageFor('steps').get('goal', 0), 8000)
+  assert.equal(values.has('veynor:steps:history'), false)
+  assert.equal(fitness.add({ kind: 'Walk', minutes: 30, date: '2026-10-08', note: '  Private workout note  ' }), true)
+  assert.equal(fitness.add({ kind: 'Run', minutes: -1, date: '2026-10-08', note: '' }), false)
+  assert.equal(fitness.add({ kind: 'Run', minutes: 10.5, date: '2026-10-08', note: '' }), false)
+  assert.equal(fitness.add({ kind: 'Run', minutes: 10, date: '2026-02-30', note: '' }), false)
+  assert.equal(fitness.setGoal(90), true)
+  assert.equal(fitness.setGoal(0), false)
+  commands.lock()
+  await closeVault()
+  assert.equal(fitnessStore.get().workouts.length, 0)
+  assert.equal(fitness.add({ kind: 'Run', minutes: 10, date: '2026-10-08', note: '' }), false)
+  assert.ok(values.has('veynor-vault:data:fitness'))
+  assert.ok(not values.get('veynor-vault:data:fitness')?.includes('Private workout note'))
+  assert.equal(await openVault('8642'), true)
+  commands.unlock()
+  assert.equal(fitnessStore.get().workouts[0].note, 'Private workout note')
+  assert.equal(fitnessStore.get().weeklyGoal, 90)
+  assert.deepEqual(secureStorageFor('steps').get('history', []), history)
+  fitness.remove(fitnessStore.get().workouts[0].id)
+  assert.equal(fitnessStore.get().workouts.length, 0)
+})
+test('Fitness daily and weekly totals use local calendar days and exclude adjacent weeks', () => {
+  const base = { kind: 'Walk' as const, minutes: 20, note: '' }
+  const workouts = ['2026-10-04', '2026-10-05', '2026-10-08', '2026-10-11', '2026-10-12'].map((date, index) => ({ ...base, id: String(index), date }))
+  const now = new Date(2026, 9, 8, 23, 30)
+  assert.equal(localDay(now), '2026-10-08')
+  assert.deepEqual(workoutSummary(workouts, now), { today: 20, week: 60, sessions: 3 })
+})
+
+test('communication, planning, writing and credentials reuse parent windows and retain legacy targets', () => {
+  system.set({ windows: [], focused: null })
+  const pairs = [['clock', 'todo'], ['calculator', 'todo'], ['reminders', 'todo'], ['journal', 'notes'], ['voice-journal', 'notes'], ['passwords', 'settings']]
+  for [tool, parent] in pairs {
+    assert.equal(getApp(tool)?.embeddedIn, parent)
+    commands.openApp(tool, { id: `${tool}-saved` })
+    const window = system.get().windows.find(item => item.appId == parent)!
+    assert.deepEqual(window.target, { id: `${tool}-saved`, tool })
+    assert.equal(system.get().windows.filter(item => item.appId == parent).length, 1)
+    commands.openApp(parent)
+    assert.deepEqual(system.get().windows.find(item => item.id == window.id)?.target, { id: '', tool: 'main' })
+  }
+  assert.equal(getApps().some(app => pairs.some(([tool]) => tool == app.id)), false)
+  assert.ok(getApp('messages')?.permissions?.includes('sms'))
+  assert.equal(getApp('messages')?.embeddedIn, undefined)
+  commands.openApp('messages')
+  assert.equal(system.get().windows.find(item => item.appId == 'messages')?.appId, 'messages')
+  assert.ok(getApp('passwords')?.permissions?.includes('network'))
+})
+
+test('newly embedded tools remain searchable and old folders normalize to their parents', () => {
+  const catalog = buildSearchCatalog({ unlocked: true, apps: getRegisteredApps(), entries: [{ id: 'private-entry', title: 'Journal example' }] })
+  for tool in ['clock', 'calculator', 'reminders', 'journal', 'passwords'] {
+    assert.ok(catalog.some(item => item.id == `app:${tool}` and item.isTool))
+  }
+  assert.ok(catalog.some(item => item.id == 'app:messages' and not item.isTool and item.category == 'apps'))
+  const folders = getHomeFolders([{ id: 'personal', name: 'Personal', appIds: ['journal', 'notes', 'voice-journal', 'clock', 'todo', 'reminders', 'messages', 'phone'] }])
+  assert.deepEqual(folders[0].appIds, ['notes', 'todo', 'messages', 'phone'])
+  const entry = catalog.find(item => item.id == 'entry:private-entry')!
+  commands.openApp(entry.appId!, { id: entry.targetId! })
+  assert.deepEqual(system.get().windows.find(item => item.appId == 'notes')?.target, { id: 'private-entry', tool: 'journal' })
+})
+
+test('Browser is a searchable standalone app with explicit network permission', () => {
+  assert.ok(getApps().some(app => app.id == 'browser'))
+  assert.deepEqual(getApp('browser')?.permissions, ['network'])
+  const catalog = buildSearchCatalog({ unlocked: true, apps: getRegisteredApps() })
+  assert.ok(searchDocuments(catalog, 'web browser').some(item => item.appId == 'browser'))
+  commands.openApp('browser', { id: 'https://example.com/' })
+  assert.deepEqual(system.get().windows.find(item => item.appId == 'browser')?.target, { id: 'https://example.com/' })
+})

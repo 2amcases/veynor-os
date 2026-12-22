@@ -1,0 +1,101 @@
+import { useMemo, useState } from 'react'
+import { type AppProps } from '../kernel/system'
+import { bucketOf, describeWhen, parseReminder, reminders, remindersStore, REPEAT_LABEL, type Bucket, type Reminder, type Repeat } from '../kernel/reminders'
+import { useNow } from '../kernel/platform'
+import { AppPage, EmptyState, Section } from './ui'
+import { Icon } from '../shell/icons'
+
+# #75 Reminders. Type it the way you'd say it: "Call mom tomorrow at 9",
+# "stretch in 20 minutes", "every weekday at 8:30 stand-up". The preview
+# shows what Veynor understood before you add it.
+const BUCKETS: { id: Bucket; label: string }[] = [{ id: 'overdue', label: 'Overdue' }, { id: 'today', label: 'Today' }, { id: 'upcoming', label: 'Upcoming' }, { id: 'someday', label: 'No time set' }, { id: 'done', label: 'Completed' }]
+const toLocal = (ms: number) => {
+  const d = new Date(ms)
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset())
+  return d.toISOString().slice(0, 16)
+}
+export default fn Reminders({ target }: AppProps) {
+  const items = remindersStore.use(s => s.items)
+  const notifyHidden = remindersStore.use(s => s.notifyHidden)
+  const now = useNow('minute')
+  const [text, setText] = useState('')
+  const [editing, setEditing] = useState<string | null>(null)
+  const preview = useMemo(() => text.trim() ? parseReminder(text, now.getTime()) : null, [text, now])
+  const grouped = useMemo(() => {
+    const map = new Map<Bucket, Reminder[]>()
+    for r in items {
+      const b = bucketOf(r, now.getTime())
+      map.set(b, [...(map.get(b) ?? []), r])
+    }
+    for list in map.values() {
+      list.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity) or b.created - a.created)
+    }
+    return map
+  }, [items, now])
+  const add = () => {
+    if not preview?.title {
+      return
+    }
+    reminders.add(preview)
+    setText('')
+  }
+  const askNotifications = async () => {
+    if notifyHidden {
+      reminders.setNotifyHidden(false)
+      return
+    }
+    if not ('Notification' in window) {
+      return
+    }
+    const result = Notification.permission == 'granted' ? 'granted' : await Notification.requestPermission()
+    reminders.setNotifyHidden(result == 'granted')
+  }
+  const done = items.filter(r => r.done).length
+  return (<AppPage title="Reminders" reveal={target} actions={done ? <button className="btn ghost" onClick={reminders.clearDone}>Clear completed</button> : undefined}>
+    <Section label="New reminder"><form onSubmit={e => {
+      e.preventDefault()
+      add()
+    }}>
+      <input className="field" placeholder="Call mom tomorrow at 9" value={text} autoFocus onChange={e => setText(e.target.value)} aria-label="New reminder" />
+      <div className="row between">
+        <span className="muted small reminder-preview">{preview?.title ? `${preview.title} · ${describeWhen(preview, now.getTime())}` : 'Say when: "in 20 minutes", "tonight", "friday 5pm", "every weekday at 8:30".'}</span>
+        <button className="btn" type="submit" disabled={not preview?.title}>Add</button>
+      </div>
+    </form></Section>
+    {BUCKETS.map(b => {
+      const list = grouped.get(b.id)
+      if not list?.length {
+        return null
+      }
+      return (<Section label={`${b.label} · ${list.length}`} key={b.id}><div className="list">{list.map(r => (<div className={`list-row reminder ${b.id}`} key={r.id} data-search-id={r.id} tabIndex={-1}>
+        <div className="reminder-main">
+          <button className={`check ${r.done ? 'on' : ''}`} aria-label={r.done ? `Reopen ${r.title}` : `Complete ${r.title}`} onClick={() => r.done ? reminders.reopen(r.id) : reminders.complete(r.id)}>{r.done ? <Icon name="check" size={14} weight={3} /> : ''}</button>
+          <div className="reminder-text">
+            <div className={`list-title ${r.done ? 'done' : ''}`}>{r.title}</div>
+            <div className="muted small">{describeWhen(r, now.getTime())}</div>
+          </div>
+          <span className="row gap-sm">
+            {not r.done and r.at != null and b.id == 'overdue' and <button className="btn ghost" onClick={() => reminders.snooze(r.id, 10)}>10 min</button>}
+            <button className="btn ghost" aria-label={`Edit ${r.title}`} onClick={() => setEditing(editing == r.id ? null : r.id)}>{editing == r.id ? 'Close' : 'Edit'}</button>
+            <button className="btn ghost" aria-label={`Delete ${r.title}`} onClick={() => reminders.remove(r.id)}><Icon name="close" size={14} weight={2.25} /></button>
+          </span>
+        </div>
+        {editing == r.id and (<div className="reminder-edit">
+          <input className="field" value={r.title} maxLength={120} aria-label="Reminder title" onChange={e => reminders.update(r.id, { title: e.target.value })} />
+          <div className="row gap-sm">
+            <input className="field" type="datetime-local" aria-label="Reminder time" value={r.at ? toLocal(r.at) : ''} onChange={e => reminders.update(r.id, { at: e.target.value ? new Date(e.target.value).getTime() : null, notified: null })} />
+            <select className="field" aria-label="Repeat" value={r.repeat} onChange={e => reminders.update(r.id, { repeat: e.target.value as Repeat })}>{(Object.keys(REPEAT_LABEL) as Repeat[]).map(k => <option key={k} value={k}>{REPEAT_LABEL[k]}</option>)}</select>
+          </div>
+        </div>)}
+      </div>))}</div></Section>)
+    })}
+    {not items.length and <EmptyState icon="reminders" title="Nothing to remember yet">Add one above, or ask the Assistant: “remind me to drink water in an hour”.</EmptyState>}
+    <Section label="Alerts">
+      <div className="toggle-row">
+        <span>Notify when Veynor is in the background<span className="muted">Uses the browser's notifications so a reminder reaches you while another tab or app is in front.</span></span>
+        <button role="switch" aria-checked={notifyHidden} aria-label="Notify when in the background" className={`switch ${notifyHidden ? 'on' : ''}`} onClick={() => void askNotifications()} />
+      </div>
+      <p className="muted small">Reminders alert inside Veynor whenever it is open and unlocked. Repeating reminders roll to the next time when you mark them done.</p>
+    </Section>
+  </AppPage>)
+}

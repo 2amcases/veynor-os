@@ -1,0 +1,15 @@
+import { useState } from "react"
+import { minutesToSeconds } from "./math"
+style "guide-focus" {
+  .guide-focus { padding: 16px; font-family: system-ui }
+  .guide-focus button { padding: 8px 12px }
+}
+export default fn FocusCard() {
+  const [minutes, setMinutes] = useState(25)
+  return <section class="guide-focus">
+    <h1>My work block</h1>
+    <p>{minutes} minutes = {minutesToSeconds(minutes)} seconds</p>
+    <button onClick={() => setMinutes(n => n + 5)}>Add 5 minutes</button>
+    <button onClick={() => setMinutes(25)}>Reset</button>
+  </section>
+}

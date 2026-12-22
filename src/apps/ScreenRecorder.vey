@@ -1,0 +1,106 @@
+import { useEffect, useRef, useState } from 'react'
+import { AppPage, Section } from './ui'
+export default fn ScreenRecorder() {
+  const stream = useRef<MediaStream | null>(null)
+  const recorder = useRef<MediaRecorder | null>(null)
+  const chunks = useRef<Blob[]>([])
+  const mounted = useRef(true)
+  const requesting = useRef(false)
+  const [recording, setRecording] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const [status, setStatus] = useState('Ready to record VeynorOS.')
+  const [downloadUrl, setDownloadUrl] = useState<string | null>(null)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if recorder.current and recorder.current.state != 'inactive' {
+        recorder.current.stop()
+      }
+      stream.current?.getTracks().forEach(track => track.stop())
+    }
+  }, [])
+  useEffect(() => () => {
+    if downloadUrl {
+      URL.revokeObjectURL(downloadUrl)
+    }
+  }, [downloadUrl])
+  const stop = () => {
+    if recorder.current?.state == 'recording' {
+      recorder.current.stop()
+    }
+    stream.current?.getTracks().forEach(track => track.stop())
+    setRecording(false)
+  }
+  const start = async () => {
+    if requesting.current or recorder.current?.state == 'recording' {
+      return
+    }
+    if not navigator.mediaDevices?.getDisplayMedia or not window.MediaRecorder {
+      setStatus('Screen recording is not supported in this browser.')
+      return
+    }
+    requesting.current = true
+    setStarting(true)
+    try {
+      setDownloadUrl(url => {
+        if url {
+          URL.revokeObjectURL(url)
+        }
+        return null
+      })
+      const nextStream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true })
+      if not mounted.current {
+        nextStream.getTracks().forEach(track => track.stop())
+        return
+      }
+      stream.current = nextStream
+      chunks.current = []
+      const mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(type => MediaRecorder.isTypeSupported(type))
+      const nextRecorder = new MediaRecorder(nextStream, mime ? { mimeType: mime } : undefined)
+      recorder.current = nextRecorder
+      nextRecorder.ondataavailable = event => {
+        if event.data.size {
+          chunks.current.push(event.data)
+        }
+      }
+      nextRecorder.onstop = () => {
+        nextStream.getTracks().forEach(track => track.stop())
+        if not mounted.current {
+          return
+        }
+        setRecording(false)
+        const blob = new Blob(chunks.current, { type: mime ?? 'video/webm' })
+        setDownloadUrl(URL.createObjectURL(blob))
+        setStatus(`Recording ready · ${(blob.size / 1048576).toFixed(1)} MB`)
+      }
+      nextStream.getVideoTracks()[0].onended = stop
+      nextRecorder.start(1000)
+      setRecording(true)
+      setStatus('Recording… use Stop when finished.')
+    } catch (error) {
+      stream.current?.getTracks().forEach(track => track.stop())
+      if mounted.current and (error as DOMException).name != 'AbortError' {
+        setStatus('Screen capture was not allowed.')
+      }
+    } finally {
+      requesting.current = false
+      if mounted.current {
+        setStarting(false)
+      }
+    }
+  }
+  return <AppPage title="Screen Recorder">
+    <Section label="Capture VeynorOS">
+      <div className={`recorder-indicator ${recording ? 'recording' : ''}`}><span />{recording ? 'Recording' : 'Ready'}</div>
+      <p className="muted small recorder-status" role="status">{status}</p>
+      <div className="row gap"><button className="btn" disabled={recording or starting} onClick={() => void start()}>{starting ? 'Choose a screen…' : 'Start recording'}</button><button className="btn ghost" disabled={not recording} onClick={stop}>Stop</button></div>
+      <p className="muted small recorder-note">Your browser will ask which screen or window to share. Recordings stay on this device until you download or discard them.</p>
+    </Section>
+    {downloadUrl and <Section label="Recording ready"><a className="btn recorder-download" href={downloadUrl} download={`veynor-recording-${new Date().toISOString().replaceAll(':', '-')}.webm`}>Download WebM</a><button className="btn ghost" onClick={() => {
+      URL.revokeObjectURL(downloadUrl)
+      setDownloadUrl(null)
+      setStatus('Recording discarded.')
+    }}>Discard recording</button></Section>}
+  </AppPage>
+}

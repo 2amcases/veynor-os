@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Review Debian Package
+Comment=Check the source and open the local installer
+Exec=/usr/local/bin/veynor-open-deb %f
+TryExec=/usr/local/bin/veynor-open-deb
+NoDisplay=true
+Icon=package-x-generic
+Terminal=false
+MimeType=application/vnd.debian.binary-package;
+Categories=System;Settings;PackageManager;

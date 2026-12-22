@@ -1,0 +1,370 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import type { AppProps } from '../kernel/system'
+import { useAppNavigation } from '../kernel/navigation'
+import { createPage, pagesStore, writePage } from '../kernel/pagesStore'
+import { backlinks, binRoots, childrenOf, deletePage, descendantIds, isBlankPage, linkSuggestions, linksOf, moveBlock, pagePath, pagePreview, purgePage, removeBlock, resolveLink, restorePage, searchPages, toggleTodo, type Block, type Page } from '../kernel/pages'
+import { applyShortcut, applySlash, completeLink, linkQueryAt, neighborId, numberOf, pressBackspaceAtStart, pressEnter, shortcutFor, slashMatches, slashQuery, treeRows, typeInBlock, type EditResult } from '../kernel/pagesEditor'
+import { AppPage, EmptyState } from './ui'
+import { Icon } from '../shell/icons'
+import NoteInk from './NoteInk'
+import { RowProperties, TableView } from './DatabaseTable'
+import { makeDatabase } from '../kernel/databases'
+
+# Notes workspace, stage 4: the screen. Pages nest, a page is a list of blocks,
+# "/" changes a block, "[[" links another page, deleted pages go to the bin.
+# All the rules live in src/kernel/pages.vey and pagesEditor.vey (and are tested there).
+
+const shortDate = (time: number): string => new Date(time).toLocaleDateString([], { month: 'short', day: 'numeric' })
+
+interface MenuItem { key: string; label: string; hint: string; run: () => void }
+
+export default fn PagesScreen({ target, windowId }: AppProps) {
+  const [pageId, setPageId] = useState<string | null>(target?.id ?? null)
+  const [showBin, setShowBin] = useState(false)
+  useAppNavigation(windowId, ({ id }) => {
+    setShowBin(false)
+    setPageId(id)
+  })
+  const exists = pagesStore.use(s => pageId ? s.pages.some(p => p.id == pageId and not p.deleted) : false)
+  if showBin {
+    return <BinView onDone={() => setShowBin(false)} />
+  }
+  if pageId and exists {
+    return <PageEditor key={pageId} id={pageId} onOpen={setPageId} onHome={() => setPageId(null)} />
+  }
+  return <PageList onOpen={setPageId} onBin={() => setShowBin(true)} />
+}
+
+fn PageList({ onOpen, onBin }: { onOpen: (id: string) => void; onBin: () => void }) {
+  const pages = pagesStore.use(s => s.pages)
+  const [query, setQuery] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const live = pages.filter(p => not p.deleted)
+  const tags = [...new Set(live.flatMap(p => p.tags ?? []))]
+  const binCount = binRoots(pages).length
+  const toggle = (id: string) => setExpanded(set => {
+    const next = new Set(set)
+    if next.has(id) {
+      next.delete(id)
+    } else {
+      next.add(id)
+    }
+    return next
+  })
+  const newPage = (parentId: string | null) => {
+    if parentId {
+      setExpanded(set => new Set([...set, parentId]))
+    }
+    onOpen(createPage(parentId))
+  }
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if e.key == '/' and not e.metaKey and not e.ctrlKey and not e.altKey and tag != 'INPUT' and tag != 'TEXTAREA' and tag != 'SELECT' {
+        e.preventDefault()
+        search.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  const searching = query.trim().length > 0
+  const results = searching ? searchPages(pages, query) : tagFilter ? live.filter(p => p.tags?.includes(tagFilter)).sort((a, b) => b.updated - a.updated) : []
+  const pinned = live.filter(p => p.pinned).sort((a, b) => b.updated - a.updated)
+  const rows = treeRows(pages, expanded)
+  const row = (page: Page) => (<button key={page.id} className="list-row note-row" onClick={() => onOpen(page.id)}>
+    <div className="list-title">{page.pinned ? '★ ' : ''}{page.title or 'Untitled'}</div>
+    <div className="muted small ellipsis">{pagePreview(page) or 'No additional text'}</div>
+    <div className="note-meta"><span>{shortDate(page.updated)}</span>{(page.tags ?? []).map(tag => <span key={tag}>#{tag}</span>)}</div>
+  </button>)
+  return (<AppPage title="Pages" actions={<>
+    <button className="btn ghost" aria-label={`Bin, ${binCount} deleted`} onClick={onBin}><Icon name="trash" size={18} />{binCount > 0 ? ` ${binCount}` : ''}</button>
+    <button className="btn" onClick={() => newPage(null)}>New</button>
+  </>}>
+    {live.length > 0 and <input ref={search} className="field" placeholder="Search pages" aria-keyshortcuts="/" value={query} onChange={e => setQuery(e.target.value)} />}
+    {tags.length > 0 and <div className="note-tags"><button className={`tag-chip ${not tagFilter ? 'active' : ''}`} onClick={() => setTagFilter('')}>All</button>{tags.map(tag => <button key={tag} className={`tag-chip ${tagFilter == tag ? 'active' : ''}`} onClick={() => setTagFilter(tag)}>#{tag}</button>)}</div>}
+    {live.length == 0 and <EmptyState icon="notes" title="No pages yet">Tap New to write your first page.</EmptyState>}
+    {(searching or tagFilter) and results.length == 0 and live.length > 0 and <p className="muted">Nothing found.</p>}
+    {(searching or tagFilter) ? <div className="list">{results.map(row)}</div> : <>
+      {pinned.length > 0 and <><h2 className="pg-heading">Pinned</h2><div className="list">{pinned.map(row)}</div></>}
+      {rows.length > 0 and <h2 className="pg-heading">All pages</h2>}
+      <div className="pg-tree" role="tree">{rows.map(({ page, depth, hasChildren, open }) => (<div key={page.id} className="pg-tree-row" role="treeitem" aria-expanded={hasChildren ? open : undefined} style={{ paddingLeft: 6 + depth * 20 }}>
+        {hasChildren ? <button className={`pg-caret ${open ? 'open' : ''}`} aria-label={open ? `Hide pages inside ${page.title or 'Untitled'}` : `Show pages inside ${page.title or 'Untitled'}`} onClick={() => toggle(page.id)}><Icon name="chevron" size={14} /></button> : <span className="pg-caret-gap" />}
+        <button className="pg-tree-title" onClick={() => onOpen(page.id)}>{page.pinned ? '★ ' : ''}{page.database ? '▦ ' : ''}{page.title or 'Untitled'}</button>
+        <button className="pg-add" aria-label={`Add a page inside ${page.title or 'Untitled'}`} onClick={() => newPage(page.id)}><Icon name="plus" size={14} /></button>
+      </div>))}</div>
+    </>}
+  </AppPage>)
+}
+
+fn PageEditor({ id, onOpen, onHome }: { id: string; onOpen: (id: string) => void; onHome: () => void }) {
+  const pages = pagesStore.use(s => s.pages)
+  const stored = pages.find(p => p.id == id) as Page
+  const [draft, setDraft] = useState<Page>(stored)
+  const latest = useRef<Page>(stored)
+  const dirty = useRef(false)
+  const edit = (next: Page) => {
+    latest.current = next
+    dirty.current = true
+    setDraft(next)
+  }
+  const flush = () => {
+    if dirty.current {
+      dirty.current = false
+      writePage(latest.current)
+    }
+  }
+  useEffect(() => {
+    if not dirty.current {
+      return
+    }
+    const timer = setTimeout(flush, 500)
+    return () => clearTimeout(timer)
+  }, [draft])
+  useEffect(() => flush, [])
+  const path = pagePath(pages, id)
+  const parent = path.length > 1 ? path[path.length - 2] : null
+  const subPages = childrenOf(pages, id)
+  const linked = backlinks(pages, id)
+  const titles = linksOf(draft)
+  const isTable = Boolean(stored.database)
+  const fresh = stored.rev == 1 and Date.now() - stored.updated < 10 * 60 * 1000
+  const go = (next: string | null) => {
+    flush()
+    if fresh and isBlankPage(latest.current) and childrenOf(pagesStore.get().pages, id).length == 0 and backlinks(pagesStore.get().pages, id).length == 0 {
+      pagesStore.set(s => ({ pages: s.pages.filter(p => p.id != id) }))
+    }
+    if next {
+      onOpen(next)
+    } else {
+      onHome()
+    }
+  }
+  const remove = () => {
+    dirty.current = false
+    pagesStore.set(s => ({ pages: deletePage(s.pages, id) }))
+  }
+  const openTitle = (title: string) => {
+    const hit = resolveLink(pages, title)
+    go(hit ? hit.id : createPage(null, title))
+  }
+  return (<AppPage title={draft.title or 'New page'} actions={<>
+    <button className={draft.pinned ? 'btn ghost on' : 'btn ghost'} aria-label={draft.pinned ? 'Unpin page' : 'Pin page'} onClick={() => edit({ ...draft, pinned: not draft.pinned })}><Icon name="star" size={18} /></button>
+    <button className="btn ghost" onClick={() => {
+      remove()
+      go(parent ? parent.id : null)
+    }}>Delete</button>
+    <button className="btn" onClick={() => go(parent ? parent.id : null)}>Done</button>
+  </>}>
+    <nav className="pg-crumbs" aria-label="Where this page is">
+      <button onClick={() => go(null)}>Pages</button>
+      {path.slice(0, -1).map(p => <span key={p.id}><i aria-hidden="true">›</i><button onClick={() => go(p.id)}>{p.title or 'Untitled'}</button></span>)}
+    </nav>
+    <input className="field title-field" placeholder="Untitled" autoFocus={stored.title == ''} value={draft.title} onChange={e => edit({ ...draft, title: e.target.value })} onKeyDown={e => {
+      if e.key == 'Enter' {
+        e.preventDefault()
+        document.querySelector<HTMLTextAreaElement>('.pg-blocks textarea')?.focus()
+      }
+    }} />
+    <RowProperties row={stored} />
+    <BlockEditor blocks={draft.blocks} pages={pages} onChange={blocks => edit({ ...draft, blocks })} onCreate={title => createPage(null, title)} />
+    {titles.length > 0 and <div className="pg-links" aria-label="Pages this page links to">{titles.map(title => {
+      const hit = resolveLink(pages, title)
+      return <button key={title} className={`tag-chip ${hit ? '' : 'missing'}`} onClick={() => openTitle(title)}>{hit ? '→ ' : '+ '}{title}</button>
+    })}</div>}
+    {isTable and <TableView id={id} onOpen={go} />}
+    {not isTable and <section className="pg-section" aria-label="Pages inside this page">
+      <h2 className="pg-heading">Inside this page</h2>
+      {subPages.length > 0 and <div className="list">{subPages.map(p => (<button key={p.id} className="list-row" onClick={() => go(p.id)}><div className="list-title">{p.database ? '▦ ' : ''}{p.title or 'Untitled'}</div><div className="muted small ellipsis">{pagePreview(p) or 'No additional text'}</div></button>))}</div>}
+      <div className="row gap-sm">
+        <button className="btn ghost" onClick={() => go(createPage(id))}>Add a page inside</button>
+        <button className="btn ghost" onClick={() => pagesStore.set(s => ({ pages: makeDatabase(s.pages, id) }))}>Turn into a table</button>
+      </div>
+      {subPages.length > 0 and <p className="muted small">A table shows the pages inside it as rows.</p>}
+    </section>}
+    {linked.length > 0 and <section className="pg-section" aria-label="Pages that link here"><h2 className="pg-heading">Linked from</h2><div className="list">{linked.map(p => (<button key={p.id} className="list-row" onClick={() => go(p.id)}><div className="list-title">{p.title or 'Untitled'}</div><div className="muted small ellipsis">{pagePreview(p)}</div></button>))}</div></section>}
+    <section className="note-ink-section" aria-label="Handwriting"><h2>Handwriting</h2><NoteInk key={id} strokes={draft.strokes ?? []} onChange={strokes => edit({ ...draft, strokes })} /></section>
+    <input className="field" placeholder="Tags (comma separated)" value={(draft.tags ?? []).join(', ')} onChange={e => edit({ ...draft, tags: e.target.value.split(',').map(tag => tag.trim().toLowerCase()).filter(Boolean).slice(0, 8) })} />
+    <details className="pg-shortcuts"><summary>Keyboard shortcuts</summary><dl>
+      <dt>⌘/Ctrl + Alt + 0 to 8</dt><dd>text, three headings, to-do, bullet, numbered, quote, code</dd>
+      <dt>⌘/Ctrl + Enter</dt><dd>make a to-do, or tick it</dd>
+      <dt>Alt + ↑ / ↓</dt><dd>move the block</dd>
+      <dt>/ and [[</dt><dd>block menu and page links</dd>
+      <dt>/ on the page list</dt><dd>jump to search</dd>
+    </dl></details>
+  </AppPage>)
+}
+
+fn BlockEditor({ blocks, pages, onChange, onCreate }: { blocks: Block[]; pages: Page[]; onChange: (blocks: Block[]) => void; onCreate: (title: string) => string }) {
+  const root = useRef<HTMLDivElement>(null)
+  const [active, setActive] = useState<string | null>(null)
+  const [caret, setCaret] = useState(0)
+  const [focus, setFocus] = useState<{ id: string; caret: number } | null>(null)
+  const [choice, setChoice] = useState(0)
+  const [hiddenFor, setHiddenFor] = useState<string | null>(null)
+  useEffect(() => {
+    root.current?.querySelectorAll<HTMLTextAreaElement>('textarea.pg-text').forEach(el => {
+      el.style.height = 'auto'
+      el.style.height = `${el.scrollHeight}px`
+    })
+    if focus {
+      const el = root.current?.querySelector<HTMLTextAreaElement>(`[data-block="${focus.id}"]`)
+      if el {
+        el.focus()
+        el.setSelectionRange(focus.caret, focus.caret)
+        setCaret(focus.caret)
+      }
+      setFocus(null)
+    }
+  }, [blocks, focus])
+  const current = blocks.find(b => b.id == active)
+  const slash = current and current.type == 'text' ? slashQuery(current.text) : null
+  const linkQuery = current and current.type != 'code' and slash == null ? linkQueryAt(current.text, caret) : null
+  const apply = (result: EditResult) => {
+    onChange(result.blocks)
+    if result.focusId {
+      setFocus({ id: result.focusId, caret: result.caret })
+    }
+  }
+  const items: MenuItem[] = []
+  if current and slash != null {
+    slashMatches(slash).forEach(item => items.push({ key: item.type, label: item.label, hint: item.hint, run: () => apply(applySlash(blocks, current.id, item.type)) }))
+  } else if current and linkQuery {
+    const finish = (title: string) => {
+      const done = completeLink(current.text, caret, title)
+      onChange(blocks.map(b => b.id == current.id ? { ...b, text: done.text } : b))
+      setFocus({ id: current.id, caret: done.caret })
+    }
+    linkSuggestions(pages, linkQuery.query).forEach(page => items.push({ key: page.id, label: page.title, hint: pagePreview(page, 40), run: () => finish(page.title) }))
+    const typed = linkQuery.query.trim()
+    if typed and not pages.some(p => not p.deleted and p.title.trim().toLowerCase() == typed.toLowerCase()) {
+      items.push({ key: 'new', label: `Create "${typed}"`, hint: 'A new page', run: () => {
+        onCreate(typed)
+        finish(typed)
+      } })
+    }
+  }
+  const menuOpen = items.length > 0 and current != undefined and hiddenFor != `${current.id}:${current.text}`
+  const pick = (index: number) => {
+    const item = items[Math.max(0, Math.min(items.length - 1, index))]
+    if item {
+      item.run()
+      setChoice(0)
+    }
+  }
+  const keys = (e: KeyboardEvent<HTMLTextAreaElement>, block: Block) => {
+    const el = e.currentTarget
+    const shortcut = shortcutFor({ key: e.key, code: e.code, mod: e.metaKey or e.ctrlKey, alt: e.altKey, shift: e.shiftKey })
+    if shortcut {
+      e.preventDefault()
+      apply(applyShortcut(blocks, block.id, shortcut))
+      return
+    }
+    if menuOpen {
+      if e.key == 'ArrowDown' or e.key == 'ArrowUp' {
+        e.preventDefault()
+        setChoice(c => (c + (e.key == 'ArrowDown' ? 1 : -1) + items.length) % items.length)
+        return
+      }
+      if e.key == 'Enter' or e.key == 'Tab' {
+        e.preventDefault()
+        pick(choice)
+        return
+      }
+      if e.key == 'Escape' {
+        e.preventDefault()
+        setHiddenFor(`${block.id}:${block.text}`)
+        return
+      }
+    }
+    if e.key == 'Enter' and not e.shiftKey and not e.nativeEvent.isComposing {
+      e.preventDefault()
+      apply(pressEnter(blocks, block.id, el.selectionStart))
+      return
+    }
+    if e.key == 'Backspace' and el.selectionStart == 0 and el.selectionEnd == 0 {
+      const result = pressBackspaceAtStart(blocks, block.id)
+      if result {
+        e.preventDefault()
+        apply(result)
+      }
+      return
+    }
+    const atStart = el.selectionStart == 0 and el.selectionEnd == 0
+    const atEnd = el.selectionStart == block.text.length and el.selectionEnd == block.text.length
+    if e.key == 'ArrowUp' and atStart {
+      const above = neighborId(blocks, block.id, -1)
+      if above {
+        e.preventDefault()
+        setFocus({ id: above, caret: blocks.find(b => b.id == above)!.text.length })
+      }
+    } else if e.key == 'ArrowDown' and atEnd {
+      const below = neighborId(blocks, block.id, 1)
+      if below {
+        e.preventDefault()
+        setFocus({ id: below, caret: 0 })
+      }
+    }
+  }
+  const hint = (block: Block): string => block.type == 'code' ? 'Code' : blocks.length == 1 and block.text == '' ? 'Write here. Type / for blocks and [[ to link a page.' : active == block.id ? 'Type / for blocks, [[ to link a page' : ''
+  return (<div className="pg-blocks" ref={root}>
+    {blocks.map((block, index) => (<div key={block.id} className={`pg-block pg-${block.type}`}>
+      {block.type == 'todo' and <input type="checkbox" className="pg-check" aria-label="Done" checked={Boolean(block.checked)} onChange={() => onChange(toggleTodo(blocks, block.id))} />}
+      {block.type == 'bullet' and <span className="pg-mark" aria-hidden="true">•</span>}
+      {block.type == 'number' and <span className="pg-mark" aria-hidden="true">{numberOf(blocks, index)}.</span>}
+      {block.type == 'divider' ? <div className="pg-rule" tabIndex={0} role="separator" aria-label="Divider"><hr /></div> : (<div className="pg-field">
+        <textarea className={`pg-text${block.checked ? ' done' : ''}`} rows={1} data-block={block.id} value={block.text} placeholder={hint(block)} aria-label={`Block ${index + 1}`} spellCheck={block.type != 'code'}
+          onChange={e => {
+            setCaret(e.target.selectionStart)
+            setChoice(0)
+            apply(typeInBlock(blocks, block.id, e.target.value))
+          }}
+          onKeyDown={e => keys(e, block)}
+          onFocus={e => {
+            setActive(block.id)
+            setCaret(e.currentTarget.selectionStart)
+            const target = e.currentTarget
+            setTimeout(() => target.scrollIntoView?.({ block: 'nearest' }), 300)
+          }}
+          onSelect={e => setCaret(e.currentTarget.selectionStart)}
+          onBlur={() => setActive(a => a == block.id ? null : a)} />
+        {menuOpen and current?.id == block.id and (<div className="pg-menu" role="listbox" aria-label={slash != null ? 'Block types' : 'Pages to link'}>
+          {items.map((item, i) => <button key={item.key} role="option" aria-selected={i == choice} className={i == choice ? 'on' : ''} onMouseDown={e => {
+            e.preventDefault()
+            pick(i)
+          }}><span>{item.label}</span><small>{item.hint}</small></button>)}
+        </div>)}
+      </div>)}
+      <span className="pg-tools">
+        <button aria-label="Move block up" disabled={index == 0} onClick={() => onChange(moveBlock(blocks, block.id, index - 1))}>↑</button>
+        <button aria-label="Move block down" disabled={index == blocks.length - 1} onClick={() => onChange(moveBlock(blocks, block.id, index + 1))}>↓</button>
+        <button aria-label="Delete block" onClick={() => onChange(removeBlock(blocks, block.id))}><Icon name="close" size={14} /></button>
+      </span>
+    </div>))}
+  </div>)
+}
+
+fn BinView({ onDone }: { onDone: () => void }) {
+  const pages = pagesStore.use(s => s.pages)
+  const [sure, setSure] = useState<string | null>(null)
+  const roots = binRoots(pages)
+  const together = (page: Page): number => [...descendantIds(pages, page.id)].filter(below => pages.find(p => p.id == below)?.deleted == page.deleted).length
+  return (<AppPage title="Bin" actions={<button className="btn" onClick={onDone}>Done</button>}>
+    {roots.length == 0 and <EmptyState icon="trash" title="The bin is empty">Pages you delete wait here until you delete them for good.</EmptyState>}
+    <div className="list">{roots.map(page => (<div key={page.id} className="list-row pg-bin-row">
+      <div className="list-title">{page.title or 'Untitled'}</div>
+      <div className="muted small">Deleted {shortDate(page.deleted as number)}{together(page) > 0 ? `, with ${together(page)} page${together(page) == 1 ? '' : 's'} inside` : ''}</div>
+      <div className="row gap-sm">
+        <button className="btn ghost" onClick={() => pagesStore.set(s => ({ pages: restorePage(s.pages, page.id) }))}>Restore</button>
+        {sure == page.id
+          ? <button className="btn danger" onClick={() => {
+            pagesStore.set(s => ({ pages: purgePage(s.pages, page.id) }))
+            setSure(null)
+          }}>Tap again to delete forever</button>
+          : <button className="btn ghost" onClick={() => setSure(page.id)}>Delete forever</button>}
+      </div>
+    </div>))}</div>
+  </AppPage>)
+}

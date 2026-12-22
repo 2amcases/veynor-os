@@ -1,0 +1,38 @@
+# Third-party licences — check of 2026-12-21
+
+Checked from `package-lock.json` (487 npm packages), `linux/handtrack/requirements.txt`,
+the Rust `Cargo.lock` (106 crates, not yet checked one by one) and files in `public/`.
+
+## Result: nothing blocks open-sourcing under MIT or GPL-3.0
+
+| Licence | npm packages | Notes |
+|---|---|---|
+| MIT | 385 | fine |
+| ISC, BSD-2/3, 0BSD, BlueOak, Unlicense, CC0 | ~50 | fine |
+| Apache-2.0 | 25 | fine; keep their NOTICE files if we ship them |
+| MPL-2.0 | 12 | `lightningcss`, **dev-only** build tool; not shipped |
+| LGPL-3.0-or-later | 14 | `@img/sharp-libvips-*`, pulled in by `@huggingface/transformers`; native libs loaded at runtime (dynamic), so OK. Must stay replaceable; don't statically bundle |
+| CC-BY-4.0 | 1 | data package (caniuse-lite, dev-only); attribution in its own folder |
+
+## Direct runtime dependencies
+
+| Package | Licence |
+|---|---|
+| react, react-dom | MIT |
+| @anthropic-ai/sdk | MIT |
+| @huggingface/transformers | Apache-2.0 |
+| @mediapipe/tasks-vision | Apache-2.0 |
+| fflate | MIT |
+| leaflet | BSD-2-Clause |
+
+## Assets and other code
+
+| Item | Licence / source | Action |
+|---|---|---|
+| `public/mediapipe/wasm/*` | MediaPipe, Apache-2.0 | keep; include Apache notice |
+| `public/models/hand_landmarker.task`, `blaze_face_short_range.tflite` | Google MediaPipe models, Apache-2.0 (per MediaPipe model cards) | confirm model card, add attribution line |
+| Map tiles `tile.openstreetmap.org` | OSM data ODbL; tile use policy | show "© OpenStreetMap contributors" on the map; heavy use needs our own tile server |
+| `linux/desktop/classic-lock/aurora.png` | **unknown origin** | Chris: did you make it? If not, replace it before publishing |
+| `public/*.svg`, `vscode-vey/icon.svg`, `linux/desktop/probro/probro.svg` | Mambru's own logos | code licence doesn't cover trademarks — say so in README |
+| Python: `mediapipe` (Apache-2.0), `python-xlib` (LGPL-2.1) | pip | fine; installed on the user's PC, not bundled |
+| Rust crates (106) | not checked yet | run `cargo install cargo-license && cargo license` in `linux/handtrack/rust` |

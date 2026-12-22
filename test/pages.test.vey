@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  backlinks, binned, blockFromShortcut, blocksFromText, childrenOf, deletePage, descendantIds, insertBlock, linkSuggestions, linksOf, mergePages,
+  migrateNotes, movePage, moveBlock, newBlock, pagePath, pagePreview, parseLinks, resolveLink, restorePage, removeBlock, savePage, searchPages,
+  isBlankPage, setBlockType, textFromBlocks, toggleTodo, updateBlockText, type Page,
+} from '../src/kernel/pages'
+
+# Invented data only.
+const page = (id: string, title: string, parentId: string | null = null, order = 0, text = '', updated = 100): Page => ({ id, parentId, order, title, blocks: [newBlock('text', text, `${id}-b`)], updated, rev: 1 })
+
+test('typing a shortcut at the start of a block picks its type, plain text stays plain', () => {
+  assert.deepEqual(blockFromShortcut('# Plan'), { type: 'h1', text: 'Plan' })
+  assert.deepEqual(blockFromShortcut('## Plan'), { type: 'h2', text: 'Plan' })
+  assert.deepEqual(blockFromShortcut('### Plan'), { type: 'h3', text: 'Plan' })
+  assert.deepEqual(blockFromShortcut('[] milk'), { type: 'todo', text: 'milk' })
+  assert.deepEqual(blockFromShortcut('[ ] milk'), { type: 'todo', text: 'milk' })
+  assert.deepEqual(blockFromShortcut('- one'), { type: 'bullet', text: 'one' })
+  assert.deepEqual(blockFromShortcut('1. one'), { type: 'number', text: 'one' })
+  assert.deepEqual(blockFromShortcut('> wise'), { type: 'quote', text: 'wise' })
+  assert.deepEqual(blockFromShortcut('---'), { type: 'divider', text: '' })
+  assert.deepEqual(blockFromShortcut('```'), { type: 'code', text: '' })
+  assert.equal(blockFromShortcut('#hashtag'), null)
+  assert.equal(blockFromShortcut('hello'), null)
+  assert.equal(blockFromShortcut(''), null)
+})
+
+test('block edits never lose a block by accident and always leave one to type in', () => {
+  const a = newBlock('text', 'a', 'a'), b = newBlock('text', 'b', 'b'), c = newBlock('text', 'c', 'c')
+  const list = [a, b, c]
+  assert.deepEqual(insertBlock(list, 1, newBlock('text', 'x', 'x')).map(x => x.id), ['a', 'x', 'b', 'c'])
+  assert.deepEqual(insertBlock(list, 99, newBlock('text', 'x', 'x')).map(x => x.id), ['a', 'b', 'c', 'x'])
+  assert.deepEqual(insertBlock(list, -5, newBlock('text', 'x', 'x')).map(x => x.id), ['x', 'a', 'b', 'c'])
+  assert.deepEqual(moveBlock(list, 'a', 2).map(x => x.id), ['b', 'c', 'a'])
+  assert.deepEqual(moveBlock(list, 'c', 0).map(x => x.id), ['c', 'a', 'b'])
+  assert.equal(moveBlock(list, 'nope', 0), list)
+  assert.deepEqual(removeBlock(list, 'b').map(x => x.id), ['a', 'c'])
+  const last = removeBlock([a], 'a')
+  assert.equal(last.length, 1)
+  assert.equal(last[0].text, '')
+  assert.equal(list.length, 3, 'the original list is never changed')
+  assert.equal(updateBlockText(list, 'b', 'bb')[1].text, 'bb')
+})
+
+test('to-do blocks tick and untick, and only to-dos have a tick', () => {
+  const todo = newBlock('todo', 'milk', 't')
+  assert.equal(todo.checked, false)
+  const ticked = toggleTodo([todo], 't')
+  assert.equal(ticked[0].checked, true)
+  assert.equal(toggleTodo(ticked, 't')[0].checked, false)
+  const text = newBlock('text', 'hi', 'h')
+  assert.deepEqual(toggleTodo([text], 'h'), [text])
+  assert.equal('checked' in setBlockType([todo], 't', 'bullet')[0], false)
+  assert.equal(setBlockType([text], 'h', 'todo')[0].checked, false)
+  assert.equal(setBlockType([ticked[0]], 't', 'todo')[0].checked, true, 'turning a to-do into a to-do keeps its tick')
+})
+
+test('moving old notes over keeps every note exactly, including empty lines, tags, pin and ink', () => {
+  const stroke = { id: 's', color: '#000', width: 4, tool: 'pen' as const, points: [{ x: 1, y: 2 }] }
+  const notes = [
+    { id: 'n1', title: 'Shopping', body: 'milk\n\neggs\n', updated: 500, pinned: true, tags: ['home'], strokes: [stroke] },
+    { id: 'n2', title: '', body: '', updated: 400 },
+  ]
+  const pages = migrateNotes(notes)
+  assert.deepEqual(pages.map(p => p.id), ['n1', 'n2'])
+  assert.equal(textFromBlocks(pages[0].blocks), 'milk\n\neggs\n', 'text comes back exactly, blank lines included')
+  assert.equal(textFromBlocks(pages[1].blocks), '')
+  assert.deepEqual([pages[0].title, pages[0].updated, pages[0].pinned, pages[0].tags, pages[0].strokes], ['Shopping', 500, true, ['home'], [stroke]])
+  assert.equal(pages[0].parentId, null)
+  assert.equal(pages[1].pinned, undefined)
+  assert.equal(pages[1].tags, undefined)
+  assert.equal(blocksFromText('a\nb').length, 2)
+  assert.deepEqual(notes[0].tags, ['home'], 'the old note is not changed')
+})
+
+test('pages nest, keep their order, and list the right children', () => {
+  const pages = [page('home', 'Home'), page('work', 'Work', null, 1), page('plan', 'Plan', 'work', 1), page('ideas', 'Ideas', 'work', 0), page('deep', 'Deep', 'plan')]
+  assert.deepEqual(childrenOf(pages, null).map(p => p.id), ['home', 'work'])
+  assert.deepEqual(childrenOf(pages, 'work').map(p => p.id), ['ideas', 'plan'])
+  assert.deepEqual([...descendantIds(pages, 'work')].sort(), ['deep', 'ideas', 'plan'])
+  assert.deepEqual(pagePath(pages, 'deep').map(p => p.id), ['work', 'plan', 'deep'])
+  assert.deepEqual(pagePath(pages, 'nope'), [])
+})
+
+test('a page can move, but never inside itself or its own sub-pages, and a loop cannot hang the path', () => {
+  const pages = [page('a', 'A'), page('b', 'B', 'a'), page('c', 'C', 'b'), page('d', 'D', null, 1)]
+  const moved = movePage(pages, 'c', 'a', 0, 900)
+  assert.deepEqual(childrenOf(moved, 'a').map(p => p.id), ['c', 'b'])
+  assert.equal(moved.find(p => p.id == 'c')!.rev, 2)
+  assert.equal(moved.find(p => p.id == 'c')!.updated, 900)
+  assert.equal(moved.find(p => p.id == 'd'), pages.find(p => p.id == 'd'), 'untouched pages are the very same objects')
+  assert.equal(movePage(pages, 'a', 'c', 0), pages, 'cannot move into a sub-page')
+  assert.equal(movePage(pages, 'a', 'a', 0), pages, 'cannot move into itself')
+  assert.equal(movePage(pages, 'a', 'missing', 0), pages)
+  assert.equal(movePage(pages, 'missing', null, 0), pages)
+  const top = movePage(pages, 'b', null, 1, 900)
+  assert.deepEqual(childrenOf(top, null).map(p => p.id), ['a', 'b', 'd'])
+  const loop = [{ ...page('x', 'X', 'y') }, { ...page('y', 'Y', 'x') }]
+  assert.equal(pagePath(loop, 'x').length, 2)
+})
+
+test('deleting a page bins it with its sub-pages, and restoring brings back exactly those', () => {
+  const pages = [page('a', 'A'), page('b', 'B', 'a'), page('c', 'C', 'b'), page('d', 'D', 'a')]
+  const afterEarly = deletePage(pages, 'd', 500)
+  const gone = deletePage(afterEarly, 'a', 800)
+  assert.deepEqual(childrenOf(gone, null), [])
+  assert.deepEqual(binned(gone).map(p => p.id), ['a', 'b', 'c', 'd'], 'newest delete first')
+  assert.equal(gone.find(p => p.id == 'd')!.deleted, 500, 'a page deleted earlier keeps its own time')
+  const back = restorePage(gone, 'a', 900)
+  assert.deepEqual(childrenOf(back, null).map(p => p.id), ['a'])
+  assert.deepEqual(childrenOf(back, 'a').map(p => p.id), ['b'])
+  assert.equal(back.find(p => p.id == 'd')!.deleted, 500, 'the page deleted on its own stays in the bin')
+  assert.equal(back.find(p => p.id == 'c')!.deleted, undefined)
+  assert.equal(deletePage(gone, 'a', 999), gone, 'deleting twice changes nothing')
+  assert.equal(restorePage(pages, 'a'), pages, 'restoring a live page changes nothing')
+})
+
+test('a page whose parent is still in the bin comes back at the top level', () => {
+  const pages = [page('a', 'A'), page('b', 'B', 'a')]
+  const gone = deletePage(pages, 'a', 700)
+  const lone = restorePage(gone, 'b', 800)
+  assert.equal(lone.find(p => p.id == 'b')!.parentId, null)
+  assert.equal(lone.find(p => p.id == 'b')!.deleted, undefined)
+  assert.deepEqual(childrenOf(lone, null).map(p => p.id), ['b'])
+  assert.equal(lone.find(p => p.id == 'a')!.deleted, 700, 'the parent stays in the bin')
+})
+
+test('[[links]] are found, ignore case and spaces, and ignore broken ones', () => {
+  assert.deepEqual(parseLinks('see [[Plan]] and [[ plan ]] and [[Ideas]]'), ['Plan', 'Ideas'])
+  assert.deepEqual(parseLinks('[[]] [[a'), [])
+  assert.deepEqual(parseLinks('[[x]]\n[[y]]'), ['x', 'y'])
+  assert.deepEqual(parseLinks('[[a\nb]]'), [])
+  const p = page('p', 'P', null, 0, 'text [[Plan]]')
+  assert.deepEqual(linksOf(p), ['Plan'])
+})
+
+test('a link finds its page, and backlinks list who points at a page', () => {
+  const pages = [page('plan', 'Plan', null, 0, 'the plan'), page('a', 'A', null, 1, 'go to [[plan]]', 300), page('b', 'B', null, 2, 'also [[PLAN]] and [[Plan]]', 400), page('c', 'C', null, 3, 'nothing'), page('self', 'Self', null, 4, 'loop [[Self]]')]
+  assert.equal(resolveLink(pages, ' plan ')!.id, 'plan')
+  assert.equal(resolveLink(pages, 'missing'), null)
+  assert.deepEqual(backlinks(pages, 'plan').map(p => p.id), ['b', 'a'])
+  assert.deepEqual(backlinks(pages, 'self'), [], 'a page does not link to itself')
+  assert.deepEqual(backlinks(pages, 'nope'), [])
+  const bin = deletePage(pages, 'a', 900)
+  assert.deepEqual(backlinks(bin, 'plan').map(p => p.id), ['b'])
+  assert.equal(resolveLink(deletePage(pages, 'plan', 900), 'plan'), null, 'a binned page is not linked')
+  const twin = [page('old', 'Twin', null, 0, '', 100), page('new', 'Twin', null, 1, '', 200)]
+  assert.equal(resolveLink(twin, 'twin')!.id, 'new', 'the most recently edited page wins')
+})
+
+test('typing [[ offers titles that start with the letters first, then ones that contain them', () => {
+  const pages = [page('1', 'Grocery list'), page('2', 'My groceries'), page('3', 'Gym'), page('4', '')]
+  assert.deepEqual(linkSuggestions(pages, 'gro').map(p => p.id), ['1', '2'])
+  assert.deepEqual(linkSuggestions(pages, '').map(p => p.id), ['1', '2', '3'], 'empty query lists titled pages only')
+  assert.equal(linkSuggestions(pages, '', 2).length, 2)
+})
+
+test('search ranks title matches above tags and body text, and skips the bin', () => {
+  const pages = [page('body', 'Misc', null, 0, 'I like robots', 100), page('title', 'Robots', null, 1, '', 50), { ...page('tag', 'Other', null, 2, '', 10), tags: ['robots'] }, page('none', 'None', null, 3, 'nothing')]
+  assert.deepEqual(searchPages(pages, 'robots').map(p => p.id), ['title', 'tag', 'body'])
+  assert.deepEqual(searchPages(pages, ''), [])
+  assert.deepEqual(searchPages(deletePage(pages, 'title', 900), 'robots').map(p => p.id), ['tag', 'body'])
+  assert.equal(pagePreview(page('x', 'X', null, 0, '  hello world  ')), 'hello world')
+  assert.equal(pagePreview({ ...page('x', 'X'), blocks: [newBlock('text', '', 'e')] }), '')
+})
+
+test('saving adds a page or replaces it and counts the edit', () => {
+  const pages = [page('a', 'A')]
+  const added = savePage(pages, page('b', 'B', null, 1), 700)
+  assert.equal(added.length, 2)
+  assert.deepEqual([added[1].updated, added[1].rev], [700, 1])
+  const edited = savePage(added, { ...added[0], title: 'A2' }, 800)
+  assert.deepEqual([edited[0].title, edited[0].updated, edited[0].rev], ['A2', 800, 2])
+  assert.equal(pages[0].title, 'A', 'the old list is not changed')
+})
+
+test('merging two devices keeps the newer edit of each page and keeps pages only one device has', () => {
+  const local = [{ ...page('a', 'local A', null, 0, '', 300), rev: 3 }, page('b', 'only here', null, 1, '', 100)]
+  const remote = [{ ...page('a', 'remote A', null, 0, '', 200), rev: 9 }, page('c', 'only there', null, 2, '', 100)]
+  const merged = mergePages(local, remote)
+  assert.deepEqual(merged.map(p => p.id).sort(), ['a', 'b', 'c'])
+  assert.equal(merged.find(p => p.id == 'a')!.title, 'local A', 'newer time beats higher rev')
+  const same = mergePages([{ ...page('a', 'L', null, 0, '', 300), rev: 1 }], [{ ...page('a', 'R', null, 0, '', 300), rev: 2 }])
+  assert.equal(same[0].title, 'R', 'same time: higher rev wins')
+  const tie = mergePages([{ ...page('a', 'L', null, 0, '', 300), rev: 2 }], [{ ...page('a', 'R', null, 0, '', 300), rev: 2 }])
+  assert.equal(tie[0].title, 'L', 'full tie: this device wins')
+  const deletedLater = mergePages([page('a', 'A', null, 0, '', 100)], deletePage([page('a', 'A', null, 0, '', 100)], 'a', 500))
+  assert.equal(deletedLater[0].deleted, 500, 'a newer delete wins over an older copy')
+  assert.deepEqual(mergePages(local, []), local)
+  assert.deepEqual(mergePages([], remote).map(p => p.id), ['a', 'c'])
+})
+
+test('a page with nothing in it is blank, and any title, text, ink, tag or table makes it not blank', () => {
+  const empty = page('a', '')
+  assert.equal(isBlankPage(empty), true)
+  assert.equal(isBlankPage({ ...empty, title: '  ' }), true, 'spaces are nothing')
+  assert.equal(isBlankPage({ ...empty, blocks: [newBlock('text', '', 'x'), newBlock('text', '  ', 'y')] }), true)
+  assert.equal(isBlankPage({ ...empty, title: 'T' }), false)
+  assert.equal(isBlankPage({ ...empty, blocks: [newBlock('text', 'hi', 'x')] }), false)
+  assert.equal(isBlankPage({ ...empty, blocks: [newBlock('divider', '', 'x')] }), false, 'a divider is content')
+  assert.equal(isBlankPage({ ...empty, blocks: [newBlock('todo', '', 'x')] }), false, 'an empty to-do box is still a choice made')
+  assert.equal(isBlankPage({ ...empty, tags: ['t'] }), false)
+  assert.equal(isBlankPage({ ...empty, strokes: [{ id: 's', color: '#000', width: 4, tool: 'pen', points: [{ x: 1, y: 1 }] }] }), false)
+  assert.equal(isBlankPage({ ...empty, database: { columns: [], filters: [], sort: null } }), false)
+})

@@ -1,0 +1,209 @@
+# Gesture control, step 2: the camera loop.
+# Roadmap item 9. Two parts:
+#  1. makeFrameLoop: the loop itself. It takes a "detect" function, runs it at most FPS times a
+#     second, feeds each result through the gesture rules (gestures.vey) and reports every frame.
+#     It knows nothing about cameras, so tests drive it with a fake clock and fake hands.
+#  2. startHandTracking: the browser glue. It asks for the camera, loads the MediaPipe hand model
+#     from this app's own files (nothing is downloaded at run time), and starts the loop.
+# Privacy: frames are analysed on this device and thrown away. Nothing is recorded or sent anywhere.
+import { START, stepGesture, type Aim, type GestureFrame, type Point } from './gestures'
+import { makeRecorder, type Diagnostics } from './handDiagnostics'
+
+# Hand detection is the heavy part, so cap it. 30 a second is plenty for a cursor.
+export const FPS = 30
+# If detection throws this many times in a row, stop instead of looping on a broken camera.
+export const MAX_ERRORS = 5
+# A turn may come up to this share of a gap early (screen timing wobbles a little).
+const EARLY = 0.25
+
+# detect: look at the current picture and return the 21 hand points, or null if no hand is seen.
+# onFrame: called for every analysed frame. onStop: called once if the loop gives up (too many errors).
+# schedule: ask for the next browser frame (returns a handle for cancel).
+# Optional, for the diagnostics. clock: a millisecond timer (performance.now in a browser).
+# fresh: asked right after detect(); false means the camera had no new picture, so detect() repeated the last answer.
+# aim: which point steers the ring, asked on every frame so it can be switched while running ('tip' is the default).
+export interface LoopOptions {
+  detect: (now: number) => Point[] | null
+  onFrame: (frame: GestureFrame) => void
+  onStop?: (reason: string) => void
+  schedule: (run: (now: number) => void) => number
+  cancel: (handle: number) => void
+  fps?: number
+  aim?: () => Aim
+  clock?: () => number
+  fresh?: () => boolean
+}
+
+export interface Loop { start: () => void; stop: () => void; running: () => boolean; stats: () => Diagnostics }
+
+export fn makeFrameLoop(options: LoopOptions): Loop {
+  const minGap = 1000 / (options.fps ?? FPS)
+  const recorder = makeRecorder(minGap)
+  const clock = options.clock ?? (() => 0)
+  let state = START
+  let handle: number | null = null
+  let lastNow = 0
+  # `due` is when the next analysed frame is wanted. Moving it by exactly one gap each time (instead of
+  # restarting the count from "now") keeps the average at the cap. The old "now - last >= gap" test
+  # skipped every other turn on a 60 Hz or 30 Hz screen, because 33.3 ms is a hair under 1000/30.
+  let due = -Infinity
+  let errors = 0
+  let on = false
+
+  const tick = (now: number) => {
+    if not on { return }
+    lastNow = now
+    if now >= due - minGap * EARLY {
+      due = now - due > minGap ? now + minGap : due + minGap
+      try {
+        const began = clock()
+        const hand = options.detect(now)
+        if not on { return }
+        const took = clock() - began
+        recorder.record({ now, detectMs: took, fresh: options.fresh ? options.fresh() : true })
+        errors = 0
+        const result = stepGesture(state, hand, now, options.aim?.() ?? 'tip')
+        state = result.state
+        options.onFrame(result)
+      } catch {
+        errors += 1
+        if errors >= MAX_ERRORS {
+          on = false
+          handle = null
+          options.onStop?.('Hand tracking stopped after repeated errors.')
+          return
+        }
+      }
+    }
+    if on { handle = options.schedule(tick) }
+  }
+
+  return {
+    start() {
+      if on { return }
+      on = true
+      state = START
+      due = -Infinity
+      errors = 0
+      recorder.reset()
+      handle = options.schedule(tick)
+    },
+    stop() {
+      on = false
+      if handle != null { options.cancel(handle); handle = null }
+    },
+    running: () => on,
+    stats: () => recorder.snapshot(lastNow),
+  }
+}
+
+# ---------- browser glue (not run by the tests: it needs a real camera) ----------
+
+# stats: live diagnostics. delegate: 'GPU' or 'CPU'. camera: the size the camera really gave, e.g. '320x240'.
+export interface Tracking { stop: () => void; stats: () => Diagnostics; delegate: string; camera: string }
+
+# Turns the camera on, loads the hand model, and reports every frame.
+# `video` is a <video> element the caller owns. Throws a plain-words Error if the camera
+# is refused, missing, or the model file is not there. Call stop() to turn everything off:
+# it stops the camera tracks, so the camera light goes out.
+# onHand (optional) gets each new camera frame's raw hand points, for recognizers that don't use the cursor.
+export async fn startHandTracking(video: HTMLVideoElement, onFrame: (frame: GestureFrame) => void, onStop?: (reason: string) => void, aim?: () => Aim, onHand?: (hand: Point[] | null, now: number) => void, signal?: AbortSignal): Promise<Tracking> {
+  signal?.throwIfAborted()
+  const devices = navigator.mediaDevices
+  if not devices?.getUserMedia { throw new Error('This device has no camera access.') }
+  const base = import.meta.env.BASE_URL
+  const { FilesetResolver, HandLandmarker } = await import('@mediapipe/tasks-vision')
+  const vision = await FilesetResolver.forVisionTasks(base + 'mediapipe/wasm')
+  signal?.throwIfAborted()
+  let landmarker: Awaited<ReturnType<typeof HandLandmarker.createFromOptions>>
+  let delegate = 'GPU'
+  const options = { runningMode: 'VIDEO' as const, numHands: 1, minHandDetectionConfidence: 0.6, minTrackingConfidence: 0.6 }
+  try {
+    # The graphics chip is much faster than the CPU for this. If it is not available, fall back.
+    try {
+      landmarker = await HandLandmarker.createFromOptions(vision, { ...options, baseOptions: { modelAssetPath: base + 'models/hand_landmarker.task', delegate: 'GPU' } })
+    } catch {
+      signal?.throwIfAborted()
+      delegate = 'CPU'
+      landmarker = await HandLandmarker.createFromOptions(vision, { ...options, baseOptions: { modelAssetPath: base + 'models/hand_landmarker.task', delegate: 'CPU' } })
+    }
+  } catch {
+    signal?.throwIfAborted()
+    throw new Error('The hand model file is missing from this build.')
+  }
+
+  let stream: MediaStream | null = null
+  let loop: Loop | null = null
+  let closed = false
+  const shutdown = () => {
+    if closed { return }
+    closed = true
+    signal?.removeEventListener('abort', shutdown)
+    loop?.stop()
+    stream?.getTracks().forEach(track => track.stop())
+    if video.srcObject == stream { video.srcObject = null }
+    landmarker.close()
+  }
+  try {
+    signal?.throwIfAborted()
+    signal?.addEventListener('abort', shutdown, { once: true })
+    try {
+      stream = await devices.getUserMedia({ video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30 }, facingMode: 'user' }, audio: false })
+    } catch {
+      signal?.throwIfAborted()
+      throw new Error('The camera was not allowed or was not found.')
+    }
+    # getUserMedia cannot be aborted. A late grant must be stopped before touching the video.
+    if signal?.aborted {
+      stream.getTracks().forEach(track => track.stop())
+      signal.throwIfAborted()
+    }
+    video.srcObject = stream
+    video.muted = true
+    video.playsInline = true
+    await video.play()
+    signal?.throwIfAborted()
+    if not stream.getVideoTracks().some(track => track.readyState == 'live') {
+      throw new Error('The camera disconnected.')
+    }
+  } catch (error) {
+    shutdown()
+    throw error
+  }
+
+  const settings = stream.getVideoTracks()[0]?.getSettings()
+  const camera = `${settings?.width ?? '?'}x${settings?.height ?? '?'}`
+  let lastTime = -1
+  let lastHand: Point[] | null = null
+  let fresh = false
+  const frameLoop = makeFrameLoop({
+    aim,
+    clock: () => performance.now(),
+    fresh: () => fresh,
+    detect: (now) => {
+      fresh = false
+      if video.readyState < 2 { return lastHand }
+      # Only look again when the camera has a new picture. Looking twice at the same one wastes time.
+      if video.currentTime == lastTime { return lastHand }
+      lastTime = video.currentTime
+      fresh = true
+      const result = landmarker.detectForVideo(video, now)
+      lastHand = result.landmarks?.[0] ?? null
+      onHand?.(lastHand, now)
+      return lastHand
+    },
+    onFrame,
+    onStop: (reason) => { shutdown(); onStop?.(reason) },
+    schedule: (run) => requestAnimationFrame(run),
+    cancel: (handle) => cancelAnimationFrame(handle),
+  })
+
+  loop = frameLoop
+  stream.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+    if closed { return }
+    shutdown()
+    onStop?.('The camera disconnected.')
+  }, { once: true }))
+  frameLoop.start()
+  return { stop: shutdown, stats: () => frameLoop.stats(), delegate, camera }
+}

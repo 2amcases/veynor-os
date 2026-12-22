@@ -1,0 +1,34 @@
+import { useNow } from '../kernel/platform'
+import { commands, system } from '../kernel/system'
+import { Icon } from './icons'
+import { ExpandView, useExpandView } from './ExpandView'
+import { useClock } from '../kernel/clock'
+
+/** A minute-aligned home clock that opens the built-in Clock app. */
+export default fn ClockWidget() {
+  const now = useNow('minute')
+  const tint = system.use(s => s.appTint)
+  const view = useExpandView(() => commands.openApp('clock'))
+  return (<><button className="clock-widget press-expand" style={{ color: tint ?? undefined }} {...view.buttonProps} aria-label="Open Clock">
+    <span className="clock-widget-heading"><Icon name="clock" size={14} />Clock <span className="clock-widget-arrow" aria-hidden="true"><Icon name="arrow-up-right" size={14} /></span></span>
+    <time dateTime={now.toISOString()} className="clock-widget-time">{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
+    <span className="clock-widget-date">{now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</span>
+  </button>{view.expanded and <ExpandView id={view.dialogId} title="Clock" onClose={view.dismiss} trigger={view.trigger}><ExpandedClock onOpen={() => {
+    view.dismiss()
+    commands.openApp('clock')
+  }} /></ExpandView>}</>)
+}
+
+# Subscribe to seconds only while the expanded clock is actually on screen.
+fn ExpandedClock({ onOpen }: { onOpen: () => void }) {
+  const now = useNow(1000)
+  const state = useClock()
+  const alarm = state.alarms.filter(item => item.enabled).sort((a, b) => a.at - b.at)[0]
+  const remaining = Math.max(0, state.deadline == null ? state.remaining : state.deadline - now.getTime())
+  return <>
+    <time className="expand-clock-time" dateTime={now.toISOString()}>{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</time>
+    <p className="expand-description">{now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</p>
+    <div className="expand-clock-details"><p><Icon name="clock" size={18} /><span>Next alarm</span><strong>{alarm ? alarm.time : 'None set'}</strong></p><p><Icon name="clock" size={18} /><span>Timer{remaining > 0 and state.deadline == null ? ' · paused' : ''}</span><strong>{remaining > 0 ? `${Math.floor(remaining / 60000)}:${String(Math.floor(remaining / 1000) % 60).padStart(2, '0')}` : 'Not running'}</strong></p></div>
+    <button className="expand-primary" onClick={onOpen}>Open Clock<Icon name="arrow-up-right" size={18} /></button>
+  </>
+}

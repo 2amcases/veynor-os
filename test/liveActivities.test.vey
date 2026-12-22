@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { selectLiveActivities } from '../src/kernel/liveActivities.vey'
+
+test('Live Activities project the running timer, nearest reminder and next enabled alarm', () => {
+  const now = new Date(2026, 9, 15, 12).getTime()
+  const activities = selectLiveActivities({
+    deadline: now + 90_000,
+    remaining: 90_000,
+    alarms: [
+      { id: 'disabled', time: '12:05', at: now + 300_000, enabled: false },
+      { id: 'alarm', time: '12:10', at: now + 600_000, enabled: true },
+    ],
+    reminders: [
+      { id: 'later', title: 'Later', at: now + 300_000, repeat: 'none', done: false, created: now, notified: null },
+      { id: 'soon', title: 'Stretch', at: now + 60_000, repeat: 'none', done: false, created: now, notified: null },
+      { id: 'done', title: 'Finished', at: now + 10_000, repeat: 'none', done: true, created: now, notified: null },
+    ],
+  }, now)
+  assert.deepEqual(activities.map(activity => activity.kind), ['timer', 'reminder', 'alarm'])
+  assert.equal(activities[1].kind == 'reminder' ? activities[1].reminderId : '', 'soon')
+  assert.equal(activities[2].kind == 'alarm' ? activities[2].alarmId : '', 'alarm')
+})
+
+test('paused timers remain visible; completed or untimed reminders do not', () => {
+  const activities = selectLiveActivities({
+    deadline: null,
+    remaining: 25_000,
+    alarms: [],
+    reminders: [
+      { id: 'done', title: 'Done', at: Date.now() + 30_000, repeat: 'none', done: true, created: Date.now(), notified: null },
+      { id: 'someday', title: 'Someday', at: null, repeat: 'none', done: false, created: Date.now(), notified: null },
+    ],
+  })
+  assert.deepEqual(activities.map(activity => activity.kind), ['timer'])
+  assert.equal(activities[0].kind == 'timer' ? activities[0].detail : '', 'Paused')
+})

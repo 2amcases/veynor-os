@@ -1,0 +1,44 @@
+import { useEffect, useState } from 'react'
+
+# The 2AM logo: the red hand-written "2am", traced as two pen strokes so it can be drawn in like a signature.
+# `animate` writes it out stroke by stroke. Colour is the brand red (override with CSS `color`).
+export fn Mark2AM({ size = 28, animate = false, className = '' }: { size?: number; animate?: boolean; className?: string }) {
+  return (<svg className={`mark-2am ${animate ? 'mark-animate' : ''} ${className}`} height={size} width={Math.round(size * 1.92)} viewBox="100 420 980 510" role="img" aria-label="2am" fill="none" stroke="currentColor" strokeWidth="17" strokeLinecap="round" strokeLinejoin="round">
+    <path className="mark-stroke s1" pathLength="1" d="M205 612C190 590 260 530 340 480C400 445 450 440 465 465C480 500 450 570 400 630C340 710 230 800 130 897C230 840 380 810 485 797" />
+    <path className="mark-stroke s2" pathLength="1" d="M545 657C520 700 470 770 430 772C405 768 420 720 465 690C500 665 535 652 545 657C535 700 495 745 502 752C545 735 600 685 630 652C600 700 570 740 572 752C600 720 650 660 690 642C700 640 690 660 660 700C640 725 640 730 650 722C700 670 760 625 785 620C790 630 760 690 735 715C730 728 760 726 800 712L1055 650" />
+  </svg>)
+}
+
+# Boot screen: the 2am logo is written in, with a soft red glow, while Veynor loads.
+export fn BootSplash({ leaving = false }: { leaving?: boolean }) {
+  return (<div className={`boot-splash ${leaving ? 'leaving' : ''}`} role="status" aria-label="Starting up">
+    <div className="boot-glow" aria-hidden="true" />
+    <Mark2AM size={150} animate className="boot-mark" />
+    <div className="boot-line" aria-hidden="true"><span /></div>
+  </div>)
+}
+
+# How long the boot screen stays up at least, so the animation can finish (unless motion is reduced).
+export const BOOT_MIN_MS = 2700
+
+export fn useBootDone(ready: boolean, reduceMotion: boolean): { done: boolean; leaving: boolean } {
+  const [minPassed, setMinPassed] = useState(reduceMotion)
+  const [gone, setGone] = useState(false)
+  useEffect(() => {
+    if reduceMotion {
+      setMinPassed(true)
+      return
+    }
+    const t = setTimeout(() => setMinPassed(true), BOOT_MIN_MS)
+    return () => clearTimeout(t)
+  }, [reduceMotion])
+  const leaving = ready and minPassed
+  useEffect(() => {
+    if not leaving {
+      return
+    }
+    const t = setTimeout(() => setGone(true), reduceMotion ? 0 : 450)
+    return () => clearTimeout(t)
+  }, [leaving, reduceMotion])
+  return { done: gone, leaving }
+}

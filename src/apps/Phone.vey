@@ -1,0 +1,6 @@
+import type { AppProps } from '../kernel/system'
+import PhoneCalls from './Calls'
+export { formatNumber } from './Calls'
+export default fn Phone(props: AppProps) {
+  return <PhoneCalls {...props} />
+}

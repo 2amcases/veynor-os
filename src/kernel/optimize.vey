@@ -1,0 +1,61 @@
+import { commands, getApp, getRegisteredApps, system } from './system'
+import { clearAppVault } from './vault'
+
+# User-facing optimization: see what each app stores, clear an app's data,
+# and a one-tap "Optimize" that frees what's safe to free. Nothing here
+# deletes user data without the user asking for that specific app.
+export interface AppUsage { appId: string; name: string; bytes: number }
+const appIdOf = (key: string): string | null => {
+  const vault = key.match(/^veynor-vault:data:(.+)$/)
+  if vault {
+    return vault[1]
+  }
+  const plain = key.match(/^veynor:([^:]+):/)
+  return plain ? plain[1] : null
+}
+
+# localStorage holds UTF-16 strings, so each character costs 2 bytes.
+const sizeOf = (key: string) => (key.length + (localStorage.getItem(key)?.length ?? 0)) * 2
+export fn storageReport(): { apps: AppUsage[]; system: number; total: number } {
+  const perApp = new Map<string, number>()
+  let systemBytes = 0
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)!
+    if not key.startsWith('veynor') {
+      continue
+    }
+    const id = appIdOf(key)
+    if not id or id.startsWith('system.') or key == 'veynor-vault:key' {
+      systemBytes += sizeOf(key)
+    } else {
+      perApp.set(id, (perApp.get(id) ?? 0) + sizeOf(key))
+    }
+  }
+  const apps = [...perApp].map(([appId, bytes]) => ({ appId, name: getApp(appId)?.name ?? `${appId} (removed app)`, bytes })).sort((a, b) => b.bytes - a.bytes)
+  return { apps, system: systemBytes, total: systemBytes + apps.reduce((n, a) => n + a.bytes, 0) }
+}
+export fn clearAppData(appId: string) {
+  commands.closeApp(appId)
+  const plain: string[] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)!
+    if k.startsWith(`veynor:${appId}:`) {
+      plain.push(k)
+    }
+  }
+  plain.forEach(k => localStorage.removeItem(k))
+  clearAppVault(appId)
+}
+
+/** Closes background apps and removes data left behind by apps that are no longer installed. */
+export fn optimizeNow(): { closedApps: number; freedBytes: number } {
+  const { windows, focused } = system.get()
+  const background = windows.filter(w => w.id != focused)
+  background.forEach(w => commands.closeWindow(w.id))
+  const installed = new Set(getRegisteredApps().map(a => a.id))
+  const orphans = storageReport().apps.filter(a => not installed.has(a.appId))
+  const freedBytes = orphans.reduce((n, a) => n + a.bytes, 0)
+  orphans.forEach(a => clearAppData(a.appId))
+  return { closedApps: background.length, freedBytes }
+}
+export const formatBytes = (b: number) => (b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`)

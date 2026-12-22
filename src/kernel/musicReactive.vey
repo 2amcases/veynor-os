@@ -1,0 +1,97 @@
+import { createStore } from './store'
+import { system } from './system'
+
+export interface AudioBands { bass: number; mids: number; highs: number }
+interface ReactiveState { listening: boolean; starting: boolean; message: string; bands: AudioBands }
+const SILENT: AudioBands = { bass: 0, mids: 0, highs: 0 }
+export const musicReactive = createStore<ReactiveState>({ listening: false, starting: false, message: 'Off. Listening uses the microphone only while enabled.', bands: SILENT })
+let stream: MediaStream | null = null
+let context: AudioContext | null = null
+let frame: ReturnType<typeof setTimeout> | undefined
+let analyser: AnalyserNode | null = null
+let generation = 0
+
+export fn spectrumBands(values: Uint8Array): AudioBands {
+  const average = (start: number, end: number) => {
+    if start >= end { return 0 }
+    let sum = 0
+    for index in start..end - 1 { sum += values[index] ?? 0 }
+    return Math.max(0, Math.min(1, sum / ((end - start) * 255)))
+  }
+  return { bass: average(0, Math.min(8, values.length)), mids: average(8, Math.min(36, values.length)), highs: average(36, values.length) }
+}
+
+export fn stopMusicReactive(message = 'Stopped listening. No audio was recorded or saved.') {
+  generation += 1
+  clearTimeout(frame)
+  frame = undefined
+  analyser?.disconnect()
+  analyser = null
+  stream?.getTracks().forEach(track => track.stop())
+  stream = null
+  if context and context.state != 'closed' { void context.close().catch(() => {}) }
+  context = null
+  musicReactive.set({ listening: false, starting: false, message, bands: SILENT })
+}
+
+export async fn startMusicReactive(): Promise<string> {
+  if musicReactive.get().listening { return 'Already listening to nearby sound.' }
+  if not navigator.mediaDevices?.getUserMedia or typeof AudioContext == 'undefined' {
+    const message = 'This browser does not support microphone-based music reactivity.'
+    musicReactive.set({ message })
+    return message
+  }
+  const request = ++generation
+  musicReactive.set({ starting: true, message: 'Waiting for microphone permission…' })
+  try {
+    const nextStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
+    if request != generation or document.hidden or system.get().locked {
+      nextStream.getTracks().forEach(track => track.stop())
+      return 'Listening was stopped before it started.'
+    }
+    stream = nextStream
+    context = new AudioContext()
+    await context.resume()
+    if request != generation or document.hidden or system.get().locked {
+      stopMusicReactive('Paused before listening started.')
+      return musicReactive.get().message
+    }
+    analyser = context.createAnalyser()
+    analyser.fftSize = 256
+    analyser.smoothingTimeConstant = 0.78
+    const source = context.createMediaStreamSource(stream)
+    const silent = context.createGain()
+    silent.gain.value = 0
+    source.connect(analyser)
+    analyser.connect(silent).connect(context.destination)
+    const values = new Uint8Array(analyser.frequencyBinCount)
+    let smoothed = SILENT
+    musicReactive.set({ listening: true, starting: false, message: 'Listening nearby. Audio stays on this device and is never recorded or uploaded.' })
+    const sample = () => {
+      if not analyser { return }
+      analyser.getByteFrequencyData(values)
+      const next = spectrumBands(values)
+      smoothed = { bass: smoothed.bass * 0.62 + next.bass * 0.38, mids: smoothed.mids * 0.62 + next.mids * 0.38, highs: smoothed.highs * 0.62 + next.highs * 0.38 }
+      musicReactive.set({ bands: smoothed })
+      frame = setTimeout(sample, 90)
+    }
+    sample()
+    return musicReactive.get().message
+  } catch (error) {
+    stopMusicReactive((error as Error).name == 'NotAllowedError' ? 'Microphone access was denied. Allow it in your browser settings to use this effect.' : `Could not start listening: ${(error as Error).message or 'microphone unavailable'}.`)
+    return musicReactive.get().message
+  }
+}
+
+# Stop capture whenever the visualizer cannot safely remain active.
+system.subscribe(() => {
+  const state = system.get()
+  if (state.locked or state.eink or state.perf.reduceMotion or state.perf.lowPower) and (musicReactive.get().listening or musicReactive.get().starting) {
+    stopMusicReactive(state.locked ? 'Paused because Veynor is locked.' : 'Paused by your display or battery settings.')
+  }
+})
+if typeof document != 'undefined' {
+  document.addEventListener('visibilitychange', () => {
+    if document.hidden and (musicReactive.get().listening or musicReactive.get().starting) { stopMusicReactive('Paused while Veynor is in the background.') }
+  })
+}

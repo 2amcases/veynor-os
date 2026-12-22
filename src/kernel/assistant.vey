@@ -1,0 +1,210 @@
+import { storageFor } from './storage'
+import { secureStorageFor, vaultOpen } from './vault'
+import { createStore } from './store'
+import { getApps, system } from './system'
+import { device } from './device'
+import { isNightChatEndpoint, LEGACY_NIGHT_CHAT_ENDPOINT, NIGHT_ASSISTANT_PROMPT, NIGHT_CHAT_ENDPOINT } from './nightBackend'
+import { nightFetch, nightSignedIn } from './nightCloud'
+import { DEFAULT_LOCAL_MODEL, isLocalModel } from './localLlm'
+
+# #76 Assistant. The offline brain (assistantBrain.vey) handles local commands
+# first. Other answers use Night Inc's existing JSON chat API by default;
+# a custom server can stream replies. No model key lives in the browser.
+# The model can act on the OS by putting a line
+# starting with "/run " in its reply; the client executes it through the same
+# offline brain, so the model can never do more than a typed command could.
+export interface AssistantConfig { online: boolean; endpoint: string; voice: boolean; local: boolean; localModel: string }
+const prefs = storageFor('system.prefs')
+const secrets = secureStorageFor('system.assistant')
+export const DEFAULT_ENDPOINT = NIGHT_CHAT_ENDPOINT
+const read = (): AssistantConfig => {
+  const raw = prefs.get<Partial<AssistantConfig> | null>('assistant', null)
+  const c = raw and typeof raw == 'object' ? raw : {}
+  return { online: c.online == true, endpoint: typeof c.endpoint == 'string' and c.endpoint and c.endpoint != LEGACY_NIGHT_CHAT_ENDPOINT ? c.endpoint : DEFAULT_ENDPOINT, voice: c.voice == true, local: c.local == true, localModel: isLocalModel(c.localModel) ? c.localModel : DEFAULT_LOCAL_MODEL }
+}
+export const assistantConfig = createStore<AssistantConfig>(read())
+export const assistantSettings = {
+  set(patch: Partial<AssistantConfig>) {
+    if patch.localModel != undefined and not isLocalModel(patch.localModel) {
+      return false
+    }
+    const next = { ...assistantConfig.get(), ...patch }
+    if patch.endpoint != undefined {
+      try {
+        next.endpoint = new URL(patch.endpoint.trim()).toString()
+      } catch {
+        return false
+      }
+    }
+    prefs.set('assistant', next)
+    assistantConfig.set(next)
+    return true
+  },
+  setToken(token: string) {
+    if not vaultOpen() {
+      return false
+    }
+    secrets.set('token', token.trim())
+    return true
+  },
+  hasToken: () => vaultOpen() and !!secrets.get<string>('token', ''),
+}
+export interface ChatTurn { role: 'user' | 'assistant'; text: string }
+
+/** Splits a reply into the text to show and the "/run" commands to execute. */
+export fn extractCommands(reply: string): { text: string; commands: string[] } {
+  const commands: string[] = []
+  const text = reply.split('\n').filter(line => {
+    const m = line.match(/^\s*\/run\s+(.+?)\s*$/i)
+    if m {
+      commands.push(m[1])
+      return false
+    }
+    return true
+  }).join('\n').trim()
+  return { text, commands }
+}
+
+/** Turns raw stream chunks into text. Accepts server-sent events (data: {"t": "..."} or data: "...") and plain text. */
+export fn createStreamParser(onText: (text: string) => void) {
+  let buffer = ''
+  let mode: 'unknown' | 'sse' | 'text' = 'unknown'
+  const handleLine = (line: string) => {
+    if not line.startsWith('data:') {
+      return
+    }
+    const payload = line.slice(5).trim()
+    if not payload or payload == '[DONE]' {
+      return
+    }
+    try {
+      const parsed: unknown = JSON.parse(payload)
+      if typeof parsed == 'string' {
+        onText(parsed)
+      } elif parsed and typeof parsed == 'object' {
+        const o = parsed as { t?: unknown; text?: unknown; delta?: { text?: unknown }; error?: unknown }
+        const text = typeof o.t == 'string' ? o.t : typeof o.text == 'string' ? o.text : typeof o.delta?.text == 'string' ? o.delta.text : null
+        if text {
+          onText(text)
+        } elif typeof o.error == 'string' {
+          throw new Error(o.error)
+        }
+      }
+    } catch (err) {
+      if err instanceof Error and err.message and not (err instanceof SyntaxError) {
+        throw err
+      }
+      onText(payload)
+    }
+  }
+  return {
+    push(chunk: string) {
+      if mode == 'unknown' {
+        mode = /^\s*(data:|event:|:)/.test(buffer + chunk) ? 'sse' : 'text'
+      }
+      if mode == 'text' {
+        onText(chunk)
+        return
+      }
+      buffer += chunk
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      lines.forEach(handleLine)
+    },
+    end() {
+      if mode == 'sse' and buffer {
+        handleLine(buffer)
+      }
+      buffer = ''
+    },
+  }
+}
+
+/** Facts the model may use: time, device, what's open, which apps exist. Never any app content. */
+export fn contextFor(now = new Date()): string {
+  const s = system.get()
+  const open = s.windows.map(w => getApps().find(a => a.id == w.appId)?.name).filter(Boolean)
+  return [`Time: ${now.toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' })}`, `Device: ${device.get().name}`, `Open apps: ${open.length ? open.join(', ') : 'none'}`, `Installed apps: ${getApps().map(a => a.name).join(', ')}`].join('\n')
+}
+let warmed = 0
+/** Opens the connection early so the first online answer doesn't pay for TLS and DNS. */
+export fn warmOnline() {
+  const c = assistantConfig.get()
+  if not c.online or Date.now() - warmed < 60_000 or not navigator.onLine {
+    return
+  }
+  warmed = Date.now()
+  fetch(c.endpoint, { method: 'HEAD', mode: 'cors', cache: 'no-store' }).catch(() => {
+
+  })
+}
+export interface AskOptions { signal: AbortSignal; onToken(text: string): void }
+
+/** Streams an online answer. Resolves with the full reply text. Throws on failure. */
+export async fn askOnline(history: ChatTurn[], options: AskOptions): Promise<string> {
+  const c = assistantConfig.get()
+  if not c.online {
+    throw new Error('Online answers are off. Turn them on in Settings → Assistant.')
+  }
+  if not navigator.onLine {
+    throw new Error('Offline right now.')
+  }
+  const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'text/event-stream, text/plain' }
+  const night = isNightChatEndpoint(c.endpoint)
+  if night {
+    headers.accept = 'application/json'
+  }
+  const token = vaultOpen() ? secrets.get<string>('token', '') : ''
+  # Night Inc's public browser chat route uses its existing IP and daily
+  # budget limits. A token saved for a custom server must never go there.
+  if token and not night {
+    headers.authorization = `Bearer ${token}`
+  }
+  const request: RequestInit = {
+    method: 'POST',
+    headers,
+    signal: options.signal,
+    cache: 'no-store',
+    body: JSON.stringify({ messages: history.slice(-12).map(t => ({ role: t.role, content: t.text.slice(0, 2000) })), ...(night ? { system: `${NIGHT_ASSISTANT_PROMPT}\n\nDevice facts:\n${contextFor()}` } : { context: contextFor() }) }),
+  }
+  const res = night and nightSignedIn() ? await nightFetch('/api/veynor/premium/chat', request) : await fetch(c.endpoint, request)
+  if not res.ok {
+    if night {
+      const body = await res.json().catch(() => ({})) as { error?: unknown }
+      if typeof body.error == 'string' {
+        throw new Error(body.error.slice(0, 300))
+      }
+    }
+    throw new Error(res.status == 401 ? 'The assistant server rejected the token.' : `The assistant server answered ${res.status}.`)
+  }
+  if night {
+    const body = await res.json() as { reply?: unknown }
+    options.signal.throwIfAborted()
+    if typeof body.reply != 'string' or not body.reply.trim() {
+      throw new Error('The Night Inc backend sent no reply.')
+    }
+    options.onToken(body.reply)
+    return body.reply
+  }
+  if not res.body {
+    throw new Error('The assistant server sent no reply.')
+  }
+  let full = ''
+  const parser = createStreamParser(text => {
+    options.signal.throwIfAborted()
+    full += text
+    options.onToken(text)
+  })
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  for (; ; ) {
+    const { value, done } = await reader.read()
+    if done {
+      break
+    }
+    parser.push(decoder.decode(value, { stream: true }))
+  }
+  parser.push(decoder.decode())
+  parser.end()
+  return full
+}

@@ -1,0 +1,195 @@
+import { MusicGlow } from '../shell/ReactiveWallpaper'
+import { useRef, useState, type ReactNode } from 'react'
+import { filesStore, importFiles } from '../kernel/files'
+import { library, libraryControls, musicControls, musicTracks, queue, type MusicTrack } from '../kernel/music'
+import { artHue, playlistSongs, searchSongs, sortSongs, upNext, type SortMode } from '../kernel/musicLogic'
+import { formatTime, media, player } from '../kernel/media'
+import type { AppProps } from '../kernel/system'
+import { AppPage } from './ui'
+import { Icon } from '../shell/icons'
+
+type Tab = 'songs' | 'playlists' | 'queue'
+
+fn Cover({ song, size = 44 }: { song: { key: string }; size?: number }) {
+  const h = artHue(song.key)
+  return (<span className="song-art" style={{ width: size, height: size, background: `linear-gradient(145deg, hsl(${h} 70% 56%), hsl(${(h + 55) % 360} 70% 36%))` }} aria-hidden="true"><Icon name="music" size={Math.round(size * 0.45)} weight={1.8} /></span>)
+}
+
+# Your own songs: pick audio files, search, build playlists, queue songs up, shuffle and repeat. Songs come from files
+# you pick on this device (nothing is uploaded and there is no streaming). Playlists, favorites, shuffle and repeat are
+# remembered by song name and size, so they come back when you pick the same files again.
+export default fn Music({ target }: AppProps) {
+  const files = filesStore.use(state => state.files)
+  const lib = library.use(s => s)
+  const q = queue.use(s => s.queue)
+  const current = player.use(state => state.track)
+  const playing = player.use(state => state.playing)
+  const picker = useRef<HTMLInputElement>(null)
+  const [tab, setTab] = useState<Tab>('songs')
+  const [query, setQuery] = useState('')
+  const [sort, setSort] = useState<SortMode>('title')
+  const [openList, setOpenList] = useState<string | null>(null)
+  const [menu, setMenu] = useState<MusicTrack | null>(null)
+  const [full, setFull] = useState(false)
+  const [newName, setNewName] = useState('')
+  const tracks = musicTracks(files)
+  const byId = new Map(tracks.map(t => [t.id, t]))
+  const shown = sortSongs(searchSongs(tracks, query), sort)
+  const playlist = lib.playlists.find(p => p.id == openList) ?? null
+  const inPlaylist = playlist ? playlistSongs(playlist, tracks) : []
+  const nowPlaying = current?.appId == 'music' ? byId.get(current.id) ?? null : null
+  const play = (list: MusicTrack[], song: MusicTrack) => song.id == current?.id ? media.toggle() : musicControls.playFrom(list.map(t => t.id), song.id)
+  const row = (song: MusicTrack, list: MusicTrack[]) => (<div className="song-row" key={song.id} data-search-id={song.fileId} tabIndex={-1}>
+    <button className="song-main" onClick={() => play(list, song)} aria-label={`${song.id == current?.id and playing ? 'Pause' : 'Play'} ${song.title}`}>
+      <Cover song={song} />
+      <span className="song-copy"><strong className={song.id == current?.id ? 'on' : ''}>{song.title}</strong><span className="muted small">{song.artist ?? 'On this device'}</span></span>
+    </button>
+    <button className="song-icon" aria-label={lib.favorites.includes(song.key) ? `Remove ${song.title} from favorites` : `Favorite ${song.title}`} aria-pressed={lib.favorites.includes(song.key)} onClick={() => libraryControls.toggleFavorite(song.key)}><Icon name={lib.favorites.includes(song.key) ? 'heart-fill' : 'heart'} size={19} /></button>
+    <button className="song-icon" aria-label={`More for ${song.title}`} onClick={() => setMenu(song)}><Icon name="more" size={20} weight={2.5} /></button>
+  </div>)
+  const playAll = (list: MusicTrack[], shuffle: boolean) => {
+    if list.length {
+      libraryControls.setShuffle(shuffle)
+      musicControls.playFrom(list.map(t => t.id), shuffle ? list[Math.floor(Math.random() * list.length)].id : list[0].id)
+    }
+  }
+  const empty = tracks.length == 0
+  let body: ReactNode = null
+  if empty {
+    body = (<div className="finder-empty"><span aria-hidden="true"><Icon name="music" size={44} weight={1.4} /></span><strong>Your listening library</strong><p>Add songs from this device. They stay on your device: nothing is uploaded.</p><div className="finder-empty-actions"><button className="btn" onClick={() => picker.current?.click()}>Add music</button></div></div>)
+  } else if tab == 'songs' {
+    body = (<>
+      <div className="music-tools">
+        <input className="field" type="search" aria-label="Search music" placeholder="Search songs and artists" value={query} onChange={event => setQuery(event.target.value)} />
+        <select className="field music-sort" aria-label="Sort songs" value={sort} onChange={event => setSort(event.target.value as SortMode)}><option value="title">Title</option><option value="artist">Artist</option><option value="recent">Recently added</option></select>
+      </div>
+      <div className="music-play-row"><button className="btn" onClick={() => playAll(shown, false)} disabled={!shown.length}><Icon name="play" size={16} /> Play</button><button className="btn ghost" onClick={() => playAll(shown, true)} disabled={!shown.length}><Icon name="shuffle" size={16} /> Shuffle</button></div>
+      {shown.length > 0 ? <div className="song-list">{shown.map(song => row(song, shown))}</div> : <p className="muted small music-note">No matching songs.</p>}
+    </>)
+  } else if tab == 'playlists' and playlist {
+    body = (<>
+      <div className="music-head"><button className="music-back" onClick={() => setOpenList(null)}><Icon name="back" size={18} weight={2.2} /> Playlists</button></div>
+      <input className="field music-title-field" aria-label="Playlist name" defaultValue={playlist.name} key={playlist.id + playlist.name} maxLength={40} onBlur={event => libraryControls.renamePlaylist(playlist.id, event.target.value)} />
+      <div className="music-play-row"><button className="btn" onClick={() => playAll(inPlaylist, false)} disabled={!inPlaylist.length}><Icon name="play" size={16} /> Play</button><button className="btn ghost" onClick={() => playAll(inPlaylist, true)} disabled={!inPlaylist.length}><Icon name="shuffle" size={16} /> Shuffle</button><button className="btn danger" onClick={() => {
+        libraryControls.deletePlaylist(playlist.id)
+        setOpenList(null)
+      }}>Delete</button></div>
+      {playlist.keys.length > inPlaylist.length and <p className="muted small music-note">{playlist.keys.length - inPlaylist.length} song{playlist.keys.length - inPlaylist.length == 1 ? '' : 's'} in this playlist {playlist.keys.length - inPlaylist.length == 1 ? 'is' : 'are'} not loaded. Add those files again and they come back.</p>}
+      {inPlaylist.length > 0 ? <div className="song-list">{inPlaylist.map((song, i) => <div className="song-reorder" key={song.id}>{row(song, inPlaylist)}<span className="song-move">
+        <button aria-label={`Move ${song.title} up`} disabled={i == 0} onClick={() => libraryControls.moveInPlaylist(playlist.id, song.key, -1)}><Icon name="chevron" size={15} className="flip-up" /></button>
+        <button aria-label={`Move ${song.title} down`} disabled={i == inPlaylist.length - 1} onClick={() => libraryControls.moveInPlaylist(playlist.id, song.key, 1)}><Icon name="chevron" size={15} className="flip-down" /></button>
+      </span></div>)}</div> : <p className="muted small music-note">This playlist has no songs yet. Use the ⋯ menu on a song to add it.</p>}
+    </>)
+  } else if tab == 'playlists' {
+    body = (<>
+      <form className="music-new" onSubmit={event => {
+        event.preventDefault()
+        const id = libraryControls.createPlaylist(newName)
+        if id {
+          setNewName('')
+          setOpenList(id)
+        }
+      }}><input className="field" aria-label="New playlist name" placeholder="New playlist" maxLength={40} value={newName} onChange={event => setNewName(event.target.value)} /><button className="btn" type="submit" disabled={!newName.trim()}>Create</button></form>
+      {lib.favorites.length > 0 and <div className="song-list music-fav"><button className="song-main" onClick={() => {
+        const favs = tracks.filter(t => lib.favorites.includes(t.key))
+        if favs.length {
+          playAll(favs, false)
+        }
+      }}><span className="song-art fav-art" aria-hidden="true"><Icon name="heart-fill" size={20} /></span><span className="song-copy"><strong>Favorites</strong><span className="muted small">{tracks.filter(t => lib.favorites.includes(t.key)).length} songs loaded</span></span></button></div>}
+      {lib.playlists.length > 0 ? <div className="song-list">{lib.playlists.map(p => <button className="song-main list-link" key={p.id} onClick={() => setOpenList(p.id)}><span className="song-art" style={{ background: `linear-gradient(145deg, hsl(${artHue(p.id)} 60% 50%), hsl(${(artHue(p.id) + 60) % 360} 60% 32%))` }} aria-hidden="true"><Icon name="music" size={20} weight={1.8} /></span><span className="song-copy"><strong>{p.name}</strong><span className="muted small">{p.keys.length} song{p.keys.length == 1 ? '' : 's'}</span></span><Icon name="chevron" size={16} /></button>)}</div> : <p className="muted small music-note">No playlists yet. Name one above to start.</p>}
+    </>)
+  } else {
+    const coming = upNext(q).map(id => byId.get(id)).filter((t): t is MusicTrack => !!t)
+    body = (<>
+      {nowPlaying ? <><p className="music-label">Now playing</p><div className="song-list">{row(nowPlaying, [nowPlaying])}</div></> : null}
+      <p className="music-label">Up next</p>
+      {coming.length > 0 ? <div className="song-list">{coming.map(song => <div className="song-reorder" key={song.id}>{row(song, coming)}<span className="song-move"><button aria-label={`Remove ${song.title} from the queue`} onClick={() => musicControls.removeFromQueue(song.id)}><Icon name="close" size={15} weight={2.4} /></button></span></div>)}</div> : <p className="muted small music-note">{nowPlaying ? 'Nothing is queued after this song.' : 'Play a song and what comes next shows here.'}</p>}
+    </>)
+  }
+  return <AppPage title="Music" reveal={target} actions={<button className="btn" onClick={() => picker.current?.click()}>Add</button>}>
+    <input ref={picker} type="file" multiple hidden accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.opus" aria-label="Import music files" onChange={event => {
+      if event.target.files?.length {
+        importFiles(event.target.files, { append: true })
+      }
+      event.target.value = ''
+    }} />
+    {not empty and <div className="segmented music-tabs" role="tablist" aria-label="Music sections">{([['songs', 'Songs'], ['playlists', 'Playlists'], ['queue', 'Up Next']] as [Tab, string][]).map(([id, label]) => <button key={id} role="tab" aria-selected={tab == id} className={tab == id ? 'on' : ''} onClick={() => {
+      setTab(id)
+      setOpenList(null)
+    }}>{label}</button>)}</div>}
+    {body}
+    <p className="muted small file-note">Songs come from audio files you pick here or in Files. They stay on your device and are available until you lock or reload Veynor OS; playlists and favorites are remembered by song name and size.</p>
+    {nowPlaying and <MiniPlayer song={nowPlaying} onOpen={() => setFull(true)} />}
+    {menu and <SongMenu song={menu} inPlaylist={playlist?.id ?? null} onClose={() => setMenu(null)} />}
+    {full and nowPlaying and <FullPlayer song={nowPlaying} onClose={() => setFull(false)} />}
+  </AppPage>
+}
+
+fn MiniPlayer({ song, onOpen }: { song: MusicTrack; onOpen: () => void }) {
+  const playing = player.use(s => s.playing)
+  return (<div className="mini-player" role="group" aria-label="Now playing">
+    <button className="mini-open" onClick={onOpen} aria-label={`Open player for ${song.title}`}><Cover song={song} size={40} /><span className="song-copy"><strong>{song.title}</strong><span className="muted small">{song.artist ?? 'On this device'}</span></span></button>
+    <button className="song-icon big" aria-label={playing ? 'Pause' : 'Play'} onClick={() => media.toggle()}><Icon name={playing ? 'pause' : 'play'} size={22} /></button>
+    <button className="song-icon big" aria-label="Next song" onClick={musicControls.next}><Icon name="next" size={20} /></button>
+  </div>)
+}
+
+fn FullPlayer({ song, onClose }: { song: MusicTrack; onClose: () => void }) {
+  const playing = player.use(s => s.playing)
+  const time = player.use(s => s.time)
+  const duration = player.use(s => s.duration)
+  const error = player.use(s => s.error)
+  const lib = library.use(s => s)
+  const q = queue.use(s => s.queue)
+  const fav = lib.favorites.includes(song.key)
+  const remaining = upNext(q).length
+  return (<div className="sheet-scrim" onClick={onClose}><div className="sheet full-player" role="dialog" aria-label="Now playing" onClick={e => e.stopPropagation()}>
+    <MusicGlow scope="player" />
+    <div className="sheet-grab" aria-hidden="true" />
+    <div className="sheet-head"><span className="muted small">{remaining} up next</span><button className="sheet-done" onClick={onClose}>Done</button></div>
+    <div className="full-art"><Cover song={song} size={220} /></div>
+    <div className="full-meta"><div className="full-title"><strong>{song.title}</strong><span className="muted">{song.artist ?? 'On this device'}</span></div><button className="song-icon big" aria-label={fav ? 'Remove from favorites' : 'Favorite'} aria-pressed={fav} onClick={() => libraryControls.toggleFavorite(song.key)}><Icon name={fav ? 'heart-fill' : 'heart'} size={24} /></button></div>
+    <input className="player-seek" type="range" min={0} max={duration or 0} step={1} value={Math.min(time, duration or 0)} aria-label="Position" onChange={e => media.seek(Number(e.target.value))} />
+    <div className="row between small muted"><span>{formatTime(time)}</span><span>-{formatTime(Math.max(0, duration - time))}</span></div>
+    <div className="full-controls">
+      <button className={`song-icon big ${lib.shuffle ? 'active' : ''}`} aria-label="Shuffle" aria-pressed={lib.shuffle} onClick={() => libraryControls.setShuffle(not lib.shuffle)}><Icon name="shuffle" size={22} /></button>
+      <button className="song-icon big" aria-label="Previous song" onClick={musicControls.previous}><Icon name="prev" size={26} /></button>
+      <button className="full-play" aria-label={playing ? 'Pause' : 'Play'} onClick={() => media.toggle()}><Icon name={playing ? 'pause' : 'play'} size={30} /></button>
+      <button className="song-icon big" aria-label="Next song" onClick={musicControls.next}><Icon name="next" size={26} /></button>
+      <button className={`song-icon big ${lib.repeat != 'off' ? 'active' : ''}`} aria-label={`Repeat: ${lib.repeat}`} onClick={libraryControls.cycleRepeat}><Icon name="repeat" size={22} />{lib.repeat == 'one' and <span className="repeat-one">1</span>}</button>
+    </div>
+    {error and <p className="small pw-flag">{error}</p>}
+  </div></div>)
+}
+
+fn SongMenu({ song, inPlaylist, onClose }: { song: MusicTrack; inPlaylist: string | null; onClose: () => void }) {
+  const lib = library.use(s => s)
+  const [name, setName] = useState('')
+  const fav = lib.favorites.includes(song.key)
+  const done = (action: () => void) => () => {
+    action()
+    onClose()
+  }
+  return (<div className="sheet-scrim" onClick={onClose}><div className="sheet" role="dialog" aria-label={`Options for ${song.title}`} onClick={e => e.stopPropagation()}>
+    <div className="sheet-grab" aria-hidden="true" />
+    <div className="sheet-head"><h2>{song.title}</h2><button className="sheet-done" onClick={onClose}>Done</button></div>
+    <div className="sheet-group">
+      <button className="sheet-row" onClick={done(() => musicControls.playNext(song.id))}><span>Play next</span></button>
+      <button className="sheet-row" onClick={done(() => musicControls.addToQueue(song.id))}><span>Add to queue</span></button>
+      <button className="sheet-row" onClick={done(() => libraryControls.toggleFavorite(song.key))}><span>{fav ? 'Remove from favorites' : 'Add to favorites'}</span></button>
+      {inPlaylist and <button className="sheet-row" onClick={done(() => libraryControls.removeFromPlaylist(inPlaylist, song.key))}><span>Remove from this playlist</span></button>}
+    </div>
+    <p className="sheet-label">Add to playlist</p>
+    <div className="sheet-group">
+      {lib.playlists.map(p => <button className="sheet-row" key={p.id} onClick={done(() => libraryControls.addToPlaylist(p.id, song.key))}><span>{p.name}</span><span className="muted small">{p.keys.includes(song.key) ? 'Added' : ''}</span></button>)}
+      <form className="sheet-row music-new" onSubmit={event => {
+        event.preventDefault()
+        const id = libraryControls.createPlaylist(name)
+        if id {
+          libraryControls.addToPlaylist(id, song.key)
+          onClose()
+        }
+      }}><input className="field" aria-label="New playlist name" placeholder="New playlist" maxLength={40} value={name} onChange={event => setName(event.target.value)} /><button className="btn ghost" type="submit" disabled={!name.trim()}>Add</button></form>
+    </div>
+  </div></div>)
+}

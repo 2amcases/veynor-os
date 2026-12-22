@@ -1,0 +1,38 @@
+import { nextAlarm, type Alarm } from './clock'
+import type { Reminder } from './reminders'
+
+# Live Activity data is projected from existing clock and reminder state. The
+# browser UI can keep it current while Veynor is open; native lock-screen
+# activities need a future Android/iOS host implementation.
+export interface LiveActivityState {
+  deadline: number | null
+  remaining: number
+  alarms: Alarm[]
+  reminders: Reminder[]
+}
+
+export type LiveActivity =
+  | { kind: 'timer'; title: string; detail: string; deadline: number | null; remaining: number }
+  | { kind: 'reminder'; title: string; detail: string; reminderId: string }
+  | { kind: 'alarm'; title: string; detail: string; alarmId: string }
+
+export fn selectLiveActivities(state: LiveActivityState, now = Date.now()): LiveActivity[] {
+  const activities: LiveActivity[] = []
+  if state.deadline != null or state.remaining > 0 {
+    activities.push({ kind: 'timer', title: 'Timer', detail: state.deadline == null ? 'Paused' : 'Running', deadline: state.deadline, remaining: state.remaining })
+  }
+  const reminder = state.reminders
+    .filter(r => not r.done and r.notified == null and r.at != null and r.at > now)
+    .sort((a, b) => a.at! - b.at!)[0]
+  if reminder {
+    activities.push({ kind: 'reminder', title: reminder.title, detail: new Date(reminder.at!).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }), reminderId: reminder.id })
+  }
+  const alarm = state.alarms
+    .filter(a => a.enabled)
+    .map(a => ({ alarm: a, at: a.at > now ? a.at : nextAlarm(a.time, now) }))
+    .sort((a, b) => a.at - b.at)[0]
+  if alarm {
+    activities.push({ kind: 'alarm', title: 'Next alarm', detail: new Date(alarm.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }), alarmId: alarm.alarm.id })
+  }
+  return activities
+}

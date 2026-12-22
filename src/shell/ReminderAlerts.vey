@@ -1,0 +1,66 @@
+import { useEffect } from 'react'
+import { checkReminders, describeWhen, reminders, remindersStore } from '../kernel/reminders'
+import { playClockTone } from '../kernel/clock'
+import { commands, system } from '../kernel/system'
+import { focus, isSilenced } from '../kernel/focus'
+
+# #75 Due reminders ring inside the OS, and (opt-in) through the browser's
+# notifications when Veynor is hidden. Checked every 5 seconds while unlocked.
+export default fn ReminderAlerts() {
+  const alerts = remindersStore.use(s => s.alerts)
+  const items = remindersStore.use(s => s.items)
+  const locked = system.use(s => s.locked)
+  # Focus keeps reminders quiet: no pop-up, no sound, no browser notification. They stay due and appear when Focus ends.
+  const quiet = focus.use(s => isSilenced('reminder', Date.now(), s, 'reminders'))
+  useEffect(() => {
+    if locked {
+      return
+    }
+    const check = () => {
+      const due = checkReminders()
+      if due.length and not isSilenced('reminder', undefined, undefined, 'reminders') and document.hidden and remindersStore.get().notifyHidden and 'Notification' in window and Notification.permission == 'granted' {
+        for r in due {
+          try {
+            new Notification('Veynor reminder', { body: r.title, tag: r.id }).onclick = () => {
+              window.focus()
+              commands.openApp('reminders', { id: r.id })
+            }
+          } catch {
+          }
+        }
+      }
+    }
+    check()
+    const timer = setInterval(check, 5_000)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [locked])
+  useEffect(() => {
+    if not alerts.length or quiet {
+      return
+    }
+    playClockTone()
+    const tone = setInterval(playClockTone, 2000)
+    return () => clearInterval(tone)
+  }, [alerts, quiet])
+  const due = alerts.map(id => items.find(r => r.id == id)).filter((r): r is NonNullable<typeof r> => !!r)
+  if not due.length or locked or quiet {
+    return null
+  }
+  const first = due[0]
+  return (<div className="scrim reminder-alert" role="alertdialog" aria-modal="true" aria-labelledby="reminder-alert-title"><div className="alert">
+    <h3 id="reminder-alert-title">{first.title}</h3>
+    <p className="muted small">{describeWhen(first)}{due.length > 1 ? ` · ${due.length - 1} more due` : ''}</p>
+    <div className="alert-actions reminder-actions">
+      <button onClick={() => reminders.snooze(first.id, 10)}>10 min</button>
+      <button onClick={() => {
+        reminders.dismiss(first.id)
+        commands.openApp('reminders', { id: first.id })
+      }}>Open</button>
+      <button className="strong" autoFocus onClick={() => reminders.complete(first.id)}>Done</button>
+    </div>
+  </div></div>)
+}

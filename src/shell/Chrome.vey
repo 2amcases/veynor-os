@@ -1,0 +1,143 @@
+import { memo, Suspense } from 'react'
+import { commands, getApp, system, type AppDef } from '../kernel/system'
+import { useBattery, useNow } from '../kernel/platform'
+import { antiSpy } from '../kernel/antiSpy'
+import { ecosystem, ecosystemControls } from '../kernel/ecosystem'
+import { sheetControls } from '../kernel/homeScreen'
+import { secondScreen, stop as stopSecondScreen } from '../kernel/secondScreenLink'
+import { allowAsk, allowRun, denyAsk, denyRun, devLink, stopMirror } from '../kernel/devLink'
+import { AppGlyph, Icon } from './icons'
+import { ExpandView, useExpandView } from './ExpandView'
+import AppPreview from './AppPreview'
+export fn AppIcon({ app, size = 60, label = true, onOpen, onPreviewOpen, onToolOpen }: { app: AppDef; size?: number; label?: boolean; onOpen?: () => void; onPreviewOpen?: () => void; onToolOpen?: (id: string) => void }) {
+  const tint = system.use(s => s.appTint)
+  const open = onOpen ?? (() => commands.openApp(app.id))
+  const view = useExpandView(open)
+  return (<><button className="app-icon press-expand" {...view.buttonProps} aria-label={app.name}>
+    <span className={`icon-tile ${tint ? 'tinted-icon' : ''}`} style={{ width: size, height: size, fontSize: size * 0.45, color: tint ?? '#fff', background: tint ? 'linear-gradient(145deg, #292932, #101016)' : `linear-gradient(145deg, ${app.tint[0]}, ${app.tint[1]})` }}><AppGlyph app={app} size={Math.round(size * 0.58)} /></span>
+    {label and <span className="icon-label">{app.name}</span>}
+  </button>{view.expanded and <ExpandView id={view.dialogId} title={app.name} onClose={view.dismiss} trigger={view.trigger}><AppPreview app={app} onOpen={() => {
+    view.dismiss()
+    (onPreviewOpen ?? open)()
+  }} onTool={id => {
+    view.dismiss()
+    (onToolOpen ?? commands.openApp)(id)
+  }} /></ExpandView>}</>)
+}
+export fn BatteryGlyph() {
+  const b = useBattery()
+  if not b {
+    return <button className="battery-btn" aria-label="Open the control panel" title="Control panel" onClick={() => sheetControls.openControls()}><span className="battery"><span style={{ width: '70%' }} /></span></button>
+  }
+  return (<button className="battery-btn" title={`${Math.round(b.level * 100)}%${b.charging ? ', charging' : ''}. Open the control panel`} aria-label={`Battery ${Math.round(b.level * 100)} percent${b.charging ? ', charging' : ''}. Open the control panel`} onClick={() => sheetControls.openControls()}><span className={`battery ${b.charging ? 'charging' : ''}`}><span style={{ width: `${Math.max(8, b.level * 100)}%`, background: b.level < 0.2 and not b.charging ? '#ef4444' : b.charging ? '#30d158' : undefined }} />{b.charging and <svg className="bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 1 4 13.5h6.2L9 23l10-13.5h-6.4z" /></svg>}</span></button>)
+}
+export fn ShareDot() {
+  const sharing = secondScreen.use(s => s.state == 'sharing' and s.role == 'host')
+  return sharing ? <button className="cam-dot" style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer' }} aria-label="Your screen is shared with another Veynor device. Press to stop sharing." title="Your screen is shared with another Veynor device. Press to stop." onClick={() => stopSecondScreen()}>●</button> : null
+}
+export fn StatusBar({ onDark = true }: { onDark?: boolean }) {
+  const now = useNow('minute')
+  const spy = antiSpy.use(s => s.on)
+  const camera = devLink.use(s => s.camera)
+  const mirror = devLink.use(s => s.mirror)
+  return (<div className={`status-bar ${onDark ? '' : 'on-light'}`}>
+    <span>{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M/i, '')}</span>
+    <span className="status-right"><ShareDot />{mirror and <span className="cam-dot" role="img" aria-label="Your developer account can see this program’s screen" title="Your developer account can see this program’s screen">●</span>}{camera and <span className="cam-dot" role="img" aria-label="The camera is in use" title="The camera is in use">●</span>}{spy and <span className="spy-dot" role="img" aria-label="Anti-spy mode is on: camera and microphone blocked" title="Anti-spy mode is on"><Icon name="eyeoff" size={15} weight={2} /></span>}<span className="signal"><Icon name="signal" size={17} /></span><BatteryGlyph /></span>
+  </div>)
+}
+export fn PermissionPrompt() {
+  const prompt = system.use(s => s.prompt)
+  if not prompt {
+    return null
+  }
+  const app = getApp(prompt.appId)
+  const what: Record<string, string> = {
+    'system.control': 'control your device (open and close apps, change settings, lock the screen)',
+    camera: 'use the camera',
+    microphone: 'use the microphone',
+    location: 'use your location',
+    network: 'connect to the internet',
+    contacts: 'read your contacts',
+    phone: 'make phone calls',
+    sms: 'read and send your text messages',
+    storage: 'store data on this device',
+  }
+  return (<div className="scrim"><div className="alert">
+    <h3>Allow “{app?.name}” to {what[prompt.permission]}?</h3>
+    <p className="muted small">You can change this later in Settings → Privacy.</p>
+    <div className="alert-actions">
+      <button onClick={() => prompt.resolve(false)}>Don't Allow</button>
+      <button className="strong" onClick={() => prompt.resolve(true)}>Allow</button>
+    </div>
+  </div></div>)
+}
+
+# A developer's IDE sent a program to this device. Nothing runs until the owner says so, every time.
+export fn DevRunPrompt() {
+  const pending = devLink.use(s => s.pending)
+  const ask = devLink.use(s => s.ask)
+  if ask {
+    return (<div className="scrim"><div className="alert" role="alertdialog" aria-label="Question from your developer account">
+      <h3>{ask.kind == 'write-data' ? `Change ${ask.changes?.length ?? 0} saved value${ask.changes?.length == 1 ? '' : 's'}?` : ask.kind == 'camera-photo' ? 'Take a photo?' : ask.kind == 'mirror-screen' ? 'Share this program’s screen?' : 'Copy the program’s saved data?'}</h3>
+      <p className="muted small">{ask.kind == 'write-data' ? 'Your IDE wants to change what the developer program has saved on this device. Only these values change; nothing else on the device is touched.' : ask.kind == 'mirror-screen' ? 'Your IDE asked to watch the developer program that is running here, live. It sees only that program’s own screen, nothing else on this device. A red dot shows the whole time, you can stop any time, and it ends by itself after 10 minutes. The pictures are not kept.' : ask.kind == 'camera-photo' ? 'Your IDE asked this device’s camera for one photo. It is sent only to your developer account and is not kept.' : `Your IDE asked for the ${ask.count} value${ask.count == 1 ? '' : 's'} your program saved on this device. They are sent only to your developer account and are not kept. Nothing in the IDE can change them.`}</p>
+      {ask.kind == 'write-data' and <ul className="muted small" aria-label="Values to change">{(ask.changes ?? []).slice(0, 6).map(c => <li key={c.key}><strong>{c.key.slice(0, 30)}</strong>: {c.from == null ? 'new' : c.from.slice(0, 30)} → {c.to.slice(0, 30)}</li>)}{(ask.changes?.length ?? 0) > 6 and <li>…and {(ask.changes?.length ?? 0) - 6} more</li>}</ul>}
+      <div className="alert-actions">
+        <button onClick={() => void denyAsk()}>{ask.kind == 'write-data' ? 'Don’t change' : ask.kind == 'camera-photo' ? 'Don’t take' : ask.kind == 'mirror-screen' ? 'Don’t share' : 'Don’t copy'}</button>
+        <button className="strong" onClick={() => void allowAsk()}>{ask.kind == 'write-data' ? 'Change' : ask.kind == 'camera-photo' ? 'Take photo' : ask.kind == 'mirror-screen' ? 'Share' : 'Copy'}</button>
+      </div>
+    </div></div>)
+  }
+  if not pending {
+    return null
+  }
+  return (<div className="scrim"><div className="alert" role="alertdialog" aria-label="Run a developer program">
+    <h3>Run “{pending.name}”?</h3>
+    <p className="muted small">Your developer account sent this program from the IDE. It runs in a locked frame and still asks before it uses the camera, internet or storage. Only run programs you wrote or trust.</p>
+    <div className="alert-actions">
+      <button onClick={denyRun}>Don't run</button>
+      <button className="strong" onClick={allowRun}>Run</button>
+    </div>
+  </div></div>)
+}
+
+# While the owner is sharing the developer program's screen, this bar says so and stops it with one tap.
+export fn MirrorBar() {
+  const mirror = devLink.use(s => s.mirror)
+  if not mirror {
+    return null
+  }
+  return (<div className="handoff-banner" role="status">
+    <span className="handoff-text"><strong>Sharing this program’s screen</strong><span className="muted small">Your IDE can see it. Nothing else.</span></span>
+    <button className="btn" onClick={() => stopMirror(true)}>Stop</button>
+  </div>)
+}
+
+# #73 Handoff: another of the user's devices is using an app; continue it here.
+export fn HandoffBanner() {
+  const incoming = ecosystem.use(s => s.incoming)
+  if not incoming {
+    return null
+  }
+  return (<div className="handoff-banner" role="status">
+    <span className="handoff-text"><strong>Continue {incoming.appName}</strong><span className="muted small">from {incoming.device}</span></span>
+    <button className="btn" onClick={ecosystemControls.acceptHandoff}>Open</button>
+    <button className="menu-btn" aria-label="Dismiss handoff" onClick={ecosystemControls.dismissHandoff}><Icon name="close" size={14} weight={2.25} /></button>
+  </div>)
+}
+export fn Toast() {
+  const toast = system.use(s => s.toast)
+  const action = system.use(s => s.toastAction)
+  return toast ? <div className="toast" role="status">{toast}{action and <button className="toast-action" onClick={action.run}>{action.label}</button>}</div> : null
+}
+
+# Renders an app. Memoized on its ids, so an app only redraws when its own
+# state changes, not when a window moves or another app opens. Suspense shows
+# a spinner for the moment an app's code loads the first time.
+export const AppHost = memo(fn AppHost({ appId, windowId }: { appId: string; windowId: string }) {
+  const target = system.use(s => s.windows.find(w => w.id == windowId)?.target)
+  const app = getApp(appId)
+  if not app {
+    return null
+  }
+  return (<Suspense fallback={<div className="app-loading"><span className="spinner" /></div>}><app.component appId={appId} windowId={windowId} target={target} /></Suspense>)
+})

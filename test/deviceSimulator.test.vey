@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { DEVICE_PROFILES, fitScale, viewportFor } from '../src/simulator/profiles'
+import { formFactorFor } from '../src/kernel/platform'
+
+test('reference viewports exercise all real OS shell layouts', () => {
+  assert.deepEqual(DEVICE_PROFILES.map(profile => formFactorFor(profile.width)), ['phone', 'tablet', 'desktop'])
+  const phone = DEVICE_PROFILES[0]
+  assert.deepEqual(viewportFor(phone, true), { width: 844, height: 390 })
+  assert.equal(formFactorFor(viewportFor(phone, true).width), 'tablet')
+  assert.deepEqual(viewportFor(phone, false), { width: 390, height: 844 })
+  assert.equal(phone.width, 390)
+})
+test('fit keeps the complete viewport visible without changing its CSS dimensions', () => {
+  assert.equal(fitScale(1440, 900, 720, 600), 0.5)
+  assert.equal(fitScale(390, 844, 1000, 422), 0.5)
+  assert.equal(fitScale(390, 844, 2000, 2000), 1)
+  for invalid in [0, -1, NaN, Infinity] {
+    assert.equal(fitScale(390, 844, invalid, 800), 1)
+  }
+})

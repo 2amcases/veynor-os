@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createPressHold, HOLD_DELAY } from '../src/kernel/pressHold'
+
+fn setup() {
+  let pending: (() => void) | null = null
+  let opened = 0
+  const hold = createPressHold(() => { opened += 1 }, {
+    schedule(run, delay) {
+      assert.equal(delay, HOLD_DELAY)
+      pending = run
+      return 1
+    },
+    cancel() { pending = null },
+  })
+  return { hold, opened: () => opened, fire: () => {
+    const run = pending
+    pending = null
+    run?.()
+  } }
+}
+const point = { pointerId: 1, x: 20, y: 20 }
+
+test('a quick tap launches normally and never later opens a preview', () => {
+  const s = setup()
+  s.hold.start(point)
+  s.hold.cancel()
+  assert.equal(s.hold.consumeClick(), false)
+  s.fire()
+  assert.equal(s.opened(), 0)
+})
+
+test('a held pointer expands once and consumes only its trailing click', () => {
+  const s = setup()
+  s.hold.start(point)
+  s.hold.move({ ...point, x: 24 })
+  s.fire()
+  s.hold.cancel()
+  assert.equal(s.opened(), 1)
+  assert.equal(s.hold.consumeClick(), true)
+  assert.equal(s.hold.consumeClick(), false)
+  s.fire()
+  assert.equal(s.opened(), 1)
+})
+
+test('scrolling, dragging, cancellation and another finger cancel expansion', () => {
+  for action in ['drag', 'interrupt', 'other-pointer'] {
+    const s = setup()
+    s.hold.start(point)
+    if action == 'drag' { s.hold.move({ ...point, y: 45 }) }
+    elif action == 'other-pointer' { s.hold.move({ ...point, pointerId: 2 }) }
+    else { s.hold.interrupt() }
+    s.fire()
+    assert.equal(s.opened(), 0, action)
+    assert.equal(s.hold.consumeClick(), true, action)
+    s.hold.start(point)
+    assert.equal(s.hold.consumeClick(), false, 'the next tap opens normally')
+  }
+})
+
+test('context menu expansion cancels the pending timer and normal keyboard activation resets suppression', () => {
+  const s = setup()
+  s.hold.start(point)
+  s.hold.show()
+  s.fire()
+  assert.equal(s.opened(), 1)
+  s.hold.reset()
+  assert.equal(s.hold.consumeClick(), false)
+})

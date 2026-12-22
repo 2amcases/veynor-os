@@ -1,0 +1,109 @@
+import { createStore } from './store'
+
+# Local, no-cost AI. A small language model runs inside the browser on this device (transformers.js and ONNX, the same engine
+# the Subtitles app uses for Whisper). It costs nothing per answer, works with no internet after the first download, and
+# nothing you type leaves the device. The model files come from Hugging Face once and the browser keeps them.
+#
+# Honest limits: a 135M to 360M model is a small model. It handles short answers, rewrites, simple questions and "what does
+# this word mean". It gets facts wrong, cannot browse and does not know today's news. The Assistant's local commands
+# ("open notes", reminders) still come first and are exact; this only answers what those cannot.
+export interface LocalModel { id: string; name: string; approxMB: number; note: string }
+export const LOCAL_MODELS: LocalModel[] = [
+  { id: 'HuggingFaceTB/SmolLM2-135M-Instruct', name: 'Fast', approxMB: 137, note: 'Smallest and quickest. Short, simple answers.' },
+  { id: 'HuggingFaceTB/SmolLM2-360M-Instruct', name: 'Better', approxMB: 365, note: 'Slower, noticeably more sensible. Needs a bit more memory.' },
+]
+export const DEFAULT_LOCAL_MODEL = LOCAL_MODELS[0].id
+export const isLocalModel = (id: unknown): id is string => typeof id == 'string' and LOCAL_MODELS.some(m => m.id == id)
+export const localModelInfo = (id: string): LocalModel => LOCAL_MODELS.find(m => m.id == id) ?? LOCAL_MODELS[0]
+
+export type LocalPhase = 'idle' | 'downloading' | 'loading' | 'ready' | 'error'
+export interface LocalStatus { phase: LocalPhase; percent: number; message: string; model: string }
+export const localStatus = createStore<LocalStatus>({ phase: 'idle', percent: 0, message: '', model: '' })
+
+export interface ChatTurn { role: 'user' | 'assistant'; text: string }
+export interface ChatMessage { role: 'system' | 'user' | 'assistant'; content: string }
+export const LOCAL_PROMPT = [
+  'You are the assistant inside Veynor OS, running on this device with no internet.',
+  'Answer in one to three short sentences. If you are not sure, say so instead of guessing.',
+  'You cannot browse the web, see the screen or know today\'s news.',
+  'To make the OS do something, put one line starting with /run followed by a command the user could type, like /run open notes.',
+  'Never say you did something unless you used /run.',
+].join(' ')
+const MAX_TURNS = 6
+const MAX_CHARS = 600
+
+/** The conversation the model sees: a short system prompt with device facts, then the last few turns, each cut short. */
+export fn buildMessages(history: ChatTurn[], context = ''): ChatMessage[] {
+  const system = context ? `${LOCAL_PROMPT}\n\nDevice facts:\n${context}` : LOCAL_PROMPT
+  const turns = history.filter(t => (t.role == 'user' or t.role == 'assistant') and t.text.trim()).slice(-MAX_TURNS)
+  return [{ role: 'system', content: system }, ...turns.map(t => ({ role: t.role, content: t.text.trim().slice(0, MAX_CHARS) }))]
+}
+/** Strips the chat-format markers a small model sometimes leaks into its text. */
+export const cleanReply = (text: string): string => text.replace(/<\|[a-z_]+\|>/gi, '').replace(/^\s*(assistant|system)\s*:?\s*\n/i, '').trim()
+
+export type WorkerRequest =
+  | { type: 'generate'; id: number; model: string; messages: ChatMessage[]; maxNewTokens: number; threads?: number }
+  | { type: 'stop'; id: number }
+export type WorkerMessage =
+  | { type: 'download'; percent: number }
+  | { type: 'loading' }
+  | { type: 'token'; id: number; text: string }
+  | { type: 'done'; id: number; text: string }
+  | { type: 'error'; id: number; message: string }
+export interface WorkerLike { postMessage(message: WorkerRequest): void; onmessage: ((e: { data: WorkerMessage }) => void) | null; terminate(): void }
+
+let worker: WorkerLike | null = null
+let counter = 0
+let make: () => WorkerLike = () => new Worker(new URL('../apps/llm.worker.vey', import.meta.url), { type: 'module' }) as unknown as WorkerLike
+/** Tests give it a fake worker. */
+export const useWorkerFactory = (factory: () => WorkerLike) => {
+  stopLocalModel()
+  make = factory
+}
+/** Frees the model's memory. The next question loads it again. */
+export fn stopLocalModel() {
+  worker?.terminate()
+  worker = null
+  localStatus.set({ phase: 'idle', percent: 0, message: '', model: '' })
+}
+
+export interface AskLocalOptions { signal: AbortSignal; onToken(text: string): void; model: string; context?: string; threads?: number; maxNewTokens?: number }
+/** Answers from the on-device model. Resolves with the reply text; rejects with the reason if it cannot. */
+export fn askLocal(history: ChatTurn[], o: AskLocalOptions): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if o.signal.aborted { return reject(new Error('Stopped.')) }
+    if not isLocalModel(o.model) { return reject(new Error('Pick a local model in Settings → Assistant.')) }
+    const w = worker ?? make()
+    worker = w
+    const id = ++counter
+    let text = ''
+    const finish = (fn: () => void) => {
+      o.signal.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const onAbort = () => {
+      w.postMessage({ type: 'stop', id })
+      finish(() => reject(new Error('Stopped.')))
+    }
+    o.signal.addEventListener('abort', onAbort)
+    w.onmessage = e => {
+      const m = e.data
+      if m.type == 'download' {
+        localStatus.set({ phase: 'downloading', percent: m.percent, message: '', model: o.model })
+      } elif m.type == 'loading' {
+        localStatus.set({ phase: 'loading', percent: 100, message: '', model: o.model })
+      } elif m.type == 'token' and m.id == id {
+        if localStatus.get().phase != 'ready' { localStatus.set({ phase: 'ready', percent: 100, message: '', model: o.model }) }
+        text += m.text
+        o.onToken(m.text)
+      } elif m.type == 'done' and m.id == id {
+        localStatus.set({ phase: 'ready', percent: 100, message: '', model: o.model })
+        finish(() => resolve(cleanReply(m.text || text)))
+      } elif m.type == 'error' and m.id == id {
+        localStatus.set({ phase: 'error', percent: 0, message: m.message, model: o.model })
+        finish(() => reject(new Error(m.message)))
+      }
+    }
+    w.postMessage({ type: 'generate', id, model: o.model, messages: buildMessages(history, o.context), maxNewTokens: o.maxNewTokens ?? 200, threads: o.threads })
+  })
+}

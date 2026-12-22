@@ -1,0 +1,107 @@
+import { useEffect, useRef, useState } from 'react'
+import { browserAddress, browserLabel, BROWSER_TAB_LIMIT, moveBrowserTab, navigateBrowserTab, newBrowserTab, validBookmarks, type Bookmark, type BrowserTab } from '../kernel/browser'
+import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { useAppNavigation } from '../kernel/navigation'
+import { createStore } from '../kernel/store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from '../kernel/vault'
+import { Icon } from '../shell/icons'
+import { AppPage, Section } from './ui'
+const disk = secureStorageFor('browser')
+const bookmarks = createStore<{ items: Bookmark[] }>({ items: validBookmarks(disk.get('bookmarks', [])) })
+onVaultOpen(() => bookmarks.set({ items: validBookmarks(disk.get('bookmarks', [])) }))
+onVaultClose(() => bookmarks.set({ items: [] }))
+onAppDataCleared('browser', () => bookmarks.set({ items: [] }))
+fn saveBookmarks(items: Bookmark[]) {
+  if not vaultOpen() { return }
+  const valid = validBookmarks(items)
+  bookmarks.set({ items: valid })
+  disk.set('bookmarks', valid)
+}
+export default fn Browser({ appId, target, windowId }: AppProps) {
+  const [tabs, setTabs] = useState<BrowserTab[]>([newBrowserTab('first')])
+  const [active, setActive] = useState('first')
+  const tab = tabs.find(item => item.id == active) ?? tabs[0]
+  const url = tab.history[tab.index]
+  const [address, setAddress] = useState('')
+  const [error, setError] = useState('')
+  const [showBookmarks, setShowBookmarks] = useState(false)
+  const saved = bookmarks.use(state => state.items)
+  const alive = useRef(true)
+  const request = useRef(0)
+  useEffect(() => { alive.current = true; return () => { alive.current = false; request.current += 1 } }, [])
+  useEffect(() => { setAddress(url); setError(''); request.current += 1 }, [active, url])
+  const navigate = async (input: string) => {
+    let destination: string
+    try { destination = browserAddress(input) } catch (failure) { setError((failure as Error).message); return }
+    if not destination { return }
+    # Keep the OS itself out of embedded content; remote pages use an opaque sandbox origin.
+    if new URL(destination).origin == location.origin { setError('This is Veynor itself. Enter another website.'); return }
+    const pending = ++request.current
+    const id = tab.id
+    const allowed = hasPermission(appId, 'network') or await requestPermission(appId, 'network')
+    if not alive.current or pending != request.current { return }
+    if not allowed { setError('Allow Browser network access in Settings to open websites.'); return }
+    setTabs(previous => previous.map(item => item.id == id ? navigateBrowserTab(item, destination) : item))
+    setShowBookmarks(false)
+    setError('')
+  }
+  useEffect(() => { if target?.id { void navigate(target.id) } }, [])
+  useAppNavigation(windowId, destination => { if destination.id { void navigate(destination.id) } })
+  const update = (transform: (item: BrowserTab) => BrowserTab) => {
+    request.current += 1
+    setTabs(previous => previous.map(item => item.id == active ? transform(item) : item))
+  }
+  const addTab = () => {
+    if tabs.length >= BROWSER_TAB_LIMIT { setError('Close a tab before opening another (12 maximum).'); return }
+    const next = newBrowserTab(crypto.randomUUID())
+    request.current += 1
+    setTabs(previous => [...previous, next])
+    setActive(next.id)
+  }
+  const closeTab = (id: string) => {
+    request.current += 1
+    const remaining = tabs.filter(item => item.id != id)
+    if not remaining.length {
+      const next = newBrowserTab(crypto.randomUUID())
+      setTabs([next]); setActive(next.id)
+    } else {
+      setTabs(remaining)
+      if active == id { setActive(remaining[Math.max(0, tabs.findIndex(item => item.id == id) - 1)].id) }
+    }
+  }
+  const starred = saved.some(item => item.url == url)
+  return <AppPage title="Browser" actions={<button className="btn ghost compact" aria-pressed={showBookmarks} onClick={() => setShowBookmarks(not showBookmarks)}><Icon name="bookmark" size={16} />Bookmarks</button>}>
+    <form className="address-bar" onSubmit={event => { event.preventDefault(); void navigate(address) }}>
+      <div className="address-pill">
+        <Icon name="search" size={16} weight={2} />
+        <input className="address-input" aria-label="Website address or search" placeholder="Search or enter a website" value={address} onChange={event => setAddress(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+        {address.trim() != '' and address != url and <button className="address-go" type="submit">Go</button>}
+        <button type="button" className="icon-btn" aria-label="Reload website" disabled={not url} onClick={() => update(item => ({ ...item, revision: item.revision + 1 }))}><Icon name="reload" size={16} /></button>
+      </div>
+    </form>
+    {error and <p className="error" role="alert">{error}</p>}
+    <div className="browser-tabs" aria-label="Browser tabs">{tabs.map(item => <div key={item.id} className={item.id == active ? 'browser-tab active' : 'browser-tab'}>
+      <button aria-pressed={item.id == active} onClick={() => setActive(item.id)}>{browserLabel(item.history[item.index])}</button>
+      <button aria-label={`Close ${browserLabel(item.history[item.index])}`} onClick={() => closeTab(item.id)}><Icon name="close" size={12} weight={2.5} /></button>
+    </div>)}<button className="icon-btn" aria-label="New browser tab" disabled={tabs.length >= BROWSER_TAB_LIMIT} onClick={addTab}><Icon name="plus" size={18} weight={2} /></button></div>
+    <div className="browser-toolbar" role="toolbar" aria-label="Browser controls">
+      <button type="button" className="icon-btn" aria-label="Back to previous entered address" disabled={tab.index == 0} onClick={() => update(item => moveBrowserTab(item, -1))}><Icon name="back" size={20} /></button>
+      <button type="button" className="icon-btn" aria-label="Forward to next entered address" disabled={tab.index == tab.history.length - 1} onClick={() => update(item => moveBrowserTab(item, 1))}><Icon name="forward" size={20} /></button>
+      <button type="button" className={starred ? 'icon-btn on' : 'icon-btn'} aria-label={starred ? 'Remove bookmark' : 'Bookmark this page'} aria-pressed={starred} disabled={not url or (not starred and saved.length >= 200)} onClick={() => saveBookmarks(starred ? saved.filter(item => item.url != url) : [...saved, { url, title: browserLabel(url) }])}><Icon name="star" size={20} /></button>
+      <button type="button" className="icon-btn" aria-label="Browser home" disabled={not url} onClick={() => update(item => navigateBrowserTab(item, ''))}><Icon name="home" size={20} /></button>
+      {url ? <a className="icon-btn" href={url} target="_blank" rel="noopener noreferrer" aria-label="Open in device browser"><Icon name="external" size={20} /></a> : <span className="icon-btn" aria-hidden="true" />}
+      <span className="toolbar-spacer" />
+      <button type="button" className="btn ghost compact" disabled={tabs.length < 2} onClick={() => { request.current += 1; setTabs([tab]) }}>Close other tabs</button>
+      <button type="button" className="btn ghost compact" onClick={() => { request.current += 1; const next = newBrowserTab(crypto.randomUUID()); setTabs([next]); setActive(next.id) }}>Close all</button>
+    </div>
+    {(showBookmarks or not url) and <Section label="Bookmarks">
+      <p className="muted small">Bookmarks are encrypted in Veynor’s vault. Tabs and entered-address history clear when Browser closes or Veynor locks.</p>
+      {saved.length == 0 and <p className="muted">No bookmarks yet. Enter a website above to get started.</p>}
+      {saved.map(item => <div className="row between browser-bookmark" key={item.url}><button className="text-btn browser-bookmark-title" onClick={() => void navigate(item.url)}>{item.title}<span className="muted small">{item.url}</span></button><button className="btn ghost compact" aria-label={`Remove ${item.title} bookmark`} onClick={() => saveBookmarks(saved.filter(entry => entry.url != item.url))}>Remove</button></div>)}
+    </Section>}
+    {url and <>
+      <p className="muted small browser-help">If a page is blank or sign-in does not work, open it in your device browser. This address bar and Back/Forward track addresses entered here; links inside a website may navigate independently.</p>
+    </>}
+    {tabs.filter(item => !!item.history[item.index]).map(item => <iframe key={`${item.id}:${item.revision}`} hidden={item.id != active or showBookmarks} className="browser-frame" title={`Website: ${browserLabel(item.history[item.index])}`} src={item.history[item.index]} sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'" />)}
+  </AppPage>
+}

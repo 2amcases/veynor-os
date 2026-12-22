@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# #74 Quick tab closer, #75 Reminders, #76 fast Assistant.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() {
+      return values.size
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { commands, registerApps, system } = await import('../src/kernel/system.vey')
+const { parseReminder, reminders, remindersStore, checkReminders, nextOccurrence, bucketOf, describeWhen } = await import('../src/kernel/reminders.vey')
+const { createStreamParser, extractCommands } = await import('../src/kernel/assistant.vey')
+const { createVault, openVault, closeVault, secureStorageFor } = await import('../src/kernel/vault.vey')
+const { buildSearchCatalog } = await import('../src/kernel/searchCatalog.vey')
+const { searchDocuments } = await import('../src/kernel/search.vey')
+registerApps(['notes', 'clock', 'todo', 'files', 'settings', 'reminders'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1), icon: '', tint: ['#000', '#000'], component: () => null })))
+after(async () => {
+  await closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+test('quick closer: close others, close minimized and close all remember what they closed so it can come back', () => {
+  commands.unlock()
+  commands.setTuningProfile('performance')
+  commands.openApp('notes', { id: 'n1' })
+  commands.openApp('clock')
+  commands.openApp('todo')
+  const clock = system.get().windows.find(w => w.appId == 'clock')!
+  commands.minimize(clock.id)
+  assert.equal(commands.closeMinimized(), 1)
+  assert.deepEqual(system.get().windows.map(w => w.appId), ['notes', 'todo'])
+  assert.equal(system.get().toast, 'Closed 1 app')
+  assert.equal(system.get().toastAction?.label, 'Reopen')
+  assert.equal(commands.reopenClosed(), 1)
+  assert.deepEqual(system.get().windows.map(w => w.appId).sort(), ['clock', 'notes', 'todo'])
+  assert.equal(system.get().toast, null, 'reopening clears the toast')
+  commands.focus(system.get().windows.find(w => w.appId == 'notes')!.id)
+  assert.equal(commands.closeOthers(), 2)
+  assert.deepEqual(system.get().windows.map(w => w.appId), ['notes'])
+  assert.equal(commands.closeOthers(), 0, 'nothing else to close')
+  assert.equal(commands.reopenClosed(), 2)
+  commands.closeAll()
+  assert.equal(system.get().windows.length, 0)
+  assert.equal(commands.reopenClosed(), 3)
+  assert.equal(system.get().windows.find(w => w.appId == 'notes')?.target?.id, 'n1', 'reopened apps keep where they were')
+  assert.equal(commands.reopenClosed(), 0, 'only once')
+  commands.closeAll()
+})
+const base = new Date(2026, 9, 8, 14, 30).getTime()  # Thursday 8 Oct 2026, 2:30 pm
+const at = (y: number, mo: number, d: number, h: number, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime()
+test('reminders: natural language covers relative times, clock times, days, repeats and bare titles', () => {
+  const p = (s: string) => parseReminder(s, base)
+  assert.deepEqual(p('remind me to stretch in 20 minutes'), { title: 'Stretch', at: base + 20 * 60_000, repeat: 'none' })
+  assert.deepEqual(p('Remind me to call mom tomorrow at 9'), { title: 'Call mom', at: at(2026, 10, 9, 9), repeat: 'none' })
+  assert.deepEqual(p('call mom at 9'), { title: 'Call mom', at: at(2026, 10, 9, 9), repeat: 'none' }, '9 has passed today so it is tomorrow 9 am')
+  assert.deepEqual(p('take out the bins at 5'), { title: 'Take out the bins', at: at(2026, 10, 8, 17), repeat: 'none' }, 'a bare small hour means the afternoon')
+  assert.deepEqual(p('dentist friday 5pm'), { title: 'Dentist', at: at(2026, 10, 9, 17), repeat: 'none' })
+  assert.deepEqual(p('rent on the 2026-11-01 at 10:30'), { title: 'Rent on the', at: at(2026, 11, 1, 10, 30), repeat: 'none' })
+  assert.deepEqual(p('every weekday at 8:30 stand-up'), { title: 'Stand-up', at: at(2026, 10, 9, 8, 30), repeat: 'weekdays' })
+  assert.deepEqual(p('every day at 7am meds'), { title: 'Meds', at: at(2026, 10, 9, 7), repeat: 'daily' })
+  assert.deepEqual(p('every monday 8am plan the week'), { title: 'Plan the week', at: at(2026, 10, 12, 8), repeat: 'weekly' })
+  assert.deepEqual(p('water the plants tonight'), { title: 'Water the plants', at: at(2026, 10, 8, 20), repeat: 'none' })
+  assert.deepEqual(p('lunch at noon'), { title: 'Lunch', at: at(2026, 10, 9, 12), repeat: 'none' })
+  assert.deepEqual(p('in an hour check the oven'), { title: 'Check the oven', at: base + 3_600_000, repeat: 'none' })
+  assert.deepEqual(p('day after tomorrow pay the bill'), { title: 'Pay the bill', at: at(2026, 10, 10, 9), repeat: 'none' })
+  assert.deepEqual(p('buy milk'), { title: 'Buy milk', at: null, repeat: 'none' })
+  assert.deepEqual(p('remind me'), { title: '', at: null, repeat: 'none' })
+  assert.equal(p('hey veynor, please remind me to breathe at 25:00').at, null, 'an impossible time is ignored, not a crash')
+})
+test('reminders: due checks, snooze, repeating completion and buckets', async () => {
+  await createVault('2468')
+  assert.equal(await openVault('2468'), true)
+  const r = reminders.add({ title: 'Stretch', at: base + 60_000 })!
+  const daily = reminders.add({ title: 'Meds', at: base - 60_000, repeat: 'daily' })!
+  assert.deepEqual(checkReminders(base).map(x => x.id), [daily.id], 'only what is due')
+  assert.deepEqual(remindersStore.get().alerts, [daily.id])
+  assert.deepEqual(checkReminders(base).map(x => x.id), [], 'never twice')
+  reminders.complete(daily.id, base)
+  const rolled = remindersStore.get().items.find(x => x.id == daily.id)!
+  assert.equal(rolled.done, false, 'repeating reminders roll forward instead of finishing')
+  assert.equal(rolled.at, at(2026, 10, 9, 14, 29), 'rolled to tomorrow, same time')
+  assert.deepEqual(remindersStore.get().alerts, [])
+  assert.deepEqual(checkReminders(base + 120_000).map(x => x.id), [r.id])
+  reminders.snooze(r.id, 10, base + 120_000)
+  assert.equal(remindersStore.get().items.find(x => x.id == r.id)!.at, base + 120_000 + 600_000)
+  assert.deepEqual(remindersStore.get().alerts, [])
+  reminders.complete(r.id, base)
+  assert.equal(bucketOf(remindersStore.get().items.find(x => x.id == r.id)!, base), 'done')
+  assert.equal(bucketOf({ ...r, at: base - 1, done: false }, base), 'overdue')
+  assert.equal(bucketOf({ ...r, at: base + 1, done: false }, base), 'today')
+  assert.equal(bucketOf({ ...r, at: base + 2 * 86_400_000, done: false }, base), 'upcoming')
+  assert.equal(bucketOf({ ...r, at: null, done: false }, base), 'someday')
+  assert.match(describeWhen({ at: base + 60_000, repeat: 'none' }, base), /^Today/)
+  assert.match(describeWhen({ at: base + 86_400_000, repeat: 'weekly' }, base), /^Tomorrow .*Every week$/)
+  assert.equal(nextOccurrence(at(2026, 10, 9, 8, 30), 'weekdays', at(2026, 10, 9, 9)), at(2026, 10, 12, 8, 30), 'weekday repeats skip the weekend')
+  assert.equal(nextOccurrence(base, 'none'), null)
+  assert.ok(secureStorageFor('reminders').get<unknown[]>('items', []).length >= 2, 'stored in the vault')
+  reminders.clearDone()
+  assert.ok(remindersStore.get().items.every(x => not x.done))
+  const catalog = buildSearchCatalog({ unlocked: true, apps: [{ id: 'reminders', name: 'Reminders', icon: '◔' }], reminders: remindersStore.get().items })
+  assert.equal(searchDocuments(catalog, 'meds', 'reminders')[0]?.appId, 'reminders')
+  await closeVault()
+  assert.deepEqual(remindersStore.get().items, [], 'locking clears reminders from memory')
+})
+test('assistant: the stream parser handles server-sent events, plain text and errors; /run lines become commands', () => {
+  let out = ''
+  const sse = createStreamParser(t => {
+    out += t
+  })
+  sse.push('data: {"t":"Hel')
+  sse.push('lo"}\n\ndata: {"t":" world"}\n\n')
+  sse.push('data: "!"\n\ndata: [DONE]\n\n')
+  sse.end()
+  assert.equal(out, 'Hello world!')
+  out = ''
+  const plain = createStreamParser(t => {
+    out += t
+  })
+  plain.push('Just ')
+  plain.push('text')
+  plain.end()
+  assert.equal(out, 'Just text')
+  const failing = createStreamParser(() => {
+
+  })
+  assert.throws(() => {
+    failing.push('data: {"error":"The model could not be reached."}\n')
+  }, /could not be reached/)
+  assert.deepEqual(extractCommands('Opening Notes now.\n/run open notes\n/run remind me to stretch in 20 minutes'), { text: 'Opening Notes now.', commands: ['open notes', 'remind me to stretch in 20 minutes'] })
+  assert.deepEqual(extractCommands('No commands here, just /run in the middle.'), { text: 'No commands here, just /run in the middle.', commands: [] })
+})

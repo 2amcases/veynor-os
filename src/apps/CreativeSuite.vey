@@ -1,0 +1,51 @@
+import { useState } from 'react'
+import { commands } from '../kernel/system'
+import { vaultOpen } from '../kernel/vault'
+import { addNote } from './NoteEditor'
+import { buildCreativeBrief, type CreativeBrief } from './creativeBrief'
+import { AppPage } from './ui'
+
+const fields: { key: keyof CreativeBrief; label: string; hint: string }[] = [
+  { key: 'name', label: 'Project name (required)', hint: 'Name your Veynor or Mambru project' },
+  { key: 'purpose', label: 'Purpose (required)', hint: 'What should this project help someone do?' },
+  { key: 'audience', label: 'Audience', hint: 'Who is it for?' },
+  { key: 'deliverable', label: 'First deliverable', hint: 'Describe one small result you can review' },
+  { key: 'criteria', label: 'Review criteria', hint: 'How will you check that the first deliverable works?' },
+  { key: 'decisions', label: 'Open decisions', hint: 'What still needs to be decided?' },
+]
+
+export default fn CreativeSuite() {
+  const [draft, setDraft] = useState<CreativeBrief>({ name: '', purpose: '', audience: '', deliverable: '', criteria: '', decisions: '' })
+  const [noteId, setNoteId] = useState<string | null>(null)
+  const [message, setMessage] = useState('')
+  const brief = buildCreativeBrief(draft)
+  return <AppPage title="Creative Suite">
+    <p>Plan your next Veynor or Mambru project. Save a project brief to Notes, then continue developing the idea there.</p>
+    <p className="muted small">This draft stays in this window until you save it. Each save creates a new note. Saved briefs use Notes storage.</p>
+    {fields.map(field => <label key={field.key} className="section">
+      <span className="section-label">{field.label}</span>
+      <textarea className="field" rows={field.key == 'name' ? 1 : 3} required={field.key == 'name' or field.key == 'purpose'} placeholder={field.hint} value={draft[field.key] ?? ''} onChange={event => {
+        setDraft({ ...draft, [field.key]: event.target.value })
+        setMessage('Unsaved changes')
+      }} />
+    </label>)}
+    <section aria-label="Brief preview" className="section">
+      <h2>Brief preview</h2>
+      {brief ? <>
+        <h3>{brief.title}</h3>
+        <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{brief.body}</div>
+      </> : <p className="muted">Enter a project name and purpose to preview your brief.</p>}
+    </section>
+    <button className="btn" disabled={not brief} onClick={() => {
+      if not brief { return }
+      if not vaultOpen() {
+        setMessage('Unlock the device before saving a brief.')
+        return
+      }
+      setNoteId(addNote(brief.title, brief.body).id)
+      setMessage('Brief saved to Notes.')
+    }}>Save brief to Notes</button>
+    {noteId and <button className="btn ghost" onClick={() => commands.openApp('notes', { id: noteId })}>Open saved brief</button>}
+    <p role="status">{message or 'Enter a project name and purpose to save.'}</p>
+  </AppPage>
+}

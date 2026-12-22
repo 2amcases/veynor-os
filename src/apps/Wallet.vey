@@ -1,0 +1,409 @@
+import { useEffect, useMemo, useState } from 'react'
+import { nightAccount } from '../kernel/nightCloud'
+import { dollarsToCents, formatCents, veynorPay, validRecipient, type PayRequest } from '../kernel/veynorPay'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { createStore } from '../kernel/store'
+import { AppPage, EmptyState, Section, StatusNotice } from './ui'
+
+# WALLET (2026-10-01, Chris: "add a Finance app accpect to the wallet") —
+# new app, built in two parts from the start per Chris's own answer: Cards
+# & Passes (loyalty cards, IDs, tickets — stored info, not a real payment
+# method) and Finance (manual balance/transactions, budget categories,
+# one savings goal). Financial data stays local and manual-entry only —
+# no bank login, no real money movement, no trading — same boundary every
+# other part of this system respects. Encrypted at rest via secureStorageFor,
+# same pattern Notes/Messages already use.
+export type CardKind = 'payment' | 'id' | 'loyalty' | 'ticket' | 'membership' | 'other'
+export interface WalletCard {
+  id: string;
+  label: string;
+  kind: CardKind;
+  number: string;   // whatever the user types — last 4, a code, a barcode number. Never validated as a real card.
+  color: string;
+  note: string;
+}
+export type TxType = 'income' | 'expense'
+export interface Transaction {
+  id: string;
+  type: TxType;
+  amount: number;   // always positive; sign comes from `type`
+  category: string;
+  note: string;
+  date: number;
+}
+export interface BudgetCategory { id: string; name: string; limit: number }
+export interface SavingsGoal { name: string; target: number; current: number }
+interface WalletData {
+  cards: WalletCard[];
+  transactions: Transaction[];
+  budgets: BudgetCategory[];
+  goal: SavingsGoal | null;
+}
+const disk = secureStorageFor('wallet')
+export const walletStore = createStore<WalletData>({ cards: [], transactions: [], budgets: [], goal: null })
+let loading = false
+const EMPTY: WalletData = { cards: [], transactions: [], budgets: [], goal: null }
+onVaultOpen(() => {
+  loading = true
+  walletStore.set(disk.get<WalletData>('data', EMPTY))
+  loading = false
+})
+onVaultClose(() => {
+  loading = true
+  walletStore.set(EMPTY)
+  loading = false
+})
+onAppDataCleared('wallet', () => {
+  loading = true
+  walletStore.set(EMPTY)
+  loading = false
+})
+walletStore.subscribe(() => {
+  if not loading {
+    disk.set('data', walletStore.get())
+  }
+})
+const CARD_COLORS = ['#334155', '#1d4ed8', '#059669', '#b91c1c', '#7c3aed', '#c2410c']
+const KIND_LABEL: Record<CardKind, string> = {
+  payment: 'Payment',
+  id: 'ID',
+  loyalty: 'Loyalty',
+  ticket: 'Ticket',
+  membership: 'Membership',
+  other: 'Other',
+}
+fn addCard(c: Omit<WalletCard, 'id'>) {
+  walletStore.set(s => ({ cards: [{ ...c, id: crypto.randomUUID() }, ...s.cards] }))
+}
+fn deleteCard(id: string) {
+  walletStore.set(s => ({ cards: s.cards.filter(c => c.id != id) }))
+}
+fn addTransaction(t: Omit<Transaction, 'id' | 'date'>) {
+  walletStore.set(s => ({ transactions: [{ ...t, id: crypto.randomUUID(), date: Date.now() }, ...s.transactions] }))
+}
+fn deleteTransaction(id: string) {
+  walletStore.set(s => ({ transactions: s.transactions.filter(t => t.id != id) }))
+}
+fn addBudget(b: Omit<BudgetCategory, 'id'>) {
+  walletStore.set(s => ({ budgets: [...s.budgets, { ...b, id: crypto.randomUUID() }] }))
+}
+fn deleteBudget(id: string) {
+  walletStore.set(s => ({ budgets: s.budgets.filter(b => b.id != id) }))
+}
+fn setGoal(goal: SavingsGoal | null) {
+  walletStore.set({ goal })
+}
+fn money(n: number) {
+  return n.toLocaleString(undefined, { style: 'currency', currency: 'USD' })
+}
+export default fn Wallet() {
+  const [tab, setTab] = useState<'cards' | 'finance' | 'requests'>('finance')
+  return (<AppPage title="Wallet">
+    <div className="segmented">
+      <button className={tab == 'finance' ? 'on' : ''} onClick={() => setTab('finance')}>Finance</button>
+      <button className={tab == 'cards' ? 'on' : ''} onClick={() => setTab('cards')}>Cards & Passes</button>
+      <button className={tab == 'requests' ? 'on' : ''} onClick={() => setTab('requests')}>Requests</button>
+    </div>
+    {tab == 'finance' ? <FinanceTab /> : tab == 'cards' ? <CardsTab /> : <RequestsTab />}
+  </AppPage>)
+}
+
+# ── Cards & Passes ──────────────────────────────────────────────────────
+fn CardsTab() {
+  const cards = walletStore.use(s => s.cards)
+  const [adding, setAdding] = useState(false)
+  const [label, setLabel] = useState('')
+  const [kind, setKind] = useState<CardKind>('loyalty')
+  const [number, setNumber] = useState('')
+  const [color, setColor] = useState(CARD_COLORS[0])
+  const [note, setNote] = useState('')
+  const reset = () => {
+    setLabel('')
+    setKind('loyalty')
+    setNumber('')
+    setColor(CARD_COLORS[0])
+    setNote('')
+    setAdding(false)
+  }
+  if adding {
+    return (<Section label="New card or pass">
+      <input className="field" placeholder="Label (e.g. School ID, 2AM Loyalty)" value={label} onChange={e => setLabel(e.target.value)} />
+      <div className="segmented">{(Object.keys(KIND_LABEL) as CardKind[]).map(k => (<button key={k} className={kind == k ? 'on' : ''} onClick={() => setKind(k)}>{KIND_LABEL[k]}</button>))}</div>
+      <input className="field" placeholder="Number / code (whatever's on it)" value={number} onChange={e => setNumber(e.target.value)} />
+      <input className="field" placeholder="Note (optional)" value={note} onChange={e => setNote(e.target.value)} />
+      <div className="row gap-sm" style={{ marginBottom: 10 }}>{CARD_COLORS.map(c => (<button key={c} onClick={() => setColor(c)} style={{ width: 28, height: 28, borderRadius: 8, background: c, border: color == c ? '2px solid #fff' : '2px solid transparent' }} />))}</div>
+      <div className="row gap">
+        <button className="btn ghost" onClick={reset}>Cancel</button>
+        <button className="btn" disabled={not label.trim()} onClick={() => {
+          addCard({ label: label.trim(), kind, number: number.trim(), color, note: note.trim() })
+          reset()
+        }}>Save</button>
+      </div>
+    </Section>)
+  }
+  return (<>
+    <div className="row gap" style={{ marginTop: 12 }}><button className="btn" onClick={() => setAdding(true)}>Add card or pass</button></div>
+    {cards.length == 0 and <EmptyState icon="wallet" title="No cards or passes yet">Add a loyalty card, ticket or ID to keep it handy.</EmptyState>}
+    <div className="list card-list" style={{ marginTop: 14 }}>{cards.map(c => (<div key={c.id} className="list-row" style={{ background: c.color }}>
+      <div className="row between">
+        <div className="list-title" style={{ color: '#fff' }}>{c.label}</div>
+        <button className="text-btn" style={{ color: 'rgba(255,255,255,0.8)' }} onClick={() => deleteCard(c.id)}>Remove</button>
+      </div>
+      <div className="small" style={{ color: 'rgba(255,255,255,0.85)' }}>
+        {KIND_LABEL[c.kind]}
+        {c.number ? ` · ${c.number}` : ''}
+      </div>
+      {c.note and <div className="small" style={{ color: 'rgba(255,255,255,0.7)' }}>{c.note}</div>}
+    </div>))}</div>
+  </>)
+}
+
+# ── Finance ──────────────────────────────────────────────────────────────
+fn FinanceTab() {
+  const transactions = walletStore.use(s => s.transactions)
+  const budgets = walletStore.use(s => s.budgets)
+  const goal = walletStore.use(s => s.goal)
+  const [showAddTx, setShowAddTx] = useState(false)
+  const [showAddBudget, setShowAddBudget] = useState(false)
+  const [editingGoal, setEditingGoal] = useState(false)
+  const balance = useMemo(() => transactions.reduce((sum, t) => sum + (t.type == 'income' ? t.amount : -t.amount), 0), [transactions])
+  const spentThisMonthByCategory = useMemo(() => {
+    const now = new Date()
+    const map = new Map<string, number>()
+    for t in transactions {
+      if t.type != 'expense' {
+        continue
+      }
+      const d = new Date(t.date)
+      if d.getMonth() != now.getMonth() or d.getFullYear() != now.getFullYear() {
+        continue
+      }
+      map.set(t.category, (map.get(t.category) ?? 0) + t.amount)
+    }
+    return map
+  }, [transactions])
+  return (<>
+    <div className="clock-hero">
+      <div className="muted small">Balance</div>
+      <div className="clock-time" style={{ fontSize: 'clamp(40px, 12vw, 64px)' }}>{money(balance)}</div>
+    </div>
+    {goal and (<Section label="Savings goal">
+      <div className="row between">
+        <div className="list-title">{goal.name}</div>
+        <button className="text-btn muted" onClick={() => setEditingGoal(true)}>Edit</button>
+      </div>
+      <div className="muted small" style={{ marginBottom: 8 }}>{money(goal.current)}of {money(goal.target)}</div>
+      <ProgressBar value={goal.target > 0 ? goal.current / goal.target : 0} />
+    </Section>)}
+    {not goal and not editingGoal and (<div className="row gap" style={{ marginTop: 4 }}><button className="btn ghost" onClick={() => setEditingGoal(true)}>Set a savings goal</button></div>)}
+    {editingGoal and <GoalForm goal={goal} onDone={() => setEditingGoal(false)} />}
+    <Section label="Budgets this month">
+      {budgets.length == 0 and <p className="muted small" style={{ padding: '4px 0' }}>No budget categories yet.</p>}
+      {budgets.map(b => {
+        const spent = spentThisMonthByCategory.get(b.name) ?? 0
+        return (<div key={b.id} style={{ marginBottom: 12 }}>
+          <div className="row between">
+            <div>{b.name}</div>
+            <div className="row gap-sm">
+              <span className="muted small">{money(spent)}/ {money(b.limit)}</span>
+              <button className="text-btn muted" onClick={() => deleteBudget(b.id)}>×</button>
+            </div>
+          </div>
+          <ProgressBar value={b.limit > 0 ? spent / b.limit : 0} warn={spent > b.limit} />
+        </div>)
+      })}
+      {showAddBudget ? (<BudgetForm onDone={() => setShowAddBudget(false)} />) : (<button className="btn ghost" onClick={() => setShowAddBudget(true)}>Add budget category</button>)}
+    </Section>
+    <Section label="Transactions">
+      {showAddTx ? (<TransactionForm onDone={() => setShowAddTx(false)} />) : (<button className="btn" onClick={() => setShowAddTx(true)}>Log a transaction</button>)}
+      {transactions.length == 0 and <p className="muted small" style={{ padding: '10px 0' }}>Nothing logged yet.</p>}
+      <div className="list" style={{ marginTop: 10 }}>{transactions.slice(0, 30).map(t => (<div key={t.id} className="list-row">
+        <div className="row between">
+          <div className="list-title">{t.category or (t.type == 'income' ? 'Income' : 'Expense')}</div>
+          <div className={t.type == 'income' ? 'muted' : ''} style={{ color: t.type == 'income' ? '#34d399' : '#f87171', fontWeight: 600 }}>
+            {t.type == 'income' ? '+' : '−'}
+            {money(t.amount)}
+          </div>
+        </div>
+        <div className="row between">
+          <span className="muted small">{t.note or new Date(t.date).toLocaleDateString()}</span>
+          <button className="text-btn muted" onClick={() => deleteTransaction(t.id)}>Delete</button>
+        </div>
+      </div>))}</div>
+    </Section>
+  </>)
+}
+fn ProgressBar({ value, warn }: { value: number; warn?: boolean }) {
+  const pct = Math.max(0, Math.min(1, value)) * 100
+  return (<div style={{ height: 8, borderRadius: 4, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}><div style={{ height: '100%', width: `${pct}%`, borderRadius: 4, background: warn ? '#dc2626' : 'linear-gradient(135deg, var(--accent), var(--accent-2))', transition: 'width 0.2s ease' }} /></div>)
+}
+fn TransactionForm({ onDone }: { onDone: () => void }) {
+  const [type, setType] = useState<TxType>('expense')
+  const [amount, setAmount] = useState('')
+  const [category, setCategory] = useState('')
+  const [note, setNote] = useState('')
+  const amt = parseFloat(amount)
+  const valid = Number.isFinite(amt) and amt > 0
+  return (<div style={{ marginBottom: 14 }}>
+    <div className="segmented">
+      <button className={type == 'expense' ? 'on' : ''} onClick={() => setType('expense')}>Expense</button>
+      <button className={type == 'income' ? 'on' : ''} onClick={() => setType('income')}>Income</button>
+    </div>
+    <input className="field" placeholder="Amount" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} />
+    <input className="field" placeholder="Category (e.g. Food, 2AM, Savings)" value={category} onChange={e => setCategory(e.target.value)} />
+    <input className="field" placeholder="Note (optional)" value={note} onChange={e => setNote(e.target.value)} />
+    <div className="row gap">
+      <button className="btn ghost" onClick={onDone}>Cancel</button>
+      <button className="btn" disabled={not valid} onClick={() => {
+        addTransaction({ type, amount: amt, category: category.trim(), note: note.trim() })
+        onDone()
+      }}>Save</button>
+    </div>
+  </div>)
+}
+fn BudgetForm({ onDone }: { onDone: () => void }) {
+  const [name, setName] = useState('')
+  const [limit, setLimit] = useState('')
+  const lim = parseFloat(limit)
+  const valid = name.trim().length > 0 and Number.isFinite(lim) and lim > 0
+  return (<div style={{ marginTop: 10 }}>
+    <input className="field" placeholder="Category name" value={name} onChange={e => setName(e.target.value)} />
+    <input className="field" placeholder="Monthly limit" inputMode="decimal" value={limit} onChange={e => setLimit(e.target.value)} />
+    <div className="row gap">
+      <button className="btn ghost" onClick={onDone}>Cancel</button>
+      <button className="btn" disabled={not valid} onClick={() => {
+        addBudget({ name: name.trim(), limit: lim })
+        onDone()
+      }}>Save</button>
+    </div>
+  </div>)
+}
+fn GoalForm({ goal, onDone }: { goal: SavingsGoal | null; onDone: () => void }) {
+  const [name, setName] = useState(goal?.name ?? '')
+  const [target, setTarget] = useState(goal ? String(goal.target) : '')
+  const [current, setCurrent] = useState(goal ? String(goal.current) : '')
+  const t = parseFloat(target)
+  const c = parseFloat(current) or 0
+  const valid = name.trim().length > 0 and Number.isFinite(t) and t > 0
+  return (<Section label="Savings goal">
+    <input className="field" placeholder="Goal name (e.g. GTA6 fund, Veynor phone)" value={name} onChange={e => setName(e.target.value)} />
+    <input className="field" placeholder="Target amount" inputMode="decimal" value={target} onChange={e => setTarget(e.target.value)} />
+    <input className="field" placeholder="Current amount" inputMode="decimal" value={current} onChange={e => setCurrent(e.target.value)} />
+    <div className="row gap">
+      {goal and <button className="btn danger" onClick={() => {
+        setGoal(null)
+        onDone()
+      }}>Remove goal</button>}
+      <button className="btn ghost" onClick={onDone}>Cancel</button>
+      <button className="btn" disabled={not valid} onClick={() => {
+        setGoal({ name: name.trim(), target: t, current: c })
+        onDone()
+      }}>Save</button>
+    </div>
+  </Section>)
+}
+
+# ── Requests (Veynor Pay records — no money moves) ──────────────────────────
+fn RequestsTab() {
+  const signedIn = nightAccount.use(s => !!s.account)
+  const [inbox, setInbox] = useState<PayRequest[]>([])
+  const [sent, setSent] = useState<PayRequest[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [confirming, setConfirming] = useState<number | null>(null)
+  const [email, setEmail] = useState('')
+  const [amount, setAmount] = useState('')
+  const [memo, setMemo] = useState('')
+  const [sending, setSending] = useState(false)
+  const [note, setNote] = useState('')
+  const refresh = async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const [a, b] = await Promise.all([veynorPay.inbox(), veynorPay.sent()])
+      setInbox(a)
+      setSent(b)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }
+  useEffect(() => {
+    if signedIn {
+      void refresh()
+    } else {
+      setInbox([])
+      setSent([])
+    }
+  }, [signedIn])
+  const cents = dollarsToCents(amount)
+  return (<>
+    <StatusNotice kind="empty">Requests are records between Veynor accounts. No money moves and no bank or card is connected.</StatusNotice>
+    {not signedIn and <EmptyState icon="wallet" title="Sign in to use requests">Connect your Night Inc account in Settings → Connected services.</EmptyState>}
+    {signedIn and <>
+      <Section label="Ask someone">
+        <input className="field" type="email" placeholder="Their Veynor account email" aria-label="Recipient email" value={email} onChange={e => setEmail(e.target.value)} />
+        <input className="field" inputMode="decimal" placeholder="Amount (e.g. 5.00)" aria-label="Request amount" value={amount} onChange={e => setAmount(e.target.value)} />
+        <input className="field" maxLength={280} placeholder="What is it for? (optional)" aria-label="Request note" value={memo} onChange={e => setMemo(e.target.value)} />
+        <button className="btn" disabled={sending or cents == null or not validRecipient(email)} onClick={async () => {
+          if cents == null {
+            return
+          }
+          setSending(true)
+          setNote('')
+          try {
+            const request = await veynorPay.send(email, cents, memo)
+            setNote(`Request for ${formatCents(request.amountCents)} sent to ${request.counterpartEmail}.`)
+            setEmail('')
+            setAmount('')
+            setMemo('')
+            await refresh()
+          } catch (e) {
+            setNote((e as Error).message)
+          } finally {
+            setSending(false)
+          }
+        }}>{sending ? 'Sending…' : 'Send request'}</button>
+        {note and <p className="muted small" role="status">{note}</p>}
+      </Section>
+      {loading and <StatusNotice kind="loading">Loading requests…</StatusNotice>}
+      {error and <StatusNotice kind="error" action={<button className="text-btn" onClick={() => void refresh()}>Retry</button>}>{error}</StatusNotice>}
+      <Section label="Waiting for you">
+        {inbox.length == 0 and <p className="muted small">No requests are waiting.</p>}
+        {inbox.map(r => (<div key={r.id} className="list-row">
+          <div className="row between"><div className="list-title">{formatCents(r.amountCents)} from {r.counterpartName or r.counterpartEmail}</div><span className="muted small">{r.status}</span></div>
+          {r.memo and <div className="muted small">{r.memo}</div>}
+          {r.status == 'pending' and <div className="row gap">
+            {confirming == r.id ? <>
+              <button className="btn" onClick={async () => {
+                try {
+                  await veynorPay.resolve(r.id, 'accept')
+                } catch (e) {
+                  setError((e as Error).message)
+                }
+                setConfirming(null)
+                await refresh()
+              }}>Confirm accept</button>
+              <button className="btn ghost" onClick={() => setConfirming(null)}>Cancel</button>
+            </> : <>
+              <button className="btn" onClick={() => setConfirming(r.id)}>Accept</button>
+              <button className="btn ghost" onClick={async () => {
+                try {
+                  await veynorPay.resolve(r.id, 'decline')
+                } catch (e) {
+                  setError((e as Error).message)
+                }
+                await refresh()
+              }}>Decline</button>
+            </>}
+          </div>}
+        </div>))}
+      </Section>
+      <Section label="You asked">
+        {sent.length == 0 and <p className="muted small">You have not sent any requests.</p>}
+        {sent.map(r => (<div key={r.id} className="list-row"><div className="row between"><div className="list-title">{formatCents(r.amountCents)} to {r.counterpartName or r.counterpartEmail}</div><span className="muted small">{r.status}</span></div>{r.memo and <div className="muted small">{r.memo}</div>}</div>))}
+      </Section>
+    </>}
+  </>)
+}

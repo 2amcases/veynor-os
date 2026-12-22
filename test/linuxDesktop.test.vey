@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { linuxOpenMessage, parseLinuxTool } from '../src/kernel/linuxDesktop.vey'
+
+test('a window with no tool is the launcher', () => {
+  assert.deepEqual(parseLinuxTool(''), { tool: 'launcher', target: undefined })
+})
+
+test('a tool window reads its app and target', () => {
+  const search = '?tool=settings&target=' + encodeURIComponent(JSON.stringify({ id: 'Software update', tool: 'main' }))
+  assert.deepEqual(parseLinuxTool(search), { tool: 'settings', target: { id: 'Software update', tool: 'main' } })
+})
+
+test('bad tool names and targets are refused', () => {
+  assert.equal(parseLinuxTool('?tool=../etc'), null)
+  assert.deepEqual(parseLinuxTool('?tool=notes&target=%7Bbad'), { tool: 'notes', target: undefined })
+  assert.deepEqual(parseLinuxTool('?tool=notes&target=' + encodeURIComponent('{"id":5}')), { tool: 'notes', target: undefined })
+})
+
+test('open messages round-trip through the host', () => {
+  assert.equal(linuxOpenMessage('notes'), 'app:notes')
+  const message = linuxOpenMessage('settings', { id: 'Wi-Fi' })
+  const [name, target] = message.slice(4).split(/\?(.*)/s)
+  assert.equal(name, 'settings')
+  assert.deepEqual(parseLinuxTool('?tool=' + name + '&target=' + encodeURIComponent(target)), { tool: 'settings', target: { id: 'Wi-Fi' } })
+})

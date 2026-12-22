@@ -1,0 +1,55 @@
+import { useState } from 'react'
+import { useNow } from '../kernel/platform'
+import { getApp, system, commands } from '../kernel/system'
+import { clock, useClock } from '../kernel/clock'
+import { reminders, remindersStore } from '../kernel/reminders'
+import { selectLiveActivities } from '../kernel/liveActivities'
+import { Icon } from './icons'
+
+export default fn DynamicNotch() {
+  const [expanded, setExpanded] = useState(false)
+  const now = useNow(1000)
+  const focused = system.use(s => s.focused)
+  const windows = system.use(s => s.windows)
+  const schedule = useClock()
+  const reminderItems = remindersStore.use(s => s.items)
+  const app = getApp(windows.find(window => window.id == focused)?.appId ?? '')
+  const activities = selectLiveActivities({ ...schedule, reminders: reminderItems }, now.getTime())
+  const timer = activities.find(activity => activity.kind == 'timer')
+  const currentReminder = activities.find(activity => activity.kind == 'reminder')
+  const timerMs = timer?.kind == 'timer' ? (timer.deadline == null ? timer.remaining : Math.max(0, timer.deadline - now.getTime())) : 0
+  const timerText = `${String(Math.floor(timerMs / 60000)).padStart(2, '0')}:${String(Math.floor(timerMs / 1000) % 60).padStart(2, '0')}`
+  const status = timer ? `${timer.deadline == null ? 'Paused' : ''} ${timerText}`.trim() : currentReminder ? `Next · ${currentReminder.title}` : app?.name ?? ''
+  return (<div className={`dynamic-notch-wrap ${expanded ? 'expanded' : ''}`}>
+    <button className="dynamic-notch" onClick={() => setExpanded(value => not value)} aria-expanded={expanded} aria-label={expanded ? 'Close Live Activities' : 'Show Live Activities'}>
+      <span className="notch-camera" aria-hidden="true" />
+      {activities.length > 0 and <span className="notch-live-dot" aria-hidden="true" />}
+      <span className="notch-status">{status}</span>
+    </button>
+    {expanded and <div className="notch-panel" aria-label="Live Activities">
+      <div className="notch-panel-heading"><span>LIVE ACTIVITIES</span><span>{activities.length}</span></div>
+      {activities.length == 0 and <p className="notch-empty">Timers, reminders and alarms will appear here.</p>}
+      {activities.map(activity => <div className="notch-activity" key={`${activity.kind}-${activity.kind == 'timer' ? 'active' : activity.kind == 'reminder' ? activity.reminderId : activity.alarmId}`}>
+        <button className="notch-activity-main" onClick={() => {
+          if activity.kind == 'timer' {
+            commands.openApp('clock')
+          } elif activity.kind == 'reminder' {
+            commands.openApp('reminders', { id: activity.reminderId })
+          } else {
+            commands.openApp('clock')
+          }
+          setExpanded(false)
+        }}>
+          <span className={`notch-activity-icon ${activity.kind}`}><Icon name={activity.kind == 'timer' or activity.kind == 'alarm' ? 'clock' : 'reminders'} size={17} /></span>
+          <span className="notch-activity-copy"><strong>{activity.title}</strong><small>{activity.kind == 'timer' ? `${activity.detail} · ${timerText}` : activity.detail}</small></span>
+        </button>
+        {activity.kind == 'timer' and <button className="notch-activity-action" aria-label={activity.deadline == null ? 'Resume timer' : 'Pause timer'} onClick={() => activity.deadline == null ? clock.startTimer(activity.remaining) : clock.pauseTimer()}><Icon name={activity.deadline == null ? 'play' : 'pause'} size={16} /></button>}
+        {activity.kind == 'reminder' and <button className="notch-activity-action" aria-label={`Complete ${activity.title}`} onClick={() => reminders.complete(activity.reminderId)}><Icon name="check" size={17} /></button>}
+      </div>)}
+      <div className="notch-panel-footer"><span>Veynor keeps this panel updated while open</span><button onClick={() => {
+        commands.openApp(timer ? 'clock' : currentReminder ? 'reminders' : 'clock')
+        setExpanded(false)
+      }}>Open</button></div>
+    </div>}
+  </div>)
+}

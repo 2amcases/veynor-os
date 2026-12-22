@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  BACK_HOLD_MS, CLICK_HOLD_MS, START, cursorFrom, handSize, hitTarget, pinchAmount, poseOf, smooth, stepGesture, type Point,
+} from '../src/kernel/gestures'
+
+# Invented hands only: 21 points placed by hand, no camera.
+# The wrist is at the bottom (y 0.8), the hand points up, the hand is 0.2 tall (wrist to middle base).
+const at = (x: number, y: number): Point => ({ x, y, z: 0 })
+
+# Build a hand. `fingers` says how far each fingertip is from the wrist (in hand sizes);
+# `thumb` is the thumb tip's distance from the index tip (in hand sizes).
+const makeHand = (open: boolean[], thumbToIndex: number): Point[] => {
+  const hand: Point[] = Array.from({ length: 21 }, () => at(0.5, 0.8))
+  hand[0] = at(0.5, 0.8)
+  hand[9] = at(0.5, 0.6)
+  # index, middle, ring, pinky: [tip, middle joint]
+  const slots = [[8, 6, 0.44], [12, 10, 0.5], [16, 14, 0.46], [20, 18, 0.4]]
+  slots.forEach(([tip, joint, x], i) => {
+    hand[joint] = at(x, 0.8 - 0.14)
+    hand[tip] = open[i] ? at(x, 0.8 - 0.3) : at(x, 0.8 - 0.1)
+  })
+  hand[5] = at(0.44, 0.65)
+  hand[4] = at(hand[8].x + thumbToIndex * 0.2, hand[8].y)
+  return hand
+}
+const palm = () => makeHand([true, true, true, true], 1.2)
+const fist = () => makeHand([false, false, false, false], 1.2)
+const pinch = () => makeHand([true, false, false, false], 0.1)
+
+test('hand size and pinch amount are measured in the hand\'s own size', () => {
+  assert.ok(Math.abs(handSize(palm()) - 0.2) < 1e-9)
+  assert.ok(pinchAmount(pinch()) < 0.2)
+  assert.ok(pinchAmount(palm()) > 1)
+  const far = palm().map(p => at(0.5 + (p.x - 0.5) * 0.5, 0.5 + (p.y - 0.5) * 0.5))
+  assert.ok(Math.abs(pinchAmount(far) - pinchAmount(palm())) < 1e-9, 'a smaller, farther hand reads the same')
+})
+
+test('poseOf tells palm, pinch and fist apart, and refuses to guess', () => {
+  assert.equal(poseOf(palm()), 'palm')
+  assert.equal(poseOf(pinch()), 'pinch')
+  assert.equal(poseOf(fist()), 'fist')
+  assert.equal(poseOf(makeHand([true, true, false, false], 1.2)), 'none', 'two fingers out is not a gesture')
+  assert.equal(poseOf(null), 'none')
+  assert.equal(poseOf(palm().slice(0, 10)), 'none', 'a half-seen hand is ignored')
+  assert.equal(poseOf(palm().map(() => at(0.5, 0.5))), 'none', 'a collapsed hand is ignored')
+})
+
+test('a pinch has a gap, so it does not flicker at the edge', () => {
+  const edge = makeHand([true, false, false, false], 0.37)
+  assert.ok(pinchAmount(edge) > 0.3 && pinchAmount(edge) < 0.45)
+  assert.notEqual(poseOf(edge, false), 'pinch', 'open hand: not yet a pinch')
+  assert.equal(poseOf(edge, true), 'pinch', 'already pinching: stays a pinch until clearly open')
+})
+
+test('the cursor is mirrored and smoothing eases toward the new spot', () => {
+  const c = cursorFrom(palm(), 'palm')
+  assert.ok(Math.abs(c.x - 0.5) < 1e-9 && Math.abs(c.y - 0.6) < 1e-9)
+  const left = palm().map(p => at(p.x - 0.2, p.y))
+  assert.ok(cursorFrom(left, 'palm').x > 0.5, 'hand moves left in the picture, ring moves right')
+  assert.deepEqual(smooth(null, at(0.2, 0.2)), at(0.2, 0.2))
+  const s = smooth(at(0, 0), at(1, 1), 0.25)
+  assert.ok(Math.abs(s.x - 0.25) < 1e-9 && Math.abs(s.y - 0.25) < 1e-9)
+})
+
+test('a click needs the pinch held, fires once, and needs a let-go to fire again', () => {
+  let state = START
+  const acts: string[] = []
+  const frame = (hand: Point[] | null, t: number) => { const r = stepGesture(state, hand, t); state = r.state; if r.act { acts.push(r.act) } }
+  frame(pinch(), 0)
+  frame(pinch(), CLICK_HOLD_MS - 10)
+  assert.deepEqual(acts, [], 'too short: no click')
+  frame(pinch(), CLICK_HOLD_MS)
+  assert.deepEqual(acts, ['click'])
+  frame(pinch(), 1000)
+  frame(pinch(), 2000)
+  assert.deepEqual(acts, ['click'], 'holding does not repeat')
+  frame(palm(), 2100)
+  frame(pinch(), 2200)
+  frame(pinch(), 2200 + CLICK_HOLD_MS)
+  assert.deepEqual(acts, ['click', 'click'], 'after letting go, a new pinch clicks again')
+})
+
+test('a quick pinch that is gone before the hold time never clicks', () => {
+  let state = START
+  const acts: string[] = []
+  const frame = (hand: Point[] | null, t: number) => { const r = stepGesture(state, hand, t); state = r.state; if r.act { acts.push(r.act) } }
+  frame(pinch(), 0)
+  frame(pinch(), 100)
+  frame(palm(), 120)
+  frame(pinch(), 140)
+  frame(palm(), 260)
+  assert.deepEqual(acts, [], 'a flicker is not a click')
+})
+
+test('a fist means back, but only after a longer hold', () => {
+  let state = START
+  const acts: string[] = []
+  const frame = (hand: Point[] | null, t: number) => { const r = stepGesture(state, hand, t); state = r.state; if r.act { acts.push(r.act) } }
+  frame(fist(), 0)
+  frame(fist(), CLICK_HOLD_MS + 50)
+  assert.deepEqual(acts, [], 'a fist is slower than a click on purpose')
+  frame(fist(), BACK_HOLD_MS)
+  assert.deepEqual(acts, ['back'])
+})
+
+test('losing the hand resets the hold, and there is no cursor without a hand', () => {
+  let state = START
+  const frame = (hand: Point[] | null, t: number) => { const r = stepGesture(state, hand, t); state = r.state; return r }
+  frame(pinch(), 0)
+  const lost = frame(null, 100)
+  assert.equal(lost.cursor, null)
+  assert.equal(lost.pose, 'none')
+  const back = frame(pinch(), 120)
+  assert.equal(back.act, null, 'the hold starts over after the hand returns')
+  assert.equal(frame(pinch(), 120 + CLICK_HOLD_MS).act, 'click')
+})
+
+test('a palm moves the ring and never acts', () => {
+  let state = START
+  for (let t = 0; t < 3000; t += 50) {
+    const r = stepGesture(state, palm(), t)
+    state = r.state
+    assert.equal(r.act, null)
+    assert.ok(r.cursor)
+  }
+})
+
+test('hitTarget says which button the ring is over, with a little give', () => {
+  const targets = [{ x: 0.1, y: 0.1, w: 0.3, h: 0.3 }, { x: 0.6, y: 0.1, w: 0.3, h: 0.3 }]
+  assert.equal(hitTarget(at(0.2, 0.2), targets), 0)
+  assert.equal(hitTarget(at(0.7, 0.3), targets), 1)
+  assert.equal(hitTarget(at(0.5, 0.8), targets), -1, 'empty space is no target')
+  assert.equal(hitTarget(at(0.41, 0.2), targets), 0, 'just outside still counts (slack)')
+  assert.equal(hitTarget(at(0.45, 0.2), targets), -1, 'but not far outside')
+  assert.equal(hitTarget(null, targets), -1, 'no hand, no hit')
+})

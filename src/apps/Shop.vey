@@ -1,0 +1,115 @@
+import { useEffect, useMemo, useState } from 'react'
+import { commands, type AppProps } from '../kernel/system'
+import { clearAppData } from '../kernel/optimize'
+import { REPORT_REASONS, SHOP_PERMISSION_TEXT, checkShopStatus, fetchCode, fetchDetail, fetchDeveloper, fetchShop, goneSkus, installShopApp, installedShopApps, myThumbs, reportInstall, searchListings, sendReport, sendThumb, shopAppId, tintFor, uninstallShopApp, updatesFor, type DeveloperPage, type InstalledShopApp, type ShopListing, type ReportReason, type Thumb } from '../kernel/shopApps'
+import { AppPage, Section, StatusNotice } from './ui'
+
+# The Veynor app shop: free apps made by Veynor developers. Each was checked for leaked keys and data and approved by hand before
+# it was listed. Get downloads the app onto this device. The check is a safety net, not a guarantee. Thumbs are one per app and
+# device, only for apps you installed, with no writing, so there is nothing to moderate.
+export default fn Shop(_: AppProps) {
+  const [apps, setApps] = useState<ShopListing[]>([])
+  const [installed, setInstalled] = useState<InstalledShopApp[]>(installedShopApps)
+  const [state, setState] = useState<'loading' | 'ready' | 'offline'>('loading')
+  const [busy, setBusy] = useState('')
+  const [message, setMessage] = useState('')
+  const [open, setOpen] = useState('')
+  const [query, setQuery] = useState('')
+  const [shots, setShots] = useState<Record<string, string[]>>({})
+  const [thumbs, setThumbs] = useState<Record<string, Thumb>>(myThumbs)
+  const [page, setPage] = useState<DeveloperPage | null>(null)
+  const [gone, setGone] = useState<string[]>(goneSkus)
+  const [reportFor, setReportFor] = useState('')
+  const [reason, setReason] = useState<ReportReason>('harmful')
+  const load = (fresh = false) => {
+    setState('loading')
+    fetchShop(fresh).then(list => { setApps(list); setState('ready') }).catch(() => setState('offline'))
+  }
+  useEffect(() => load(), [])
+  useEffect(() => { void checkShopStatus(true).then(() => setGone(goneSkus())) }, [])
+  const refresh = () => setInstalled(installedShopApps())
+  async fn get(listing: ShopListing) {
+    setBusy(listing.sku); setMessage('')
+    try {
+      const code = await fetchCode(listing.sku)
+      const result = installShopApp({ ...listing, version: code.version }, code)
+      if not result.ok { setMessage(result.reason ?? 'Could not install.'); return }
+      refresh(); commands.toast(`${listing.name} installed`)
+      void reportInstall(listing.sku).then(() => load(true))
+    } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not download the app.') } finally { setBusy('') }
+  }
+  async fn details(sku: string) {
+    if open == sku { setOpen(''); return }
+    setOpen(sku)
+    if not shots[sku] { fetchDetail(sku).then(d => setShots(s => ({ ...s, [sku]: d.shots }))).catch(() => setShots(s => ({ ...s, [sku]: [] }))) }
+  }
+  async fn vote(item: ShopListing, vote: Thumb) {
+    const next = await sendThumb(item.sku, vote)
+    if next == null { setMessage('Could not save your vote. Try again later.'); return }
+    setThumbs(myThumbs())
+    load(true)
+  }
+  async fn report(item: ShopListing) {
+    const ok = await sendReport(item.sku, reason)
+    setReportFor('')
+    setMessage(ok ? 'Thank you. A person will look at it. Nothing happens to the app until they do.' : 'Could not send the report. Try again later.')
+  }
+  async fn openDeveloper(handle: string) {
+    setMessage('')
+    try { setPage(await fetchDeveloper(handle)) } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not open that developer.') }
+  }
+  const updates = updatesFor(installed, apps)
+  const have = (sku: string) => installed.find(a => a.sku == sku)
+  const visible = useMemo(() => searchListings(apps, query), [apps, query])
+  const tile = (sku: string, icon: string) => <span className="webapp-icon" style={{ background: `linear-gradient(145deg, ${tintFor(sku)[0]}, ${tintFor(sku)[1]})` }}>{icon}</span>
+  const card = (item: ShopListing) => <div className="webapp-card" key={item.sku}>
+    {tile(item.sku, item.icon)}
+    <div className="webapp-card-copy"><strong>{item.name}</strong><small>{item.description}</small>
+      <span className="shop-meta"><span>By {item.developerHandle ? <button className="shop-link" onClick={() => void openDeveloper(item.developerHandle!)}>{item.developer}</button> : item.developer}</span><span aria-label={`${item.up} thumbs up, ${item.down} thumbs down, ${item.installs} installs`}>👍 {item.up} · 👎 {item.down} · {item.installs} {item.installs == 1 ? 'install' : 'installs'}</span></span>
+      {open == item.sku and <>
+        {(shots[item.sku] ?? []).length > 0 and <div className="shop-shots">{(shots[item.sku] ?? []).map((s, i) => <img key={i} src={s} alt={`${item.name} screenshot ${i + 1}`} />)}</div>}
+        {item.website and <small><a href={item.website} target="_blank" rel="noopener noreferrer">Website ↗</a></small>}
+        <small>Version {item.version}. {item.uses.length ? `It may ask to ${item.uses.map(u => SHOP_PERMISSION_TEXT[u]).join(', ')}. You decide each time.` : 'It does not ask for the camera, internet or storage.'} Checked for leaked keys and data and approved by hand, which does not prove it is safe.</small>
+      </>}
+      {have(item.sku) and open == item.sku and (reportFor == item.sku
+        ? <span className="shop-meta"><select aria-label="Why are you reporting it?" value={reason} onChange={e => setReason(e.target.value as ReportReason)}>{REPORT_REASONS.map(r => <option key={r.id} value={r.id}>{r.label}</option>)}</select><button className="btn compact" onClick={() => void report(item)}>Send report</button><button className="btn ghost compact" onClick={() => setReportFor('')}>Cancel</button></span>
+        : <span className="shop-meta"><button className="shop-link" onClick={() => setReportFor(item.sku)}>Report this app</button></span>)}
+      {have(item.sku) and <span className="shop-meta">Your vote: <button className="btn ghost compact" aria-pressed={thumbs[item.sku] == 1} onClick={() => void vote(item, 1)}>{thumbs[item.sku] == 1 ? '👍 Voted' : '👍'}</button><button className="btn ghost compact" aria-pressed={thumbs[item.sku] == -1} onClick={() => void vote(item, -1)}>{thumbs[item.sku] == -1 ? '👎 Voted' : '👎'}</button></span>}
+    </div>
+    <button className="btn ghost compact" onClick={() => void details(item.sku)}>{open == item.sku ? 'Less' : 'Details'}</button>
+    {have(item.sku) ? <button className="btn compact" onClick={() => commands.openApp(shopAppId(item.sku))}>Open</button> : <button className="btn primary compact" disabled={busy == item.sku} onClick={() => void get(item)}>{busy == item.sku ? 'Getting…' : 'Get'}</button>}
+  </div>
+  if page {
+    return <AppPage title="Developer">
+      <button className="btn ghost compact" onClick={() => setPage(null)}>← Back to the shop</button>
+      <div className="webapp-hero"><span className="webapp-hero-mark">◉</span><div><span className="eyebrow">DEVELOPER</span><h2>{page.name}</h2>{page.bio ? <p>{page.bio}</p> : <p className="muted">No bio yet.</p>}</div></div>
+      {message and <StatusNotice kind="error">{message}</StatusNotice>}
+      <Section label={`Apps (${page.apps.length})`}>
+        {page.apps.length == 0 and <StatusNotice kind="empty">No apps in the shop yet.</StatusNotice>}
+        <div className="webapp-list">{page.apps.map(card)}</div>
+      </Section>
+    </AppPage>
+  }
+  return <AppPage title="App Shop">
+    <div className="webapp-hero"><span className="webapp-hero-mark">▣</span><div><span className="eyebrow">VEYNOR APP SHOP</span><h2>Free apps, checked first.</h2><p>Made by Veynor developers. Each one was checked for leaked keys and data and approved by hand before it was listed.</p></div></div>
+    {message and <StatusNotice kind="error">{message}</StatusNotice>}
+    {installed.length > 0 and <Section label={`On this device (${installed.length})`}>
+      <div className="webapp-list">{installed.map(item => <div className="webapp-card" key={item.sku}>
+        {tile(item.sku, item.icon)}
+        <div className="webapp-card-copy"><strong>{item.name}</strong><small>{gone.includes(item.sku) ? 'Taken down from the shop. It does not run any more.' : `Version ${item.version}${updates.includes(item.sku) ? ' · update available' : ''}`}</small></div>
+        {updates.includes(item.sku) and not gone.includes(item.sku) and <button className="btn primary compact" disabled={busy == item.sku} onClick={() => { const l = apps.find(a => a.sku == item.sku); if l { void get(l) } }}>{busy == item.sku ? 'Updating…' : 'Update'}</button>}
+        {not gone.includes(item.sku) and <button className="btn compact" onClick={() => commands.openApp(shopAppId(item.sku))}>Open</button>}
+        <button className="btn ghost compact" onClick={() => { uninstallShopApp(item.sku); clearAppData(shopAppId(item.sku)); refresh(); commands.toast(`${item.name} removed`) }}>Remove</button>
+      </div>)}</div>
+    </Section>}
+    <Section label="All apps">
+      <input className="field" type="search" aria-label="Search apps" placeholder="Search apps" value={query} onChange={e => setQuery(e.target.value)} />
+      {state == 'loading' and <StatusNotice kind="loading">Loading the shop…</StatusNotice>}
+      {state == 'offline' and <StatusNotice kind="offline" action={<button className="btn compact" onClick={() => load(true)}>Try again</button>}>The shop is not reachable. Check your connection.</StatusNotice>}
+      {state == 'ready' and apps.length == 0 and <StatusNotice kind="empty">No apps in the shop yet. Developers are still getting started.</StatusNotice>}
+      {state == 'ready' and apps.length > 0 and visible.length == 0 and <StatusNotice kind="empty">No app matches “{query}”.</StatusNotice>}
+      <div className="webapp-list">{visible.map(card)}</div>
+    </Section>
+    <p className="muted small">Shop apps are free. They run in a locked frame with no network of their own and can only use the camera, internet or storage after you allow it. Thumbs count one per app and device, and only for apps you installed. Change permissions any time in Settings → Privacy.</p>
+  </AppPage>
+}
