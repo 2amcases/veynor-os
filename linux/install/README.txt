@@ -33,3 +33,8 @@ THE WAY BACK
 
 Webcam hand tracking (optional): bash veynor-install.sh --webcam
 The camera stays off until you turn on Gesture Control. Video never leaves your computer.
+
+LICENSE AND SOURCE CODE
+Veynor OS is free software under the GNU GPL, version 3 (see LICENSE). It comes with no warranty.
+The full source code: https://github.com/2amcases/veynor-os
+Parts made by other people, and their licenses: THIRD_PARTY_NOTICES.txt

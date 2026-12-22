@@ -35,7 +35,7 @@ the Rust `Cargo.lock` (106 crates, not yet checked one by one) and files in `pub
 | `linux/desktop/classic-lock/aurora.png` | Mambru's own, drawn by `make-wallpaper.mjs` beside it | none needed |
 | `public/*.svg`, `vscode-vey/icon.svg`, `linux/desktop/probro/probro.svg` | Mambru's own logos | code licence doesn't cover trademarks — say so in README |
 | Python: `mediapipe` (Apache-2.0), `python-xlib` (LGPL-2.1) | pip | fine; installed on the user's PC, not bundled |
-| Rust crates (106) | not checked yet | run `cargo install cargo-license && cargo license` in `linux/handtrack/rust` |
+| Rust crates in `vhand` and `vhand-send` (83 for Linux) | MIT, Apache-2.0, BSD-3-Clause, Unicode-3.0 or Unlicense (checked 2026-12-22) | fine with GPL-3.0; `linux/install/collect-licenses.mjs` puts every text in the download |
 
 ## On-screen keyboard word list (`public/keyboard/en.txt`)
 
