@@ -32,7 +32,7 @@ the Rust `Cargo.lock` (106 crates, not yet checked one by one) and files in `pub
 | `public/mediapipe/wasm/*` | MediaPipe, Apache-2.0 | keep; include Apache notice |
 | `public/models/hand_landmarker.task`, `blaze_face_short_range.tflite` | Google MediaPipe models, Apache-2.0 (per MediaPipe model cards) | confirm model card, add attribution line |
 | Map tiles `tile.openstreetmap.org` | OSM data ODbL; tile use policy | show "© OpenStreetMap contributors" on the map; heavy use needs our own tile server |
-| `linux/desktop/classic-lock/aurora.png` | **unknown origin** | Chris: did you make it? If not, replace it before publishing |
+| `linux/desktop/classic-lock/aurora.png` | Mambru's own, drawn by `make-wallpaper.mjs` beside it | none needed |
 | `public/*.svg`, `vscode-vey/icon.svg`, `linux/desktop/probro/probro.svg` | Mambru's own logos | code licence doesn't cover trademarks — say so in README |
 | Python: `mediapipe` (Apache-2.0), `python-xlib` (LGPL-2.1) | pip | fine; installed on the user's PC, not bundled |
 | Rust crates (106) | not checked yet | run `cargo install cargo-license && cargo license` in `linux/handtrack/rust` |
