@@ -1,8 +1,8 @@
 # Second Screen: pairing relay plan (no copying long codes)
 
-Status: **BACKEND DEPLOYED 2026-11-10 (commit ff7a11c on mambru-backend `main`, live at https://mega-backend-production.up.railway.app/api/second-screen). The OS side is built and tested locally and was released 2026-11-12 as a public test build at https://chriscancod.github.io/veynor-os-web/ (built files only; the OS source repo is still uncommitted).** Chris's answers: (1) same Wi-Fi only, yes; (2) keep the long manual codes as the offline fallback, yes; (3) a "your devices" list, yes, but it needs account plumbing and is the next step, not built yet.
+Status: **BACKEND DEPLOYED 2026-11-10 (commit ff7a11c on mambru-backend `main`, live at https://mega-backend-production.up.railway.app/api/second-screen). The OS side is built and tested locally and was released 2026-11-12 as a public test build on the web (built files only; the OS source repo is still uncommitted).** Decisions: (1) same Wi-Fi only, yes; (2) keep the long manual codes as the offline fallback, yes; (3) a "your devices" list, yes, but it needs account plumbing and is the next step, not built yet.
 
-What exists now: backend `mambru-backend/lib/screenRooms.js`, `routes/secondScreen.js` (mounted at `/api/second-screen` in `server.js`), `test/screenRooms.test.js` (10 tests); OS `src/kernel/secondScreenRelay.vey`, link and screen changes, `test/secondScreenRelay.test.vey` (8 tests). Verified with two browser windows against a local copy of the relay: short code, matching numbers, video, offline fallback, room deleted after use. **Deployed with Chris's go-ahead. Live check passed: create, join, answer, collect once, room deleted, and the browser preflight. The full backend suite could not be run here because most tests need a test Postgres (158 of 164 failures say so; the rest are coupon-race tests needing the same database, plus an unrelated clientip test). The 107 runnable tests all pass, including the 10 relay tests.**
+What exists now: backend `mambru-backend/lib/screenRooms.js`, `routes/secondScreen.js` (mounted at `/api/second-screen` in `server.js`), `test/screenRooms.test.js` (10 tests); OS `src/kernel/secondScreenRelay.vey`, link and screen changes, `test/secondScreenRelay.test.vey` (8 tests). Verified with two browser windows against a local copy of the relay: short code, matching numbers, video, offline fallback, room deleted after use. **Deployed with approval. Live check passed: create, join, answer, collect once, room deleted, and the browser preflight. The full backend suite could not be run here because most tests need a test Postgres (158 of 164 failures say so; the rest are coupon-race tests needing the same database, plus an unrelated clientip test). The 107 runnable tests all pass, including the 10 relay tests.**
 Part of roadmap item 6. The Wi-Fi version it improves is described in `SECOND_SCREEN.md`.
 
 ## The problem
@@ -47,11 +47,11 @@ No copying, no pasting. The manual codes stay as a fallback for offline use (tha
 - Manual: two real devices on one Wi-Fi using only the short code.
 
 ## Rules for shipping it (from the money and safety rules)
-- A backend change deploys when pushed to `main` on the Mega repo. **Do not push or deploy without Chris's go-ahead**, and run the backend tests plus a local two-window test first.
+- A backend change deploys when pushed to `main` on the Mega repo. **Do not push or deploy without approval**, and run the backend tests plus a local two-window test first.
 - No new paid service, no new account, no user data stored. If a TURN server is ever added later, that costs money and needs a separate decision.
 - Parent check before release: this adds a server step to a feature that shares a screen. A grown-up should read the privacy line shown to the user.
 
-## Open questions for Chris
+## Open questions
 1. Is the relay allowed to be the only path when the devices are on different networks, or must it stay same-Wi-Fi only? (Different networks needs STUN/TURN, which is a cost and a bigger privacy change. Recommendation: stay same-Wi-Fi for now.)
 2. Keep the long manual codes as an offline fallback? (Recommendation: yes. It is the no-internet path.)
 3. Should a signed-in Night.inc user also see "Your devices" and tap one instead of typing a code? (Nicer, but needs account plumbing. Recommendation: later.)
@@ -64,4 +64,4 @@ About 1 to 2 focused days: relay and backend tests (0.5 to 1 day), client change
 2. Client relay file plus tests.
 3. UI choice and fallback.
 4. Two-window verification.
-5. Chris reviews, then and only then a backend commit and deploy.
+5. Review, then and only then a backend commit and deploy.

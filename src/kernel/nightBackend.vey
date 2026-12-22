@@ -1,4 +1,4 @@
-# The existing Mega Night Inc service, maintained in chriscancod/mambru-backend.
+# The existing Mega Night Inc service, maintained in the mambru-backend repo.
 # No model key or app secret belongs in the browser.
 # VITE_NIGHT_BACKEND_URL points a development build at a copy of the backend running on your own computer. Production builds leave it unset.
 export const NIGHT_BACKEND_URL = import.meta.env?.VITE_NIGHT_BACKEND_URL or 'https://mega-backend-production.up.railway.app'

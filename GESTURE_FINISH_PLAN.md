@@ -242,7 +242,7 @@ Original plan:
 - Parts B–H of GESTURE_TEST_CHECKLIST.md must be tested on this build, not the earlier ones.
 
 ### Done 2026-12-14: Linux password in Settings
-- Settings → Privacy & security → Passcode changes the Linux login password (4-character minimum after "Allow short passwords"). Confirmed working by Chris in the VM.
+- Settings → Privacy & security → Passcode changes the Linux login password (4-character minimum after "Allow short passwords"). Confirmed working in the VM.
 - The VM had no polkit agent, so pkexec failed; veynor-workspace now starts /usr/bin/lxpolkit first. Undo the rule change: `sudo sh ~/.local/share/veynor-linux/veynor-password-policy --undo`.
 
 ### Done 2026-12-14: dock and Mac status
@@ -254,7 +254,7 @@ Original plan:
 - Safety: install never changes the login desktop; make-default needs a passing self-test (24 h, same version) and one real Veynor login; rescue works from a text console.
 - Real PC mode (~/.config/veynor/host-mode = local): Settings joins Wi-Fi (nmcli) and pairs Bluetooth (bluetoothctl) from a fixed action list; webcam tracker runs locally via veynor-hand-local.
 - `linux/desktop/workspace/serve.py` added to the repo (it only existed inside the VM before).
-- Tested: `--check` passed in the Debian 13 VM. Full install on a clean machine: NOT yet tested. Paywall: not built (needs mom for payments + site hosting info).
+- Tested: `--check` passed in the Debian 13 VM. Full install on a clean machine: NOT yet tested. Paywall: not built (needs payments + site hosting info).
 
 ### 2026-12-15: full install tested on a clean Debian 13 VM ("Veynor Install Test" in UTM)
 - Made from Debian's official generic cloud image + cloud-init (user `tester`, SSH key ~/veynor-builds/testvm/key, test-only auto-login). Files in ~/veynor-builds/testvm/ (ssh.sh logs in).

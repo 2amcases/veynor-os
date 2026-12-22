@@ -2,7 +2,7 @@
 
 Status (2026-11-10): **Wi-Fi version built and tested in the browser between two Veynor OS windows.** The USB-C cable version is not built; it needs real hardware. Nothing is committed or deployed.
 
-## What Chris asked for
+## What was asked for
 - Main computer is another **Veynor device** (Veynor to Veynor only).
 - **Wi-Fi now, cable later.** Touch and keyboard from the second device are part of version 1.
 - Wi-Fi may use the internet; "that's why we have the cables" means the cable is the private, offline path.
@@ -16,7 +16,7 @@ Open **Second Screen** (Start menu). One device chooses **Share this screen**, t
 5. A red dot sits in the host's menu bar while sharing. Pressing it stops the share. Locking the host stops it too. The host can also press Stop, or end the share from the browser's own sharing bar.
 
 ## Short code (added 2026-11-10, local only)
-The host can press **Make a short code** (for example `K7M 2QX`); the other device types it. A small relay on the Mega backend passes only the two connection messages. The picture, touches and keys still go straight between the two devices. If the relay cannot be reached, the app says so and the long copy-and-paste code still works. Plan and rules: `SECOND_SCREEN_RELAY_PLAN.md`. **The backend relay is live (deployed 2026-11-10, commit ff7a11c).** The OS side was released 2026-11-12 as a public test build at https://chriscancod.github.io/veynor-os-web/, so the short code works there too.
+The host can press **Make a short code** (for example `K7M 2QX`); the other device types it. A small relay on the Mega backend passes only the two connection messages. The picture, touches and keys still go straight between the two devices. If the relay cannot be reached, the app says so and the long copy-and-paste code still works. Plan and rules: `SECOND_SCREEN_RELAY_PLAN.md`. **The backend relay is live (deployed 2026-11-10, commit ff7a11c).** The OS side was released 2026-11-12 as a public test build on the web, so the short code works there too.
 
 ## Safety rules built in
 - No servers: the devices swap codes by hand and connect directly (WebRTC with no outside servers), so both must be on the same Wi-Fi and the picture never leaves that network.
@@ -54,6 +54,6 @@ A browser cannot route video over USB-C (see HARDWARE_AND_BACKEND_NOTES.md). The
 
 ## Next steps (in order)
 1. Test on two real devices on one Wi-Fi.
-2. Ask Chris whether to build a code-free pairing (a Night Inc relay) so the codes need not be copied. That needs a backend route and a privacy review, since the picture would travel through a server.
+2. Decide whether to build a code-free pairing (a Night Inc relay) so the codes need not be copied. That needs a backend route and a privacy review, since the picture would travel through a server.
 3. A true extended desktop (second virtual screen) instead of a copy.
 4. Cable transport once hardware exists.

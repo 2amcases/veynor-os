@@ -148,6 +148,6 @@ export default fn GestureLab(props: AppProps) {
       <span><b>{backs}</b> back</span>
       <span><b>{clock}</b> time</span>
     </div>
-    <p className="gl-note">Accident test: leave it on for 5 minutes while you move around and talk with your hands. Stray clicks should stay at 0. If one appears, tell Chris which motion caused it.</p>
+    <p className="gl-note">Accident test: leave it on for 5 minutes while you move around and talk with your hands. Stray clicks should stay at 0. If one appears, note which motion caused it.</p>
   </div>
 }

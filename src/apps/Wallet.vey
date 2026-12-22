@@ -5,8 +5,8 @@ import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '.
 import { createStore } from '../kernel/store'
 import { AppPage, EmptyState, Section, StatusNotice } from './ui'
 
-# WALLET (2026-10-01, Chris: "add a Finance app accpect to the wallet") —
-# new app, built in two parts from the start per Chris's own answer: Cards
+# WALLET (2026-10-01, with a finance part) —
+# new app, built in two parts from the start as decided: Cards
 # & Passes (loyalty cards, IDs, tickets — stored info, not a real payment
 # method) and Finance (manual balance/transactions, budget categories,
 # one savings goal). Financial data stays local and manual-entry only —

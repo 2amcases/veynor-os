@@ -61,7 +61,7 @@ test('well-formed touch, mouse, wheel, key and text messages are accepted exactl
   assert.deepEqual(readMessage(JSON.stringify({ t: 'key', a: 'down', key: 'a', mods: { shift: true } })), { t: 'key', a: 'down', key: 'a', mods: { shift: true, ctrl: false, alt: false, meta: false } })
   assert.deepEqual(readMessage(JSON.stringify({ t: 'key', a: 'up', key: 'Backspace', mods: {} }))?.t, 'key')
   assert.deepEqual(readMessage(JSON.stringify({ t: 'text', s: 'hi 👋' })), { t: 'text', s: 'hi 👋' })
-  assert.deepEqual(readMessage(JSON.stringify({ t: 'hello', name: 'Chris tablet', width: 1280, height: 800 })), { t: 'hello', name: 'Chris tablet', width: 1280, height: 800 })
+  assert.deepEqual(readMessage(JSON.stringify({ t: 'hello', name: 'Test tablet', width: 1280, height: 800 })), { t: 'hello', name: 'Test tablet', width: 1280, height: 800 })
   assert.deepEqual(readMessage('{"t":"bye"}'), { t: 'bye' })
 })
 
