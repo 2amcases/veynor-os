@@ -19,11 +19,15 @@ set_ids() {
   xfconf-query -c xfce4-panel -p "/panels/$PANEL/plugin-ids" --force-array $args
 }
 
+# Restart the panel to show the change. First login and uninstall make several changes and restart it
+# once themselves (VEYNOR_PANEL_RESTART=no): overlapping restarts pop up "Failed to restart the panel".
+restart_panel() { [ "${VEYNOR_PANEL_RESTART:-yes}" = no ] || xfce4-panel -r >/dev/null 2>&1 & }
+
 if [ "${1:-}" = "--undo" ]; then
   LAST=$(ls -d "$BACKUPS"/dock-* 2>/dev/null | sort | tail -1)
   [ -n "$LAST" ] && [ -f "$LAST/plugin-ids" ] || { echo "No dock backup to restore."; exit 1; }
   set_ids "$(cat "$LAST/plugin-ids")"
-  xfce4-panel -r >/dev/null 2>&1 &
+  restart_panel
   echo "Dock restored from $LAST. (Docklike stays installed but is no longer in the dock.)"
   exit 0
 fi
@@ -112,7 +116,7 @@ if [ "$MODE" = tasklist ]; then
   done
   [ -n "$LAST_LAUNCHER" ] || ORDER="$ORDER$NEWL $TASK"
   set_ids "$ORDER"
-  xfce4-panel -r >/dev/null 2>&1 &
+  restart_panel
   echo "Dock updated: open windows show as icons in the dock (this release has no Docklike)."
   echo "Pin an app: right-click it in the app menu, then \"Add to panel\"."
   echo "Undo: sh $HOME/.local/share/veynor-linux/veynor-dock --undo"
@@ -135,7 +139,7 @@ for id in $OLD; do
 done
 [ "$PLACED" = yes ] || ORDER="$ORDER $NEW"
 set_ids "$ORDER"
-xfce4-panel -r >/dev/null 2>&1 &
+restart_panel
 echo "Dock updated: open windows show in the dock, and right-click any app to pin or unpin it."
 echo "Pinned: $(echo "$PINS" | tr ';' '\n' | sed 's#.*/##; s#\.desktop##' | tr '\n' ' ')"
 echo "Undo: sh $HOME/.local/share/veynor-linux/veynor-dock --undo"

@@ -150,6 +150,27 @@ check "veynor-first-login syntax" sh -n "$HERE/veynor-first-login"
 check "veynor-hand-local syntax" sh -n "$ROOT/linux/handtrack/veynor-hand-local"
 check "veynor-dock syntax" sh -n "$ROOT/linux/desktop/workspace/veynor-dock"
 
+echo "── first login"
+# Overlapping "xfce4-panel -r" calls pop up "Failed to restart the panel", so there must be exactly one.
+newhome 11; P="$T/bin11"; REL11="$T/rel11"; mkdir -p "$P" "$REL11" "$H/.config/autostart"; : > "$T/restarts11"
+W="$ROOT/linux/desktop/workspace"
+cp "$W/veynor-dock" "$W/veynor-fullscreen" "$LIN/"
+printf 'import os, subprocess\nif os.environ.get("VEYNOR_PANEL_RESTART") != "no": subprocess.run(["xfce4-panel", "-r"])\n' > "$REL11/install-launchers.py"
+fake11() { printf '#!/bin/bash\n%s\n' "$2" > "$P/$1"; chmod +x "$P/$1"; }
+fake11 sleep 'exit 0'
+fake11 pgrep 'exit 0'
+fake11 dpkg 'exit 1'
+fake11 apt-cache 'exit 0'
+fake11 notify-send 'exit 0'
+fake11 xfce4-panel 'echo "$*" >> "'"$T/restarts11"'"'
+fake11 xfconf-query 'case "$*" in *" -s "*) exit 0;; *" -l"*) printf "/panels/panel-1/x\n/panels/panel-2/x\n";; *plugin-ids) printf "Value is an array with 1 items:\n\n5\n";; *plugin-5) echo launcher;; *) exit 1;; esac'
+HOME="$H" PATH="$P:$PATH" sh "$HERE/veynor-first-login" "$REL11"; sleep 1
+check "first login sets up the dock" grep -q "Dock updated" "$H"/veynor-backups/first-login-*.log
+check "first login lets apps use the whole screen" grep -q "whole screen now" "$H"/veynor-backups/first-login-*.log
+check "first login restarts the panel exactly once" [ "$(grep -c -- -r "$T/restarts11")" -eq 1 ]
+check "first login is marked done" [ -s "$LIN/first-login-done" ]
+for f in install-launchers.py rollback-launchers.py; do check "$f leaves the restart to first login and uninstall" grep -q VEYNOR_PANEL_RESTART "$W/$f"; done
+
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"
 fake systemctl 'case "$*" in *getty*) echo masked;; *) echo enabled;; esac'

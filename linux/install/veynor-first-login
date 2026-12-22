@@ -10,10 +10,15 @@ mkdir -p "$HOME/veynor-backups"
 i=0
 while ! pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
 sleep 3
+# Make every change first, then restart the panel once.
+export VEYNOR_PANEL_RESTART=no
 {
   python3 "$REL/install-launchers.py" "$REL/linux-launchers.json" "$HOME/veynor-backups/launchers-$(date +%Y%m%d-%H%M%S)"
   sh "$LIN/veynor-dock"
   sh "$LIN/veynor-fullscreen"
+  xfce4-panel -r
+  sleep 2; i=0
+  while ! pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
 } >"$LOG" 2>&1
 # Mark the first login as done only if the desktop really came up (veynor-make-default needs it).
 if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ -x "$HOME/.local/bin/veynor-workspace" ]; then

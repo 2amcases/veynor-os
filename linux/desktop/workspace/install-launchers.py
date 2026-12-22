@@ -202,7 +202,8 @@ def main():
         print('Super+Z is already bound; use Undo in Gesture Control instead.')
 
     subprocess.run(['update-desktop-database', str(APPS)], check=False)
-    subprocess.run(['xfce4-panel', '-r'], check=False)
+    if os.environ.get('VEYNOR_PANEL_RESTART') != 'no':  # the caller restarts it once itself
+        subprocess.run(['xfce4-panel', '-r'], check=False)
     print(f'{len(launchers)} Veynor menu entries installed. Backup: {backup}')
 
 

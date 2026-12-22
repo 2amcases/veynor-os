@@ -45,10 +45,12 @@ case "${1:-}" in
       sudo apparmor_parser -R /etc/apparmor.d/veynor-workspace 2>/dev/null || true
       sudo rm -f /etc/apparmor.d/veynor-workspace
     fi
+    export VEYNOR_PANEL_RESTART=no   # several panel changes, one restart at the end
     [ -x "$LIN/veynor-dock" ] && sh "$LIN/veynor-dock" --undo || true
     [ -x "$LIN/veynor-fullscreen" ] && sh "$LIN/veynor-fullscreen" --undo || true
     L=$(ls -d "$HOME"/veynor-backups/launchers-* 2>/dev/null | sort | tail -1 || true)
     [ -n "$L" ] && [ -f "$REL/rollback-launchers.py" ] && python3 "$REL/rollback-launchers.py" "$L" || true
+    if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null; then xfce4-panel -r || true; fi
     echo "Done. Debian/Ubuntu packages (Xfce, NetworkManager, BlueZ...) were left installed."
     exit 0 ;;
   *) echo "Usage: bash veynor-install.sh [--webcam | --check | --uninstall]"; exit 2 ;;

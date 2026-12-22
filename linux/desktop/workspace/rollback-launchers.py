@@ -4,6 +4,7 @@
 Removes the entries it created, puts every backed-up file back (old Workspace launchers,
 the dock entry) and restores the dock V's items. Notes and WebKit data are never touched.
 """
+import os
 import json
 import shutil
 import subprocess
@@ -39,5 +40,6 @@ if isinstance(undo, dict):
     current = subprocess.run(args, capture_output=True, text=True)
     if current.returncode == 0 and current.stdout.rstrip('\n') == undo['installed']:
         subprocess.run(args + ['-r'], check=True)
-subprocess.run(['xfce4-panel', '-r'], check=False)
+if os.environ.get('VEYNOR_PANEL_RESTART') != 'no':  # the caller restarts it once itself
+    subprocess.run(['xfce4-panel', '-r'], check=False)
 print('Veynor menu entries removed and previous launchers restored.')

@@ -12,6 +12,10 @@ panels() {
   xfconf-query -c xfce4-panel -l 2>/dev/null | sed -n 's#^/panels/\(panel-[0-9]*\)/.*#\1#p' | sort -u
 }
 
+# Restart the panel to show the change. First login and uninstall make several changes and restart it
+# once themselves (VEYNOR_PANEL_RESTART=no): overlapping restarts pop up "Failed to restart the panel".
+restart_panel() { [ "${VEYNOR_PANEL_RESTART:-yes}" = no ] || xfce4-panel -r >/dev/null 2>&1 & }
+
 if [ "${1:-}" = "--undo" ]; then
   LAST=$(ls -d "$BACKUPS"/fullscreen-* 2>/dev/null | sort | tail -1)
   [ -n "$LAST" ] && [ -f "$LAST/autohide" ] || { echo "No backup to restore."; exit 1; }
@@ -22,7 +26,7 @@ if [ "${1:-}" = "--undo" ]; then
       xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" -n -t uint -s "$value"
     fi
   done < "$LAST/autohide"
-  xfce4-panel -r >/dev/null 2>&1 &
+  restart_panel
   echo "Panels restored from $LAST."
   exit 0
 fi
@@ -44,5 +48,5 @@ for panel in $LIST; do
   # 1 = hide intelligently: hidden while a window overlaps the panel.
   xfconf-query -c xfce4-panel -p "/panels/$panel/autohide-behavior" -n -t uint -s 1
 done
-xfce4-panel -r >/dev/null 2>&1 &
+restart_panel
 echo "Apps can use the whole screen now. Undo: sh $HOME/.local/share/veynor-linux/veynor-fullscreen --undo"
