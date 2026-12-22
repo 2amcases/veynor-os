@@ -16,6 +16,7 @@ import { AppGlyph } from '../shell/icons'
 import { AppPage, Section } from './ui'
 import { SettingsLayout, SettingsGroup } from './SettingsLayout'
 import { BluetoothSection } from './BluetoothSettings'
+import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
 import { AssistantSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
 export default fn Settings({ target }: AppProps) {
@@ -136,6 +137,7 @@ export default fn Settings({ target }: AppProps) {
       </div>
     </Section>
     </SettingsGroup>
+    <SettingsGroup category="apps"><KeyboardSection /></SettingsGroup>
     <SettingsGroup category="appearance">
     <Section label="Home folders">
       <p className="muted small">Group apps into folders on your phone or tablet home screen.</p>
@@ -210,8 +212,8 @@ export default fn Settings({ target }: AppProps) {
       </div>
       <div className="segmented" aria-label="Anti-theft idle lock time">{([1, 5, 15] as const).map(minutes => <button key={minutes} className={theft.idleLockMinutes == minutes ? 'on' : ''} aria-pressed={theft.idleLockMinutes == minutes} disabled={not theft.enabled} onClick={() => setAntiTheftIdleLock(minutes)}>{minutes} min</button>)}</div>
       <p className="muted small">Uses the Veynor passcode. This timer applies while protection is on; the regular auto-lock setting still applies when it is off.</p>
-      <label className="field-label">Recovery message<input className="field" maxLength={100} placeholder="Please call if found. Thank you!" aria-label="Lost device recovery message" value={recovery.message} onChange={event => setRecovery({ ...recovery, message: event.target.value })} /></label>
-      <label className="field-label">Contact information<input className="field" maxLength={80} placeholder="Email or alternate phone number" aria-label="Lost device recovery contact" value={recovery.contact} onChange={event => setRecovery({ ...recovery, contact: event.target.value })} /></label>
+      <label className="field-label">Recovery message<input className="field" maxLength={100} placeholder="Please call if found. Thank you!" aria-label="Lost device recovery message" data-no-learn="" value={recovery.message} onChange={event => setRecovery({ ...recovery, message: event.target.value })} /></label>
+      <label className="field-label">Contact information<input className="field" maxLength={80} placeholder="Email or alternate phone number" aria-label="Lost device recovery contact" data-no-learn="" value={recovery.contact} onChange={event => setRecovery({ ...recovery, contact: event.target.value })} /></label>
       <div className="row gap"><button className="btn ghost" onClick={() => {
         setRecoveryDetails(recovery.message, recovery.contact)
         commands.toast('Recovery details saved')

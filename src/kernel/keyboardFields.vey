@@ -1,0 +1,83 @@
+import type { FieldLayout } from './keyboardLayout'
+
+# What the keyboard may do in a given text box. Everything starts off, and a box has to qualify for each
+# kind of help, so a box nobody thought about gets a keyboard and nothing remembers it.
+
+export interface FieldInfo {
+  tag: string;                // input, textarea or div (contenteditable)
+  type: string;
+  inputMode: string;          // as the app wrote it
+  autocomplete: string;
+  autocapitalize: string;
+  autocorrect: string;
+  spellcheck: boolean;
+  readOnly: boolean;
+  disabled: boolean;
+  editable: boolean;          // contenteditable
+  noLearn: boolean;           // data-no-learn on the box or around it
+  label: string;              // aria-label, placeholder, name, id and data-kb-hint together
+}
+export interface Policy {
+  keyboard: boolean;
+  layout: FieldLayout;
+  suggest: boolean;
+  learn: boolean;
+  correct: boolean;
+  autoCap: boolean;
+  glide: boolean;
+  popups: boolean;
+  shortcuts: boolean;
+  punctuate: boolean;         // double space types a full stop
+}
+export interface TypingSettings { suggestions: boolean; autocorrect: boolean; glide: boolean; learn: boolean }
+
+const TYPES = ['', 'text', 'search', 'email', 'url', 'tel', 'number', 'password']
+const SECRET_LABEL = /pass ?(word|code|phrase)|\bpin\b|\bcvv\b|\bcvc\b|security code|card number|one[- ]?time|verification|\botp\b|\btoken\b|\bsecret\b|private key|recovery (code|key)|pairing code|answer code|\bmadi\b|\bssn\b|social security|account number|routing/i
+const SECRET_AUTOCOMPLETE = /password|one-time-code|cc-|webauthn/i
+
+export const isSecretField = (f: FieldInfo) => f.type == 'password' or SECRET_AUTOCOMPLETE.test(f.autocomplete) or SECRET_LABEL.test(f.label)
+
+export fn layoutFor(f: FieldInfo): FieldLayout {
+  if f.type == 'email' or f.inputMode == 'email' {
+    return 'email'
+  }
+  if f.type == 'url' or f.inputMode == 'url' {
+    return 'url'
+  }
+  if f.type == 'tel' or f.inputMode == 'tel' {
+    return 'tel'
+  }
+  if f.type == 'number' or f.inputMode == 'decimal' {
+    return 'decimal'
+  }
+  if f.inputMode == 'numeric' {
+    return 'numeric'
+  }
+  return 'text'
+}
+
+export fn policyFor(f: FieldInfo, settings: TypingSettings): Policy {
+  const policy: Policy = { keyboard: false, layout: layoutFor(f), suggest: false, learn: false, correct: false, autoCap: false, glide: false, popups: false, shortcuts: false, punctuate: false }
+  const textual = f.editable or f.tag == 'textarea' or f.tag == 'input' and TYPES.includes(f.type)
+  if not textual or f.readOnly or f.disabled or f.inputMode == 'none' {
+    return policy
+  }
+  policy.keyboard = true
+  if isSecretField(f) {
+    return policy
+  }
+  policy.popups = true
+  # Numbers, addresses and anything marked private get keys and nothing else.
+  if policy.layout != 'text' or f.noLearn {
+    return policy
+  }
+  const prose = f.type != 'search'
+  policy.suggest = settings.suggestions
+  policy.glide = settings.glide
+  policy.shortcuts = true
+  policy.learn = settings.learn and prose and f.spellcheck
+  policy.correct = settings.autocorrect and prose and f.spellcheck and f.autocorrect != 'off'
+  policy.autoCap = prose and f.spellcheck and f.autocapitalize != 'off' and f.autocapitalize != 'none'
+  policy.punctuate = prose and f.spellcheck
+  return policy
+}

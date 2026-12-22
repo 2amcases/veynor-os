@@ -1,0 +1,111 @@
+import { isBlockedWord } from './keyboardBlock'
+import { EXTRA_WORDS } from './keyboardWords'
+
+# The dictionary in memory, read from the compact file that tools/keyboard-words.vey writes:
+#   VKW1            a header
+#   =207            the weight of the words that follow (20 x log10 of the use count)
+#   the             one word a line, most used first
+#   @               then, for common words, what tends to come next:
+#   0 5 9 1c        line numbers of words in base 36: the word, then its followers, best first
+export interface Lexicon {
+  words: string[];                  // written the way they should appear
+  weights: number[];
+  ids: Map<string, number>;         // lower-case spelling to index
+  keys: string[];                   // letters only, lower case
+  masks: number[];                  // which letters a to z each key has, to skip hopeless words quickly
+  order: number[];                  // indices sorted by keys, for prefix search
+  lengths: Map<number, number[]>;   // key length to indices, for autocorrect
+  follow: Map<number, string>;      // index to its followers, still unparsed
+}
+
+export const lettersOf = (word: string) => word.toLowerCase().replace(/['’-]/g, '')
+
+export fn letterMask(key: string): number {
+  let mask = 0
+  for (let i = 0; i < key.length; i++) {
+    mask |= 1 << ((key.charCodeAt(i) - 97) & 31)
+  }
+  return mask
+}
+
+export fn parseLexicon(data: string): Lexicon {
+  const lines = data.split('\n')
+  if lines[0] != 'VKW1' {
+    throw new Error('Not a keyboard word file')
+  }
+  const lex: Lexicon = { words: [], weights: [], ids: new Map(), keys: [], masks: [], order: [], lengths: new Map(), follow: new Map() }
+  const add = (word: string, weight: number) => {
+    lex.ids.set(word.toLowerCase(), lex.words.length)
+    lex.words.push(word)
+    lex.weights.push(weight)
+  }
+  let weight = 0
+  let at = 1
+  while at < lines.length and lines[at] != '@' {
+    const line = lines[at]
+    at += 1
+    if line.startsWith('=') {
+      weight = Number(line.slice(1))
+    } elif line {
+      add(line, weight)
+    }
+  }
+  for (let i = at + 1; i < lines.length; i++) {
+    const space = lines[i].indexOf(' ')
+    if space > 0 {
+      lex.follow.set(parseInt(lines[i].slice(0, space), 36), lines[i].slice(space + 1))
+    }
+  }
+  for [word, extra] in EXTRA_WORDS {
+    const have = lex.ids.get(word.toLowerCase())
+    if have == undefined {
+      add(word, extra)
+    } else {
+      lex.words[have] = word
+      lex.weights[have] = Math.max(lex.weights[have], extra)
+    }
+  }
+  for (let i = 0; i < lex.words.length; i++) {
+    const key = lettersOf(lex.words[i])
+    lex.keys.push(key)
+    lex.masks.push(letterMask(key))
+    lex.order.push(i)
+    const same = lex.lengths.get(key.length)
+    if same {
+      same.push(i)
+    } else {
+      lex.lengths.set(key.length, [i])
+    }
+  }
+  lex.order.sort((a, b) => lex.keys[a] < lex.keys[b] ? -1 : lex.keys[a] > lex.keys[b] ? 1 : a - b)
+  return lex
+}
+
+/** Words usually typed after this one, best first. */
+export fn followersOf(lex: Lexicon, word: string): string[] {
+  const id = lex.ids.get(word.toLowerCase())
+  const line = id == undefined ? undefined : lex.follow.get(id)
+  if not line {
+    return []
+  }
+  return line.split(' ').map(n => lex.words[parseInt(n, 36)]).filter(w => w != undefined and not isBlockedWord(w))
+}
+
+/** Every word whose letters start with `prefix` (letters only, lower case). */
+export fn prefixMatches(lex: Lexicon, prefix: string): number[] {
+  let low = 0
+  let high = lex.order.length
+  while low < high {
+    const mid = (low + high) >> 1
+    if lex.keys[lex.order[mid]] < prefix {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  const out: number[] = []
+  for (let i = low; i < lex.order.length and lex.keys[lex.order[i]].startsWith(prefix); i++) {
+    out.push(lex.order[i])
+  }
+  return out
+}

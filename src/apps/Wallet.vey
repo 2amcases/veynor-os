@@ -127,10 +127,10 @@ fn CardsTab() {
   }
   if adding {
     return (<Section label="New card or pass">
-      <input className="field" placeholder="Label (e.g. School ID, 2AM Loyalty)" value={label} onChange={e => setLabel(e.target.value)} />
+      <input data-no-learn="" className="field" placeholder="Label (e.g. School ID, 2AM Loyalty)" value={label} onChange={e => setLabel(e.target.value)} />
       <div className="segmented">{(Object.keys(KIND_LABEL) as CardKind[]).map(k => (<button key={k} className={kind == k ? 'on' : ''} onClick={() => setKind(k)}>{KIND_LABEL[k]}</button>))}</div>
-      <input className="field" placeholder="Number / code (whatever's on it)" value={number} onChange={e => setNumber(e.target.value)} />
-      <input className="field" placeholder="Note (optional)" value={note} onChange={e => setNote(e.target.value)} />
+      <input data-no-learn="" className="field" placeholder="Number / code (whatever's on it)" value={number} onChange={e => setNumber(e.target.value)} />
+      <input data-no-learn="" className="field" placeholder="Note (optional)" value={note} onChange={e => setNote(e.target.value)} />
       <div className="row gap-sm" style={{ marginBottom: 10 }}>{CARD_COLORS.map(c => (<button key={c} onClick={() => setColor(c)} style={{ width: 28, height: 28, borderRadius: 8, background: c, border: color == c ? '2px solid #fff' : '2px solid transparent' }} />))}</div>
       <div className="row gap">
         <button className="btn ghost" onClick={reset}>Cancel</button>

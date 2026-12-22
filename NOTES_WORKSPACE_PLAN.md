@@ -2,6 +2,15 @@
 
 Status (2026-11-18): **Stages 1 to 6 built and tested (stage 6 real-device run still to do)** (the rules, no screen yet). Nothing is committed or released.
 
+## Screen redesign (2026-12-21): folders, note list, editor
+Built and checked in a desktop Chromium (not on a real phone or iPad).
+
+- Three columns by the app window width: wide 860px+ (folders, list, note), medium 600 to 859 (list, note; folders from a button), narrow under 600 (one screen at a time). The default desktop window is about 620px, so it opens as medium; maximize for three columns.
+- Folders: saved under the new key `folders` beside `pages`; a page has an optional `folderId`. Deleting a folder leaves a `deleted` marker (for later merging) and keeps every note. Rules in `src/kernel/folders.vey`; listing, date groups and the open-note merge in `src/kernel/notesView.vey`.
+- Screen: `src/apps/PagesScreen.vey`, `NoteEditorPane.vey`, `NotesMenu.vey`. The page tree is gone: pages inside a page are listed in that page, and search finds them.
+- If a note is changed elsewhere while it is being typed in, both versions are kept (the other one as "... (other version)").
+- Not built: bold or italic inside a line, sync, sharing, photos.
+
 ## What Chris decided
 - **Upgrade Notes itself**, not a separate app. One place for notes.
 - Version 1 features: **pages inside pages, blocks, databases/tables, links between pages**.

@@ -1,0 +1,60 @@
+# The keyboard's look, and the room the rest of the screen makes for it.
+export style "veynor-keyboard" {
+.vkb { position: fixed; inset: auto 0 0 0; width: 100%; max-width: none; height: auto; margin: 0; border: 0; border-top: 1px solid var(--hairline); padding: 0 3px max(4px, env(safe-area-inset-bottom)); overflow: visible; background: var(--solid); color: var(--text); font-family: var(--font); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; z-index: 8000; }
+.vkb-top { display: flex; align-items: stretch; height: 42px; }
+.vkb-strip { flex: 1; display: flex; min-width: 0; }
+.vkb-word { flex: 1 1 0; min-width: 0; padding: 0 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 17px; color: var(--text); border-radius: 8px; }
+.vkb-word + .vkb-word { box-shadow: -1px 0 0 var(--hairline); border-radius: 0; }
+.vkb-word.vkb-correction { font-weight: 700; background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.vkb-hide { flex: none; width: 48px; display: grid; place-items: center; color: var(--muted); }
+.vkb-keys { position: relative; display: flex; flex-direction: column; max-width: 900px; margin: 0 auto; touch-action: none; }
+.vkb-row { display: flex; height: 48px; }
+.vkb-gap { flex-basis: 0; }
+/* The button is the whole cell, so there are no dead gaps; the drawn key is the span inside. */
+.vkb-key { flex-basis: 0; min-width: 0; padding: 4px 2.5px; display: flex; touch-action: none; transition: none; }
+.vkb-key:active:not(:disabled) { transform: none; }
+.vkb-key > span { flex: 1; display: grid; place-items: center; min-width: 0; border-radius: 7px; background: var(--w18); box-shadow: 0 1px 0 rgba(0, 0, 0, 0.35); font-size: 22px; line-height: 1; white-space: nowrap; }
+.vkb-key.vkb-is-shift > span, .vkb-key.vkb-is-backspace > span, .vkb-key.vkb-is-layer > span, .vkb-key.vkb-is-tab > span, .vkb-key.vkb-is-return > span { background: var(--w09); font-size: 16px; font-weight: 600; }
+.vkb-key.vkb-is-shift > span, .vkb-key.vkb-is-backspace > span { font-size: 20px; }
+.vkb-key.vkb-is-space > span { font-size: 14px; color: var(--muted); }
+.vkb-key.vkb-is-return > span { background: var(--accent-fill, #6d4fd1); color: #fff; }
+.vkb-key.vkb-is-shift.on > span { background: var(--text); color: var(--solid); }
+.vkb-key.down > span { filter: brightness(1.45); }
+.os.scheme-light .vkb, .os.scheme-light .vkb .vkb-key > span { --w18: #ffffff; --w09: #d5d6dc; }
+.os.scheme-light .vkb { background: #e9e9ee; }
+.os.scheme-light .vkb-key.down > span { filter: brightness(0.9); }
+.vkb-pad .vkb-keys { max-width: 420px; }
+.vkb-preview { position: absolute; transform: translateX(-50%); min-width: 46px; padding: 8px 12px 12px; border-radius: 10px; border: 1px solid var(--hairline); background: var(--solid); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); font-size: 32px; text-align: center; pointer-events: none; }
+.vkb-alternates { position: absolute; display: flex; padding: 0; border-radius: 10px; border: 1px solid var(--hairline); background: var(--solid); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); pointer-events: none; }
+.vkb-alternates span { display: grid; place-items: center; height: 46px; font-size: 20px; border-radius: 8px; }
+.vkb-alternates span.on { background: var(--accent-fill, #6d4fd1); color: #fff; }
+.vkb-trail { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.vkb-trail polyline { fill: none; stroke: var(--accent); stroke-width: 7; stroke-linecap: round; stroke-linejoin: round; opacity: 0.6; }
+.os.reduce-motion .vkb-trail { display: none; }
+.os.eink .vkb { background: #fff; color: #000; border-top: 2px solid #000; }
+.os.eink .vkb-key > span, .os.eink .vkb-preview, .os.eink .vkb-alternates { background: #fff !important; color: #000 !important; border: 1px solid #000; box-shadow: none; }
+.os.eink .vkb-key.down > span, .os.eink .vkb-key.on > span, .os.eink .vkb-alternates span.on, .os.eink .vkb-word.vkb-correction { background: #000 !important; color: #fff !important; }
+.os.eink .vkb-word, .os.eink .vkb-hide { color: #000; }
+.vkb-tablet .vkb-row { height: 58px; }
+.vkb-tablet .vkb-top { height: 48px; }
+.vkb-tablet .vkb-key { padding: 4px; }
+
+/* Room for the keyboard: the shell, alerts and dialogs end where it begins. */
+html.kb-open .phone-shell, html.kb-open .os .scrim { bottom: var(--kb-h); }
+/* The keyboard already covers the phone's bottom safe area. Bars that now sit above it must not add it again. */
+html.kb-open .app-full .nt-narrow .nt-toolbar { padding-bottom: 30px; }
+html.kb-open .phone-shell .dock { margin-bottom: 24px; }
+html.kb-open .cam-tabs { padding-bottom: 24px; }
+html.kb-open dialog:modal { bottom: var(--kb-h); max-height: calc(100% - var(--kb-h) - 12px); }
+
+/* A phone held sideways has little height: smaller keys, and the titles step aside while typing. */
+@media (max-height: 500px) {
+  .vkb-row { height: 36px; }
+  .vkb-top { height: 34px; }
+  .vkb-key { padding: 2px 3px; }
+  .vkb-key > span { font-size: 18px; }
+  .vkb-pad .vkb-row { height: 32px; }
+  html.kb-open .phone-shell .status-bar, html.kb-open .phone-shell .dynamic-notch-wrap, html.kb-open .phone-shell .app-header, html.kb-open .phone-shell .workspace-nav { display: none; }
+  html.kb-open .phone-shell .app-full-inner { padding-top: 4px; }
+}
+}

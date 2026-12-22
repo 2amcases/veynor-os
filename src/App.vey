@@ -20,6 +20,7 @@ import { syncDevLink } from './kernel/devLink'
 import { startDemoHandoff } from './kernel/demoHandoff'
 import { checkShopStatus } from './kernel/shopApps'
 import ClockAlerts from './shell/ClockAlerts'
+import KeyboardHost from './shell/keyboard/KeyboardHost'
 import ReminderAlerts from './shell/ReminderAlerts'
 import GestureOverlay from './shell/GestureOverlay'
 import { deviceShortcut, sheetControls } from './kernel/homeScreen'
@@ -225,7 +226,7 @@ export default fn App() {
         arm()
       }
     }
-    const events = ['pointerdown', 'keydown', 'wheel'] as const
+    const events = ['pointerdown', 'keydown', 'wheel', 'veynor-kb-activity'] as const
     events.forEach(e => window.addEventListener(e, arm, { passive: true }))
     document.addEventListener('visibilitychange', onVisibility)
     arm()
@@ -250,6 +251,7 @@ export default fn App() {
     {ready and not locked and <GestureOverlay />}
     {ready and not locked and <HandoffBanner />}
     <ClockAlerts />
+    <KeyboardHost />
     {ready and not locked and <ReminderAlerts />}
     <div className="dimmer" style={{ opacity: dim }} aria-hidden="true" />
     {not boot.done and <BootSplash leaving={boot.leaving} />}

@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { buildWordFile, parseCounts } from '../tools/keyboard-words.vey'
+import { followersOf, parseLexicon, prefixMatches } from '../src/kernel/keyboardLexicon'
+import { isBlockedWord } from '../src/kernel/keyboardBlock'
+import { WORD_FILE, lexicon } from './keyboardSim'
+
+const rude = String.fromCharCode(115, 104, 105, 116)
+
+test('the build tool keeps real words, orders them by use and lists what follows', () => {
+  const words = `﻿the 1000000\nxx 900000\n${rude} 800000\ncat 1000\nx 900\na 5000\nbad1 40\ncan't 3000\njunk\n__proto__ 5\n`
+  const pairs = `the cat 50\nThe a 90\nthe ${rude} 500\nthe missing 10\ncat the 3\ngarbage\n`
+  assert.equal(parseCounts(words, 1).length, 9)
+  const lex = parseLexicon(buildWordFile(words, pairs))
+  assert.deepEqual(lex.words.slice(0, 4), ['the', 'a', 'can\'t', 'cat'])
+  assert.ok(lex.weights[0] > lex.weights[1] and lex.weights[1] > lex.weights[3])
+  assert.deepEqual(followersOf(lex, 'the'), ['a', 'cat'])
+  assert.ok(not lex.ids.has(rude) and not lex.ids.has('xx'))
+  assert.equal(parseLexicon(buildWordFile(words, pairs, 2)).words.indexOf('cat'), -1, 'rare words are trimmed')
+  assert.equal(buildWordFile(words, pairs), buildWordFile(words, pairs), 'repeatable')
+  assert.throws(() => parseLexicon('<html>'))
+})
+
+test('the shipped file is small, complete and clean', () => {
+  const bytes = statSync(new URL('../public/keyboard/en.txt', import.meta.url)).size
+  assert.ok(bytes < 1_500_000, `${bytes}`)
+  assert.ok(lexicon.words.length > 45_000)
+  assert.ok(lexicon.follow.size > 5_000)
+  for word in ['the', 'hello', 'receive', 'don\'t', 'mom', 'lol', 'Veynor', 'Solis', 'I\'m'] {
+    assert.ok(lexicon.words.includes(word), word)
+  }
+  assert.ok(WORD_FILE.split('\n').every(line => line.split(' ').length > 1 or not isBlockedWord(line)))
+  assert.ok(prefixMatches(lexicon, 'cant').some(id => lexicon.words[id] == 'can\'t'))
+})
+
+test('it is cached for offline use and carries its licence', () => {
+  const config = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8')
+  assert.match(config, /globPatterns: \[[^\]]*'keyboard\/\*\.txt'/)
+  const licence = new URL('../public/keyboard/LICENSE.txt', import.meta.url)
+  assert.ok(existsSync(licence))
+  assert.match(readFileSync(licence, 'utf8'), /MIT License[\s\S]*Wolf Garbe[\s\S]*without restriction/)
+  assert.match(readFileSync(new URL('../THIRD_PARTY_LICENSES.md', import.meta.url), 'utf8'), /SymSpell[\s\S]*CC BY 3\.0[\s\S]*SCOWL/)
+})

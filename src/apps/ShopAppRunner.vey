@@ -82,6 +82,9 @@ export default fn ShopAppRunner({ appId }: AppProps) {
     window.addEventListener('message', listener)
     return () => { window.removeEventListener('message', listener); stopCamera() }
   }, [appId, dev?.runId])
+  // Each run gets a fresh frame (the key on the iframe), because a frame that is already open never asks for the new program. An error from
+  // the run before it is cleared too.
+  useEffect(() => { setError('') }, [dev?.runId])
   // While the owner shares this program's screen: ask the frame for a picture of itself about twice a second. The frame draws only
   // its own page, so nothing else on the device can be in the picture. Leaving the program, turning on anti-spy mode, or a new run ends it.
   useEffect(() => {
@@ -105,7 +108,7 @@ export default fn ShopAppRunner({ appId }: AppProps) {
   }
   return <AppPage title={app.name}>
     {error and <StatusNotice kind="error">The app stopped with a problem: {error}</StatusNotice>}
-    <iframe ref={frame} className="shopapp-frame" title={app.name} src="./shop-sandbox.html" sandbox="allow-scripts" referrerPolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'" />
+    <iframe key={isDev ? dev?.runId : appId} ref={frame} className="shopapp-frame" title={app.name} src="./shop-sandbox.html" sandbox="allow-scripts" referrerPolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'" />
     <p className="muted small">{app.name}{isDev ? ' · sent from' : ` · version ${app.version} · by`} {app.developer}. It runs in a locked frame and asks before using the camera, internet or storage.</p>
   </AppPage>
 }

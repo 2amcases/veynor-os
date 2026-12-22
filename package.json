@@ -11,6 +11,7 @@
     "test": "node --experimental-strip-types --no-warnings --import ./lang/register.ts --test test/*.test.vey lang/test/*.test.ts examples/guide/*.test.vey",
     "vey": "node --experimental-strip-types --no-warnings lang/cli.ts",
     "preview": "vite preview",
+    "phone-test": "node tools/phone-test.mjs",
     "home-cloud": "node tools/home-cloud-server.mjs",
     "assistant": "node tools/assistant-server.mjs"
   },

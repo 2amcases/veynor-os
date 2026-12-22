@@ -1,0 +1,336 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { ON, field, lexicon, makeEngine, prose, typeText, seeded, wobblyPath } from './keyboardSim'
+import { TYPOS, LEAVE_ALONE, GLIDE_WORDS } from './keyboardLists'
+import { policyFor } from '../src/kernel/keyboardFields'
+import { matchCase, trailingWord, atSentenceStart, type Suggestion } from '../src/kernel/keyboardEngine'
+import { glideCandidates, wordPath } from '../src/kernel/keyboardGlide'
+import { alternatesFor, keyRows } from '../src/kernel/keyboardLayout'
+import { learnWord, emptyLearned, isLearned, readLearned, shortcutProblem, expandShortcut, LIMITS, LEARN_AFTER, EXAMPLE_SHORTCUTS } from '../src/kernel/keyboardLearned'
+import { hashWord, isBlockedWord } from '../src/kernel/keyboardBlock'
+
+const texts = (items: Suggestion[]) => items.map(i => i.text)
+# Built from character codes so this file holds no swear words.
+const RUDE = [[115, 104, 105, 116], [102, 117, 99, 107], [98, 105, 116, 99, 104]].map(codes => String.fromCharCode(...codes))
+
+test('completions are up to three, most likely first, in the writer’s case', () => {
+  const { engine } = makeEngine()
+  const list = engine.strip('I will be there tomorr', prose)
+  assert.ok(list.length >= 1 and list.length <= 3)
+  assert.ok(texts(list).includes('tomorrow'))
+  assert.ok(texts(engine.strip('Tomorr', prose)).includes('Tomorrow'))
+  assert.ok(texts(engine.strip('I am a', prose)).length == 3)
+})
+
+test('next words come from what usually follows, and sentences start with a capital', () => {
+  const { engine } = makeEngine()
+  assert.equal(engine.strip('I will ', prose).length, 3)
+  assert.ok(texts(engine.strip('thank ', prose)).includes('you'))
+  assert.deepEqual(texts(engine.strip('Done. ', prose)), ['I', 'The', 'Thanks'])
+})
+
+test('a search box gets suggestions without capitals', () => {
+  const search = policyFor(field({ tag: 'input', type: 'search' }), ON)
+  assert.ok(texts(makeEngine().engine.strip('clock', search)).every(w => w == w.toLowerCase()))
+})
+
+test('autocorrect fixes on space and punctuation, keeps capitals, and knows contractions', () => {
+  const { engine } = makeEngine()
+  assert.equal(typeText(engine, 'teh '), 'the ')
+  assert.equal(typeText(engine, 'Teh, '), 'The, ')
+  assert.equal(typeText(engine, 'i dont know.'), 'I don\'t know.')
+  assert.equal(typeText(engine, 'im here!'), 'I\'m here!')
+  assert.equal(typeText(engine, 'we cant '), 'we can\'t ')
+  assert.equal(typeText(engine, 'recieve\n'), 'receive\n')
+  assert.equal(typeText(engine, 'at veynor '), 'at Veynor ')
+})
+
+test('autocorrect leaves known words, names, numbers, capitals and addresses alone', () => {
+  for text in ['mom lol ', 'the NASA ', 'see TEH ', 'eBay teh2 ', 'go @teh ', 'www.teh ', '#teh ', 'sooo ', 'we met Zyler ', 'the BRB ', 'it is HTe '] {
+    assert.equal(typeText(makeEngine().engine, text), text, text)
+  }
+})
+
+test('no correction where spelling help is off', () => {
+  for info in [field({ spellcheck: false }), field({ tag: 'input', type: 'email' }), field({ tag: 'input', type: 'url' }), field({ autocorrect: 'off' })] {
+    assert.equal(typeText(makeEngine().engine, 'teh dont ', policyFor(info, ON)), 'teh dont ')
+  }
+  assert.equal(typeText(makeEngine().engine, 'teh ', policyFor(field(), { ...ON, autocorrect: false })), 'teh ')
+})
+
+test('Delete right after a correction puts the word back, and it stays', () => {
+  const { engine, state } = makeEngine()
+  const box = typeText(engine, 'teh ')
+  const undo = engine.backspace(box, prose)!
+  const restored = box.slice(0, box.length - undo.remove) + undo.insert
+  assert.equal(restored, 'teh')
+  assert.equal(typeText(engine, ' teh ', prose, restored), 'teh teh ')
+  assert.ok('teh' in state.data.restored)
+  assert.equal(engine.backspace('teh teh ', prose), null, 'only right after the correction')
+})
+
+test('the strip offers the typed word, and a tap puts the original back', () => {
+  const { engine } = makeEngine()
+  assert.deepEqual(engine.strip('teh', prose).slice(0, 2), [{ text: 'teh', kind: 'typed' }, { text: 'the', kind: 'correction' }])
+  const box = typeText(engine, 'teh ')
+  const first = engine.strip(box, prose)[0]
+  assert.deepEqual(first, { text: 'teh', kind: 'restore' })
+  const edit = engine.pick(box, first, prose)
+  assert.equal(box.slice(0, box.length - edit.remove) + edit.insert, 'teh ')
+  assert.equal(typeText(engine, 'teh '), 'teh ')
+})
+
+test('keeping the typed word from the strip stops the correction', () => {
+  const { engine } = makeEngine()
+  const edit = engine.pick('teh', { text: 'teh', kind: 'typed' }, prose)
+  assert.equal('teh'.slice(0, 3 - edit.remove) + edit.insert, 'teh ')
+  assert.equal(typeText(engine, 'teh '), 'teh ')
+})
+
+test('punctuation closes up after a picked word, and one space is not doubled', () => {
+  const { engine } = makeEngine()
+  engine.pick('I will be there tomorr', { text: 'tomorrow', kind: 'word' }, prose)
+  assert.deepEqual(engine.type('tomorrow ', '?', prose), { remove: 1, insert: '?' })
+  engine.pick('tomorr', { text: 'tomorrow', kind: 'word' }, prose)
+  assert.deepEqual(engine.type('tomorrow ', ' ', prose), { remove: 0, insert: '' })
+})
+
+test('double space gives a full stop, but not after a pause or in a private box', () => {
+  let time = 0
+  const { engine } = makeEngine([], () => time)
+  assert.equal(typeText(engine, 'ok  '), 'ok. ')
+  let box = typeText(engine, 'ok ')
+  time += 5000
+  box = typeText(engine, ' ', prose, box)
+  assert.equal(box, 'ok  ')
+  assert.equal(typeText(makeEngine().engine, 'ok  ', policyFor(field({ tag: 'input', type: 'email' }), ON)), 'ok  ')
+})
+
+test('sentence starts and words are found', () => {
+  for before in ['', 'Hi. ', 'Why? ', 'Wow!\n', 'line\n', '"', 'Then... '] {
+    assert.ok(atSentenceStart(before), JSON.stringify(before))
+  }
+  for before in ['Hi ', 'e.g.', '3.5', 'Hi, ']{
+    assert.ok(not atSentenceStart(before), JSON.stringify(before))
+  }
+  assert.equal(trailingWord('he said \'hel'), 'hel')
+  assert.equal(matchCase('hello', 'HE'), 'HELLO')
+})
+
+test('shortcuts expand with sensible capitals, can be reverted, and have limits', () => {
+  const { engine } = makeEngine(EXAMPLE_SHORTCUTS)
+  assert.equal(typeText(engine, 'omw '), 'on my way ')
+  assert.equal(typeText(engine, 'Omw!'), 'On my way!')
+  assert.equal(typeText(engine, 'OMW '), 'ON MY WAY ')
+  const box = typeText(engine, 'omw ')
+  assert.deepEqual(engine.backspace(box, prose), { remove: 10, insert: 'omw' })
+  assert.equal(typeText(engine, 'omw ', policyFor(field({ noLearn: true }), ON)), 'omw ')
+  assert.equal(expandShortcut(EXAMPLE_SHORTCUTS, 'nothing'), null)
+  assert.equal(shortcutProblem([], 'ab', 'fine'), null)
+  for [from, to] in [['a', 'x'], ['two words', 'x'], ['x'.repeat(21), 'x'], ['ab', ''], ['ab', 'y'.repeat(201)], ['ab', 'line\nbreak'], ['OMW', 'x']] {
+    assert.ok(shortcutProblem(EXAMPLE_SHORTCUTS, from, to), from)
+  }
+  const full = Array.from({ length: 50 }, (_, i) => ({ id: `${i}`, from: `s${i}`, to: 'x' }))
+  assert.ok(shortcutProblem(full, 'new', 'x'))
+  assert.equal(shortcutProblem(full, 's1', 'changed', '1'), null)
+})
+
+test('a new word is learned after a few uses, then suggested and never corrected', () => {
+  const { engine, state } = makeEngine()
+  for (let i = 1; i < LEARN_AFTER; i++) {
+    typeText(engine, 'see zorvex ')
+    assert.ok(not isLearned(state.data, 'zorvex'))
+  }
+  typeText(engine, 'see zorvex ')
+  assert.ok(isLearned(state.data, 'zorvex'))
+  assert.ok(texts(engine.strip('see zor', prose)).includes('zorvex'))
+  assert.ok(texts(engine.strip('see ', prose)).includes('zorvex'), 'and offered as the next word')
+  # A learned word that looks like a slip is left alone.
+  for (let i = 0; i < LEARN_AFTER; i++) {
+    engine.pick('my thier', { text: 'thier', kind: 'typed' }, prose)
+  }
+  assert.equal(typeText(makeEngine().engine, 'thier '), 'their ')
+  assert.equal(typeText(engine, 'thier '), 'thier ')
+})
+
+test('nothing is learned or suggested from a private box, or from addresses', () => {
+  const privates = [field({ tag: 'input', type: 'password' }), field({ tag: 'input', type: 'email' }), field({ noLearn: true }), field({ tag: 'input', type: 'search' }), field({ spellcheck: false })]
+  const { engine, state } = makeEngine()
+  for info in privates {
+    typeText(engine, 'zorvex zorvex zorvex zorvex ', policyFor(info, ON))
+  }
+  typeText(engine, 'mail a@zorvex. a@zorvex. a@zorvex. www.qplim qplim/ ')
+  typeText(engine, 'zorvex zorvex zorvex ', policyFor(field(), { ...ON, learn: false }))
+  assert.ok(not isLearned(state.data, 'zorvex'))
+  for _ in 0..LEARN_AFTER {
+    typeText(engine, 'zorvex ')
+  }
+  assert.deepEqual(engine.strip('zor', policyFor(field({ tag: 'input', type: 'password' }), ON)), [])
+  assert.ok(not texts(engine.strip('zor', policyFor(field({ noLearn: true }), ON))).includes('zorvex'))
+})
+
+test('words with digits, very long strings and swear words are never stored, and the store is capped', () => {
+  const data = emptyLearned()
+  for word in ['abc123', 'x', 'y'.repeat(30), ...RUDE] {
+    learnWord(data, word, null, false, false)
+  }
+  assert.deepEqual(Object.keys(data.words), [])
+  const letters = 'abcdefghij'
+  const name = (n: number) => `q${[...String(n)].map(d => letters[Number(d)]).join('')}`
+  for (let n = 0; n < 5000; n++) {
+    learnWord(data, name(n), name(n + 1), false, false)
+  }
+  assert.ok(Object.keys(data.words).length <= LIMITS.waiting)
+  assert.ok(Object.keys(data.pairs).length <= LIMITS.pairs)
+  assert.equal(Object.keys(readLearned(JSON.parse(JSON.stringify(data))).pairs).length, Object.keys(data.pairs).length)
+  assert.deepEqual(Object.keys(readLearned({ words: { a: null }, usage: 3 }).words), [])
+  # Names like "constructor" are ordinary words here.
+  learnWord(data, 'constructor', null, false, false)
+  assert.equal(data.words['constructor'].n, 1)
+})
+
+test('blocked words are never offered or corrected to, by any route', () => {
+  assert.ok(RUDE.every(isBlockedWord))
+  assert.ok(['hello', 'title', 'assess', 'night', 'class', 'gay', 'jew', 'black'].every(w => not isBlockedWord(w)))
+  assert.ok(lexicon.words.every(w => not isBlockedWord(w)), 'none in the shipped file')
+  const { engine, state } = makeEngine()
+  for rude in RUDE {
+    # Even if one got into the store by hand, it is not offered.
+    state.data.words[rude] = { n: 9, at: 1, form: rude }
+    state.data.pairs[`you ${rude}`] = { n: 9, at: 1, form: rude }
+    for before in [rude.slice(0, 3), 'you ', `you ${rude.slice(0, 2)}`] {
+      assert.ok(not texts(engine.strip(before, prose)).includes(rude))
+    }
+    assert.ok(not glideCandidates(lexicon, { path: wordPath(rude)!, extra: [rude] }, 10).includes(rude))
+    # Typed on purpose, it stays as typed.
+    assert.equal(typeText(makeEngine().engine, `${rude} `), `${rude} `)
+  }
+  assert.notEqual(hashWord('a'), hashWord('b'))
+})
+
+test('glide: double letters, spacing, capitals, alternatives and undo', () => {
+  const { engine } = makeEngine()
+  const path = (word: string) => wordPath(word)!
+  assert.equal(glideCandidates(lexicon, { path: path('hello') })[0], 'hello')
+  assert.equal(glideCandidates(lexicon, { path: path('letter') }).includes('letter'), true)
+  assert.deepEqual(engine.glide('', path('hello'), 'once', prose), { remove: 0, insert: 'Hello ' })
+  assert.deepEqual(engine.glide('well,', path('hello'), 'off', prose), { remove: 0, insert: ' hello ' })
+  assert.deepEqual(engine.glide('done.', path('hello'), 'off', prose), { remove: 0, insert: ' Hello ' })
+  assert.deepEqual(engine.glide('(', path('hello'), 'caps', prose), { remove: 0, insert: 'HELLO ' })
+  engine.glide('', path('hello'), 'off', prose)
+  const other = engine.strip('hello ', prose)[0]
+  assert.equal(other.kind, 'glide')
+  assert.deepEqual(engine.pick('hello ', other, prose), { remove: 6, insert: `${other.text} ` })
+  assert.deepEqual(engine.backspace(`${other.text} `, prose), { remove: other.text.length + 1, insert: '' })
+  assert.equal(engine.glide('', path('hello'), 'off', policyFor(field({ tag: 'input', type: 'password' }), ON)), null)
+  assert.equal(engine.glide('', [{ x: 1, y: 1 }], 'off', prose), null)
+})
+
+test('field rules: everything starts off and a box has to qualify', () => {
+  const none = (p: ReturnType<typeof policyFor>) => not (p.suggest or p.learn or p.correct or p.autoCap or p.glide or p.shortcuts)
+  for info in [
+    field({ tag: 'input', type: 'password' }), field({ tag: 'input', type: 'text', autocomplete: 'one-time-code' }), field({ tag: 'input', autocomplete: 'cc-number' }),
+    field({ tag: 'input', label: 'Current passcode' }), field({ tag: 'input', label: 'Server token (optional)' }), field({ tag: 'input', label: 'CVV' }), field({ label: 'Card number' }),
+  ] {
+    const p = policyFor(info, ON)
+    assert.ok(p.keyboard and none(p) and not p.popups, info.label or info.type)
+  }
+  for info in [field({ tag: 'input', type: 'email' }), field({ tag: 'input', type: 'tel' }), field({ tag: 'input', type: 'url' }), field({ tag: 'input', type: 'number' }), field({ tag: 'input', inputMode: 'numeric' }), field({ noLearn: true })] {
+    assert.ok(none(policyFor(info, ON)), info.type)
+  }
+  for info in [field({ tag: 'input', type: 'date' }), field({ tag: 'input', type: 'file' }), field({ tag: 'input', type: 'range' }), field({ tag: 'input', type: 'checkbox' }), field({ tag: 'select' }), field({ readOnly: true }), field({ disabled: true }), field({ inputMode: 'none' }), field({ tag: 'button' })] {
+    assert.ok(not policyFor(info, ON).keyboard)
+  }
+  assert.ok(Object.values(prose).every(v => v != false))
+  assert.equal(policyFor(field({ tag: 'div', editable: true }), ON).correct, true)
+  assert.equal(policyFor(field({ tag: 'input', type: 'email' }), ON).layout, 'email')
+})
+
+test('layouts: every letter once, pads for numbers, addresses get their keys', () => {
+  for tablet in [false, true] {
+    const keys = keyRows('text', 'letters', tablet).flat()
+    assert.deepEqual(keys.filter(k => /^[a-z]$/.test(k.value)).map(k => k.value).sort().join(''), 'abcdefghijklmnopqrstuvwxyz')
+    for row in keyRows('text', 'letters', tablet) {
+      assert.equal(new Set(row.map(k => k.id)).size, row.length, 'ids in a row are unique')
+    }
+  }
+  assert.ok(keyRows('email', 'letters', false).flat().some(k => k.value == '@'))
+  assert.ok(keyRows('url', 'letters', false).flat().some(k => k.value == '/'))
+  assert.ok(keyRows('tel', 'letters', false).flat().every(k => not /[a-z]/.test(k.value)))
+  assert.ok(alternatesFor('e', 'text').includes('é'))
+  assert.equal(alternatesFor('.', 'email')[0], '.com')
+})
+
+# Measured on lists written before the engine. The floors are below today’s numbers, to catch a real step back.
+test('quality: typos', () => {
+  let right = 0
+  let wrong = 0
+  for [typed, meant] in TYPOS {
+    const got = makeEngine().engine.correctionOf(typed, `I said ${typed}`, prose)
+    if got?.toLowerCase() == meant.toLowerCase() {
+      right += 1
+    } elif got != null {
+      wrong += 1
+    }
+  }
+  console.log(`typos: ${TYPOS.length} listed, ${right} right, ${wrong} wrong, ${TYPOS.length - right - wrong} left alone`)
+  assert.ok(TYPOS.length >= 60)
+  assert.ok(right / TYPOS.length >= 0.85)
+  assert.ok(wrong / TYPOS.length <= 0.04)
+})
+
+test('quality: words meant as typed are not changed in mid sentence', () => {
+  const changed = LEAVE_ALONE.filter(w => typeText(makeEngine().engine, `${w} `, prose, 'I said ') != `I said ${w} `)
+  console.log(`leave alone: ${LEAVE_ALONE.length} listed, ${changed.length} changed ${changed.join(' ')}`)
+  assert.deepEqual(changed, [])
+})
+
+test('quality: glided words with wobble', () => {
+  const random = seeded(20261221)
+  let first = 0
+  let three = 0
+  for word in GLIDE_WORDS {
+    const found = glideCandidates(lexicon, { path: wobblyPath(word, random) }).map(w => w.toLowerCase())
+    first += found[0] == word ? 1 : 0
+    three += found.slice(0, 3).includes(word) ? 1 : 0
+  }
+  console.log(`glide: ${GLIDE_WORDS.length} words, top-1 ${first}, top-3 ${three}`)
+  assert.ok(GLIDE_WORDS.length >= 60)
+  assert.ok(first / GLIDE_WORDS.length >= 0.88)
+  assert.ok(three / GLIDE_WORDS.length >= 0.95)
+})
+
+test('speed: suggestions and glide, with a full learned store', () => {
+  const { engine, state } = makeEngine()
+  const letters = 'abcdefghijklmnopqrstuvwxyz'
+  const random = seeded(7)
+  const name = () => Array.from({ length: 6 }, () => letters[Math.floor(random() * 26)]).join('')
+  for (let i = 0; i < 1500; i++) {
+    const word = name()
+    for (let j = 0; j < 3; j++) {
+      learnWord(state.data, word, name(), false, false)
+    }
+  }
+  const median = (times: number[]) => times.sort((a, b) => a - b)[Math.floor(times.length / 2)]
+  const strips: number[] = []
+  for text in ['a', 'th', 'the', 'I will b', 'thnik', 'intresting', 'we ', 'recieve', 's', 'tommorow', 'enviroment', 'qzxv'] {
+    for (let i = 1; i <= text.length; i++) {
+      state.data.clock += 1       # no cached answer
+      const start = performance.now()
+      engine.strip(text.slice(0, i), prose)
+      strips.push(performance.now() - start)
+    }
+  }
+  const glides = GLIDE_WORDS.slice(0, 30).map(word => {
+    const path = wobblyPath(word, random)
+    const start = performance.now()
+    engine.glide('', path, 'off', prose)
+    return performance.now() - start
+  })
+  const typical = median(strips)
+  const glide = median(glides)
+  console.log(`speed: suggestions median ${typical.toFixed(1)} ms (slowest ${Math.max(...strips).toFixed(1)}), glide median ${glide.toFixed(1)} ms (slowest ${Math.max(...glides).toFixed(1)})`)
+  # Targets are 16 and 100 ms. Medians, so a busy machine does not fail the run.
+  assert.ok(typical < 16)
+  assert.ok(glide < 100)
+})

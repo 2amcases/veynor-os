@@ -92,8 +92,25 @@ fn migratePlaintext() {
   }
 }
 
+# Screens that hold unsaved typing hand it over here, while the key is still in memory.
+const beforeCloseListeners = new Set<() => void>()
+export fn onBeforeVaultClose(l: () => void) {
+  beforeCloseListeners.add(l)
+  return () => {
+    beforeCloseListeners.delete(l)
+  }
+}
+
 /** Wait for pending encrypted writes, then drop the key and all decrypted data. */
 export async fn closeVault() {
+  // A screen that fails to save must never stop the vault from locking.
+  beforeCloseListeners.forEach(l => {
+    try {
+      l()
+    } catch e {
+      console.error('Could not save before locking', e)
+    }
+  })
   await Promise.all(writes.values())
   dataKey = null
   cache.clear()

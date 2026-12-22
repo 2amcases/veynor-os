@@ -1,0 +1,85 @@
+import { createStore } from './store'
+import { storageFor } from './storage'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+import { EXAMPLE_SHORTCUTS, emptyLearned, readLearned, readShortcuts, shortcutProblem, type LearnedData, type Shortcut } from './keyboardLearned'
+
+# The keyboard's settings and memory.
+# Switches live in ordinary preferences. Words, pairs, restored words and shortcuts live only in the
+# encrypted vault. The name starts with "system." so Home Cloud Sync never copies it off this device.
+export const KEYBOARD_DATA = 'system.keyboard'
+
+export interface KeyboardSettings { enabled: boolean; suggestions: boolean; autocorrect: boolean; glide: boolean; learn: boolean }
+
+const prefs = storageFor('system.prefs')
+fn readSettings(): KeyboardSettings {
+  const raw = prefs.get<Partial<KeyboardSettings> | null>('keyboard', null) ?? {}
+  return { enabled: raw.enabled != false, suggestions: raw.suggestions != false, autocorrect: raw.autocorrect != false, glide: raw.glide != false, learn: raw.learn != false }
+}
+export const keyboardSettings = createStore<KeyboardSettings>(readSettings())
+export fn setKeyboardSetting(patch: Partial<KeyboardSettings>) {
+  keyboardSettings.set(patch)
+  prefs.set('keyboard', keyboardSettings.get())
+}
+
+const disk = secureStorageFor(KEYBOARD_DATA)
+let learned: LearnedData = emptyLearned()
+# `count` only tells the screens how much there is; the words themselves are not put in any store.
+export const keyboardMemory = createStore<{ shortcuts: Shortcut[]; count: number; cleared: number }>({ shortcuts: [], count: 0, cleared: 0 })
+
+const countOf = (data: LearnedData) => Object.keys(data.words).length + Object.keys(data.usage).length + Object.keys(data.pairs).length + Object.keys(data.restored).length
+
+# While locked there is nothing to read, and nothing typed then is kept.
+export const learnedData = () => vaultOpen() ? learned : emptyLearned()
+
+export fn saveLearned() {
+  if not vaultOpen() {
+    return
+  }
+  disk.set('learned', learned)
+  keyboardMemory.set({ count: countOf(learned) })
+}
+
+fn unload() {
+  learned = emptyLearned()
+  keyboardMemory.set(s => ({ shortcuts: [], count: 0, cleared: s.cleared + 1 }))
+}
+
+fn load() {
+  learned = readLearned(disk.get<unknown>('learned', null))
+  const saved = disk.get<unknown>('shortcuts', null)
+  keyboardMemory.set({ shortcuts: saved == null ? [...EXAMPLE_SHORTCUTS] : readShortcuts(saved), count: countOf(learned) })
+}
+
+/** Removes every learned word, pair and restored word from memory and from disk. Shortcuts stay. */
+export fn clearLearned() {
+  learned = emptyLearned()
+  disk.remove('learned')
+  keyboardMemory.set(s => ({ count: 0, cleared: s.cleared + 1 }))
+}
+
+/** Adds or edits a shortcut. Returns what is wrong with it, or null when saved. */
+export fn saveShortcut(from: string, to: string, id: string | null = null): string | null {
+  if not vaultOpen() {
+    return 'Unlock Veynor to change shortcuts.'
+  }
+  const list = keyboardMemory.get().shortcuts
+  const problem = shortcutProblem(list, from, to, id)
+  if problem {
+    return problem
+  }
+  const item: Shortcut = { id: id ?? crypto.randomUUID(), from: from.trim(), to: to.trim() }
+  const next = id ? list.map(s => s.id == id ? item : s) : [...list, item]
+  disk.set('shortcuts', next)
+  keyboardMemory.set({ shortcuts: next })
+  return null
+}
+
+export fn removeShortcut(id: string) {
+  const next = keyboardMemory.get().shortcuts.filter(s => s.id != id)
+  disk.set('shortcuts', next)
+  keyboardMemory.set({ shortcuts: next })
+}
+
+onVaultOpen(load)
+onVaultClose(unload)
+onAppDataCleared(KEYBOARD_DATA, unload)

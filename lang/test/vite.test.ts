@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'vite';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { vey } from '../vite.ts';
 
 test('Vite compiles the browser entry, queries, and extensionless Vey imports', async () => {
-  const server = await createServer({ configFile: false, plugins: [vey()], server: { middlewareMode: true, watch: null }, appType: 'custom' });
+  // Its own cache folder: the default one belongs to a running `npm run dev`, which this would break.
+  const server = await createServer({ cacheDir: join(tmpdir(), 'vey-vite-test-cache'), configFile: false, plugins: [vey()], server: { middlewareMode: true, watch: null }, appType: 'custom' });
   try {
     const entry = await server.transformRequest('/src/bootstrap.js');
     assert.match(entry?.code ?? '', /main\.vey\?import/);

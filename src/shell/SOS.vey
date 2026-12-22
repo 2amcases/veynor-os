@@ -34,7 +34,7 @@ fn SOSSettingsForm({ showRegion = true }: { showRegion?: boolean }) {
   return <div className="sos-settings">{showRegion and <RegionPicker />}<form onSubmit={event => {
     event.preventDefault()
     setMessage(sosSettings.setContact({ name, number }) ? 'Emergency contact saved.' : 'Enter a name and a phone number with 7–15 digits, including a country code when needed.')
-  }}><label className="sos-field">Emergency contact name<input className="field" value={name} maxLength={60} autoComplete="off" onChange={event => setName(event.target.value)} /></label><label className="sos-field">Emergency contact number<input className="field" type="tel" value={number} maxLength={60} autoComplete="off" placeholder="+1 555 123 4567" onChange={event => setNumber(event.target.value)} /></label><div className="sos-form-actions"><button className="btn" type="submit">Save contact</button>{contact and <button className="btn ghost" type="button" onClick={() => {
+  }}><label className="sos-field" data-no-learn="">Emergency contact name<input className="field" value={name} maxLength={60} autoComplete="off" onChange={event => setName(event.target.value)} /></label><label className="sos-field">Emergency contact number<input className="field" type="tel" value={number} maxLength={60} autoComplete="off" placeholder="+1 555 123 4567" onChange={event => setNumber(event.target.value)} /></label><div className="sos-form-actions"><button className="btn" type="submit">Save contact</button>{contact and <button className="btn ghost" type="button" onClick={() => {
     sosSettings.clearContact()
     setName('')
     setNumber('')

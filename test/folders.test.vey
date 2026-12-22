@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { addFolder, cleanFolders, deleteFolder, folderIdOf, liveFolders, mergeFolders, moveToFolder, renameFolder } from '../src/kernel/folders'
+import { mergePages, migrateNotes, restorePage, deletePage, savePage, type Page } from '../src/kernel/pages'
+import { applyNoteList, flatNotes, startingPages } from '../src/kernel/pagesCompat'
+import { folderCount, viewPages } from '../src/kernel/notesView'
+
+# Invented data only.
+const notes = () => migrateNotes([{ id: 'a', title: 'A', body: 'x', updated: 100 }, { id: 'b', title: 'B', body: 'y', updated: 90 }])
+const make = (name = 'School') => addFolder([], name, 1000, 'f1').folders
+
+test('folders can be added and renamed; an empty name is refused', () => {
+  const folders = make('  School   work ')
+  assert.deepEqual(folders.map(f => [f.id, f.name, f.order, f.rev]), [['f1', 'School work', 0, 1]])
+  assert.equal(addFolder(folders, '   ').id, null)
+  const two = addFolder(folders, 'Home', 1001, 'f2').folders
+  assert.deepEqual(liveFolders(two).map(f => f.name), ['School work', 'Home'])
+  assert.deepEqual(renameFolder(two, 'f1', 'Classes', 2000).map(f => [f.name, f.rev])[0], ['Classes', 2])
+  assert.equal(renameFolder(two, 'f1', '  '), two)
+})
+
+test('moving a note keeps its edit time, and a folder that does not exist is refused', () => {
+  const pages = moveToFolder(notes(), make(), 'a', 'f1')
+  assert.deepEqual([pages[0].folderId, pages[0].updated, pages[0].rev], ['f1', 100, 2])
+  assert.equal(moveToFolder(pages, make(), 'a', 'nope'), pages)
+  const out = moveToFolder(pages, make(), 'a', null)
+  assert.equal('folderId' in out[0], false)
+  assert.equal(folderCount(pages, make(), 'f1'), 1)
+  assert.deepEqual(viewPages(pages, make(), { kind: 'folder', id: 'f1' }).map(p => p.id), ['a'])
+})
+
+test('deleting a folder keeps every note, also the ones already in Recently Deleted', () => {
+  let pages = moveToFolder(moveToFolder(notes(), make(), 'a', 'f1'), make(), 'b', 'f1')
+  pages = deletePage(pages, 'b', 500)
+  const done = deleteFolder(make(), pages, 'f1', 3000)
+  assert.equal(done.pages.length, 2)
+  assert.deepEqual(done.pages.map(p => [p.id, p.folderId, Boolean(p.deleted)]), [['a', undefined, false], ['b', undefined, true]])
+  assert.deepEqual(liveFolders(done.folders), [])
+  assert.equal(done.folders[0].deleted, 3000, 'a marker stays so a merge does not bring it back')
+  assert.equal(restorePage(done.pages, 'b')[1].deleted, undefined)
+})
+
+test('a page pointing at a missing folder counts as in no folder, so it is never hidden', () => {
+  const pages: Page[] = [{ ...notes()[0], folderId: 'gone' }]
+  assert.equal(folderIdOf(pages[0], []), null)
+  assert.deepEqual(viewPages(pages, [], { kind: 'all' }).map(p => p.id), ['a'])
+})
+
+test('old saved data with no folders loads unchanged', () => {
+  const saved = notes()
+  assert.deepEqual(startingPages(saved, []).pages, saved)
+  assert.deepEqual(cleanFolders(null), [])
+  assert.deepEqual(cleanFolders([null, { id: 1 }, ...make()]), make())
+  assert.ok(startingPages(null, [{ id: 'a', title: 'A', body: '', updated: 1 }]).pages.every(p => not ('folderId' in p)))
+})
+
+test('loading, saving, the flat-note bridge and merging all keep the folder', () => {
+  const pages = moveToFolder(notes(), make(), 'a', 'f1')
+  assert.equal(startingPages(JSON.parse(JSON.stringify(pages)), []).pages[0].folderId, 'f1')
+  assert.equal(savePage(pages, { ...pages[0], title: 'A2' }, 200)[0].folderId, 'f1')
+  const edited = flatNotes(pages).map(n => n.id == 'a' ? { ...n, body: 'changed', updated: 300 } : n)
+  assert.equal(applyNoteList(pages, edited, 400).find(p => p.id == 'a')!.folderId, 'f1')
+  assert.equal(mergePages(notes(), pages)[0].folderId, 'f1', 'the move wins over the older copy')
+  assert.equal(mergePages(pages, notes())[0].folderId, 'f1')
+})
+
+test('merging folders from two devices: newer change wins and a delete sticks', () => {
+  const mine = make()
+  const gone = deleteFolder(mine, [], 'f1', 3000).folders
+  assert.equal(mergeFolders(mine, gone)[0].deleted, 3000)
+  assert.equal(mergeFolders(gone, mine)[0].deleted, 3000)
+  const renamed = renameFolder(mine, 'f1', 'New name', 2000)
+  assert.equal(mergeFolders(mine, renamed)[0].name, 'New name')
+  assert.equal(mergeFolders(renamed, addFolder([], 'Other', 1, 'f9').folders).length, 2)
+})

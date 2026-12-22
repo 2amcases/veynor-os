@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+import { readdirSync, readFileSync } from 'node:fs'
+
+# The learned words and shortcuts through a real encrypted lock and unlock, with an in-memory stand-in
+# for browser storage. Invented data only.
+const values = new Map<string, string>()
+const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() {
+      return values.size
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { createVault, openVault, closeVault, exportVaultData, importVaultData, secureStorageFor } = await import('../src/kernel/vault')
+const memory = await import('../src/kernel/keyboardMemory')
+const { learnWord, isLearned, wasRestored, rememberRestored, EXAMPLE_SHORTCUTS } = await import('../src/kernel/keyboardLearned')
+const { clearAppData, optimizeNow, storageReport } = await import('../src/kernel/optimize')
+
+after(async () => {
+  await closeVault()
+  if before {
+    Object.defineProperty(globalThis, 'localStorage', before)
+  }
+})
+
+const BLOB = 'veynor-vault:data:system.keyboard'
+const teach = (word: string) => {
+  for (let i = 0; i < 3; i++) {
+    learnWord(memory.learnedData(), word, 'hello', false, false)
+  }
+  memory.saveLearned()
+}
+const relock = async () => {
+  await closeVault()
+  await openVault('2468')
+}
+
+test('learned words and shortcuts survive lock and unlock, and are gone from memory while locked', async () => {
+  await createVault('2468')
+  await openVault('2468')
+  assert.deepEqual(memory.keyboardMemory.get().shortcuts, EXAMPLE_SHORTCUTS, 'examples on a new device')
+  teach('zorvex')
+  rememberRestored(memory.learnedData(), 'thier')
+  memory.saveLearned()
+  assert.equal(memory.saveShortcut('sk', 'skate park'), null)
+  await closeVault()
+  assert.deepEqual(memory.keyboardMemory.get().shortcuts, [])
+  assert.ok(not isLearned(memory.learnedData(), 'zorvex'))
+  assert.equal(memory.keyboardMemory.get().count, 0)
+  assert.ok([...values.values()].every(v => not v.includes('zorvex') and not v.includes('skate park') and not v.includes('thier')), 'nothing readable on disk')
+  # Typing while locked keeps nothing.
+  teach('lockedword')
+  assert.equal(memory.saveShortcut('zz', 'x'), 'Unlock Veynor to change shortcuts.')
+  await openVault('2468')
+  assert.ok(isLearned(memory.learnedData(), 'zorvex'))
+  assert.ok(wasRestored(memory.learnedData(), 'thier'))
+  assert.ok(not isLearned(memory.learnedData(), 'lockedword'))
+  assert.ok(memory.keyboardMemory.get().shortcuts.some(s => s.from == 'sk'))
+})
+
+test('clear removes learned words from memory and disk, and keeps shortcuts', async () => {
+  const size = values.get(BLOB)!.length
+  memory.clearLearned()
+  assert.ok(not isLearned(memory.learnedData(), 'zorvex'))
+  await relock()
+  assert.ok(not isLearned(memory.learnedData(), 'zorvex') and not wasRestored(memory.learnedData(), 'thier'))
+  assert.equal(secureStorageFor('system.keyboard').get('learned', null), null)
+  assert.ok(values.get(BLOB)!.length < size)
+  assert.ok(memory.keyboardMemory.get().shortcuts.some(s => s.from == 'sk'))
+})
+
+test('shortcuts can be edited and deleted, and a deleted example stays deleted', async () => {
+  const sk = memory.keyboardMemory.get().shortcuts.find(s => s.from == 'sk')!
+  assert.equal(memory.saveShortcut('sk', 'skate shop', sk.id), null)
+  memory.removeShortcut('omw')
+  await relock()
+  const list = memory.keyboardMemory.get().shortcuts
+  assert.equal(list.find(s => s.id == sk.id)!.to, 'skate shop')
+  assert.ok(not list.some(s => s.from == 'omw'))
+})
+
+test('Home Cloud Sync never takes the keyboard data, and tidying up does not delete it', async () => {
+  teach('zorvex')
+  secureStorageFor('notes').set('notes', [])
+  assert.ok(not ('system.keyboard' in exportVaultData()!))
+  importVaultData({ 'system.keyboard': { learned: null } })
+  assert.ok(isLearned(memory.learnedData(), 'zorvex'))
+  assert.ok(not storageReport().apps.some(a => a.appId == 'system.keyboard'))
+  optimizeNow()
+  await relock()
+  assert.ok(isLearned(memory.learnedData(), 'zorvex'))
+})
+
+test('clearing the app data empties it like any other app', async () => {
+  clearAppData('system.keyboard')
+  assert.ok(not isLearned(memory.learnedData(), 'zorvex'))
+  assert.equal(values.get(BLOB), undefined)
+  assert.deepEqual(memory.keyboardMemory.get().shortcuts, [])
+})
+
+test('the switches are ordinary settings, on by default', () => {
+  assert.deepEqual(memory.keyboardSettings.get(), { enabled: true, suggestions: true, autocorrect: true, glide: true, learn: true })
+  memory.setKeyboardSetting({ learn: false })
+  assert.match(values.get('veynor:system.prefs:keyboard')!, /"learn":false/)
+})
+
+test('keyboard code cannot log, send or hand on what was typed', () => {
+  const root = new URL('../src/', import.meta.url)
+  const files = [...readdirSync(new URL('kernel/', root)).filter(f => /^keyboard/.test(f)).map(f => `kernel/${f}`), ...readdirSync(new URL('shell/keyboard/', root)).map(f => `shell/keyboard/${f}`)]
+  assert.ok(files.length >= 14)
+  for file in files {
+    const code = readFileSync(new URL(file, root), 'utf8')
+    assert.ok(not /console\.|XMLHttpRequest|WebSocket|sendBeacon|analytics|assistant|postMessage|indexedDB|clipboard/i.test(code.replace(/^\s*#.*$/gm, '')), file)
+    # The one network call in the keyboard reads its own word file.
+    assert.equal((code.match(/fetch\(/g) ?? []).length, file == 'shell/keyboard/VeynorKeyboard.vey' ? 1 : 0, file)
+  }
+})
+
+test('private boxes in the apps are marked', () => {
+  const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+  const marked = (file: string, needle: string) => read(file).split('\n').some(line => line.includes(needle) and /data-no-learn|noLearn/.test(line))
+  for [file, needle] in [
+    ['apps/Browser.vey', 'Website address or search'], ['apps/Passwords.vey', '<AppPage noLearn title="Passwords"'], ['apps/Passwords.vey', "'New login'"],
+    ['apps/Wallet.vey', 'Number / code'], ['apps/SettingsPanel.vey', 'recovery contact'], ['apps/SecondScreen.vey', 'Type here to type on the other device'],
+    ['apps/VpnSettings.vey', 'WireGuard config" data'], ['apps/VpnSettings.vey', 'Server address'], ['apps/KeyboardSettings.vey', '<form'], ['shell/SOS.vey', 'Emergency contact name'],
+  ] {
+    assert.ok(marked(file, needle), `${file}: ${needle}`)
+  }
+})

@@ -1,0 +1,182 @@
+# What the Notes screen lists and how it is grouped. Pure rules on plain data.
+import { newBlock, type Block, type Page } from './pages'
+import { folderIdOf, type Folder } from './folders'
+
+export type View = { kind: 'all' } | { kind: 'folder'; id: string } | { kind: 'tag'; tag: string } | { kind: 'bin' }
+export interface Group { label: string; pages: Page[] }
+
+# A row of a table is shown by its table, never as a note of its own.
+export fn isRow(pages: Page[], page: Page): boolean {
+  return Boolean(page.parentId and pages.find(p => p.id == page.parentId)?.database)
+}
+
+# A note of its own: alive, and not inside a living page. A page whose parent is
+# missing or binned is listed too, so nothing can drop out of sight.
+export fn isTopLevel(pages: Page[], page: Page): boolean {
+  if page.deleted {
+    return false
+  }
+  if not page.parentId {
+    return true
+  }
+  const parent = pages.find(p => p.id == page.parentId)
+  return not parent or Boolean(parent.deleted)
+}
+
+export fn viewPages(pages: Page[], folders: Folder[], view: View): Page[] {
+  if view.kind == 'bin' {
+    return []
+  }
+  if view.kind == 'tag' {
+    return pages.filter(p => not p.deleted and (p.tags ?? []).includes(view.tag))
+  }
+  const top = pages.filter(p => isTopLevel(pages, p))
+  return view.kind == 'folder' ? top.filter(p => folderIdOf(p, folders) == view.id) : top
+}
+
+export fn folderCount(pages: Page[], folders: Folder[], id: string): number {
+  return viewPages(pages, folders, { kind: 'folder', id }).length
+}
+
+# Whole calendar days between two times, safe across daylight saving changes.
+export fn daysAgo(time: number, now: number): number {
+  const day = (t: number): number => {
+    const d = new Date(t)
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000
+  }
+  return day(now) - day(time)
+}
+
+export fn dateLabel(time: number, now: number): string {
+  const ago = daysAgo(time, now)
+  if ago <= 0 {
+    return 'Today'
+  }
+  if ago == 1 {
+    return 'Yesterday'
+  }
+  if ago <= 7 {
+    return 'Previous 7 Days'
+  }
+  if ago <= 30 {
+    return 'Previous 30 Days'
+  }
+  const d = new Date(time)
+  return d.getFullYear() == new Date(now).getFullYear() ? d.toLocaleDateString('en-US', { month: 'long' }) : String(d.getFullYear())
+}
+
+# Pinned first, then by last edit. Pinned pages that live inside another page
+# are listed under Pinned too (that is the only place they appear).
+export fn groupNotes(list: Page[], pinned: Page[], now: number): Group[] {
+  const newest = (a: Page, b: Page) => b.updated - a.updated
+  const top = [...pinned].sort(newest)
+  const taken = new Set(top.map(p => p.id))
+  const groups: Group[] = top.length > 0 ? [{ label: 'Pinned', pages: top }] : []
+  for page in list.filter(p => not taken.has(p.id)).sort(newest) {
+    const label = dateLabel(page.updated, now)
+    const last = groups[groups.length - 1]
+    if last and last.label == label {
+      last.pages.push(page)
+    } else {
+      groups.push({ label, pages: [page] })
+    }
+  }
+  return groups
+}
+
+export fn pinnedFor(pages: Page[], folders: Folder[], view: View): Page[] {
+  if view.kind == 'bin' {
+    return []
+  }
+  const live = pages.filter(p => p.pinned and not p.deleted and not isRow(pages, p))
+  if view.kind == 'folder' {
+    return live.filter(p => folderIdOf(p, folders) == view.id)
+  }
+  return view.kind == 'tag' ? live.filter(p => (p.tags ?? []).includes(view.tag)) : live
+}
+
+export fn rowTime(time: number, now: number): string {
+  const ago = daysAgo(time, now)
+  const d = new Date(time)
+  if ago <= 0 {
+    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  }
+  if ago == 1 {
+    return 'Yesterday'
+  }
+  if ago <= 7 {
+    return d.toLocaleDateString([], { weekday: 'long' })
+  }
+  return d.toLocaleDateString([], { year: '2-digit', month: 'numeric', day: 'numeric' })
+}
+
+const lines = (page: Page): string[] => page.blocks.map(b => b.text.trim()).filter(Boolean)
+
+export fn rowTitle(page: Page): string {
+  return page.title.trim() or lines(page)[0]?.slice(0, 100) or 'New note'
+}
+
+export fn rowPreview(page: Page): string {
+  const all = lines(page)
+  const rest = page.title.trim() ? all[0] : all[1]
+  if rest {
+    return rest.slice(0, 120)
+  }
+  return page.strokes and page.strokes.length > 0 ? 'Handwriting' : 'No additional text'
+}
+
+# ---------- an open note that was changed somewhere else ----------
+
+const shape = (blocks: Block[]): string => JSON.stringify(blocks.map(b => [b.type, b.text, Boolean(b.checked)]))
+const fieldText = (page: Page, key: 'title' | 'blocks' | 'pinned' | 'tags' | 'strokes'): string => {
+  if key == 'blocks' {
+    return shape(page.blocks)
+  }
+  if key == 'pinned' {
+    return String(Boolean(page.pinned))
+  }
+  return key == 'title' ? page.title : JSON.stringify(page[key] ?? [])
+}
+
+# `base` is what the editor started from, `draft` is what is on the screen,
+# `stored` is what the store holds now. Each field takes whichever side changed
+# it. If both sides changed one field differently, the screen wins and the other
+# version is handed back as a separate note, so neither is lost.
+export fn mergeDraft(base: Page, draft: Page, stored: Page, copyId: string = crypto.randomUUID()): { draft: Page; copy: Page | null } {
+  const next: Page = { ...stored }
+  let clash = false
+  for key in ['title', 'blocks', 'pinned', 'tags', 'strokes'] as const {
+    const before = fieldText(base, key)
+    const mine = fieldText(draft, key)
+    const theirs = fieldText(stored, key)
+    if mine == before {
+      continue
+    }
+    if theirs != before and theirs != mine and key != 'pinned' {
+      clash = true
+    }
+    Object.assign(next, { [key]: draft[key] })
+  }
+  if not clash {
+    return { draft: next, copy: null }
+  }
+  const copy: Page = { ...stored, id: copyId, title: `${stored.title or 'Untitled'} (other version)`, blocks: stored.blocks.map(b => ({ ...b, id: newBlock().id })), rev: 1 }
+  delete copy.database
+  return { draft: next, copy }
+}
+
+# Pinning keeps the edit time, so a pinned note does not jump to "Today".
+export fn togglePin(pages: Page[], id: string): Page[] {
+  return pages.map(p => {
+    if p.id != id {
+      return p
+    }
+    const next: Page = { ...p, rev: p.rev + 1 }
+    if p.pinned {
+      delete next.pinned
+    } else {
+      next.pinned = true
+    }
+    return next
+  })
+}

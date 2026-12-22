@@ -1,0 +1,209 @@
+# Everything that touches the real text box: reading it, writing to it the way typing does, and pressing keys on it.
+# Writing goes through the browser's own editing commands, so React sees it, Undo works and the cursor is respected.
+import type { FieldInfo } from '../../kernel/keyboardFields'
+import type { Edit } from '../../kernel/keyboardEngine'
+
+export type TextBox = HTMLElement
+export const ORIGINAL_MODE = 'data-kb-mode'    # the inputmode the app had written, kept while ours is in charge
+
+export const isTextBox = (el: EventTarget | null): el is HTMLElement => el instanceof HTMLTextAreaElement or el instanceof HTMLInputElement or el instanceof HTMLElement and el.isContentEditable
+
+const isValueBox = (el: Element): el is HTMLInputElement | HTMLTextAreaElement => el instanceof HTMLInputElement or el instanceof HTMLTextAreaElement
+
+export fn describe(el: HTMLElement): FieldInfo {
+  const attr = (name: string) => el.getAttribute(name) ?? ''
+  const original = el.getAttribute(ORIGINAL_MODE)
+  const box = isValueBox(el) ? el : null
+  return {
+    tag: el.tagName.toLowerCase(),
+    type: el instanceof HTMLInputElement ? attr('type').toLowerCase() : '',
+    inputMode: (original ?? attr('inputmode')).toLowerCase(),
+    autocomplete: attr('autocomplete'),
+    autocapitalize: attr('autocapitalize').toLowerCase(),
+    autocorrect: attr('autocorrect').toLowerCase(),
+    spellcheck: el.closest('[spellcheck]')?.getAttribute('spellcheck') != 'false',
+    readOnly: Boolean(box?.readOnly),
+    disabled: Boolean(box?.disabled) or el.matches(':disabled'),
+    editable: not box and el.isContentEditable,
+    noLearn: el.closest('[data-no-learn]') != null,
+    label: [attr('aria-label'), attr('placeholder'), attr('name'), attr('id'), attr('data-kb-hint')].join(' '),
+  }
+}
+
+fn caretRange(el: HTMLElement): Range | null {
+  const selection = window.getSelection()
+  if not selection?.rangeCount or not el.contains(selection.getRangeAt(0).startContainer) {
+    return null
+  }
+  return selection.getRangeAt(0)
+}
+
+export fn textBefore(el: HTMLElement): string {
+  if isValueBox(el) {
+    # Email and number boxes do not say where the cursor is; treat it as the end.
+    return el.value.slice(0, el.selectionStart ?? el.value.length)
+  }
+  const at = caretRange(el)
+  if not at {
+    return ''
+  }
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  range.setEnd(at.startContainer, at.startOffset)
+  # Editable areas hold a space at the end of a line as a non-breaking one.
+  return range.toString().replace(/\u00a0/g, ' ')
+}
+
+const command = (name: string, value?: string) => document.execCommand(name, false, value)
+
+# Keeps whole characters when a length limit cuts the text.
+const clip = (text: string, room: number) => text.slice(0, room).replace(/[\uD800-\uDBFF]$/, '')
+
+export fn applyEdit(el: HTMLElement, edit: Edit) {
+  if document.activeElement != el {
+    el.focus({ preventScroll: true })
+  }
+  let text = edit.insert
+  let removing = edit.remove
+  if isValueBox(el) {
+    if el.readOnly or el.disabled {
+      return
+    }
+    const start = el.selectionStart
+    if start != null and removing {
+      el.setSelectionRange(Math.max(0, start - removing), el.selectionEnd ?? start)
+      removing = 0
+      if not text {
+        command('delete')
+        return
+      }
+    }
+    if el.maxLength >= 0 and text {
+      const selected = (el.selectionEnd ?? 0) - (el.selectionStart ?? 0)
+      text = clip(text, Math.max(0, el.maxLength - el.value.length + selected))
+    }
+  } elif removing {
+    const selection = window.getSelection() as Selection & { modify?: (how: string, way: string, unit: string) => void }
+    for (let i = 0; i < removing; i++) {
+      selection.modify?.('extend', 'backward', 'character')
+    }
+    removing = 0
+    if not text {
+      command('delete')
+      return
+    }
+  }
+  for (let i = 0; i < removing; i++) {
+    command('delete')
+  }
+  if not text {
+    return
+  }
+  if not command('insertText', text) and isValueBox(el) {
+    el.setRangeText(text, el.selectionStart ?? el.value.length, el.selectionEnd ?? el.value.length, 'end')
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }))
+  }
+}
+
+export const deleteBack = (el: HTMLElement) => {
+  if document.activeElement != el {
+    el.focus({ preventScroll: true })
+  }
+  command('delete')
+}
+
+export const newLine = (el: HTMLElement) => {
+  if el instanceof HTMLTextAreaElement {
+    applyEdit(el, { remove: 0, insert: '\n' })
+  } else {
+    command('insertParagraph')
+  }
+}
+
+const CODES: Record<string, number> = { Enter: 13, Backspace: 8, Tab: 9, ArrowLeft: 37, ArrowRight: 39, ' ': 32 }
+
+/** Lets the app's own key handlers see the key first. Returns false if one of them dealt with it. */
+export fn pressKey(el: HTMLElement, key: string): boolean {
+  const init = { key, code: key == ' ' ? 'Space' : key.length == 1 ? '' : key, keyCode: CODES[key] ?? 0, which: CODES[key] ?? 0, bubbles: true, cancelable: true, composed: true }
+  const free = el.dispatchEvent(new KeyboardEvent('keydown', init))
+  el.dispatchEvent(new KeyboardEvent('keyup', init))
+  return free
+}
+
+export fn moveCaret(el: HTMLElement, by: -1 | 1) {
+  if not pressKey(el, by < 0 ? 'ArrowLeft' : 'ArrowRight') {
+    return
+  }
+  if isValueBox(el) {
+    if el.selectionStart == null {
+      return
+    }
+    const from = by < 0 ? el.selectionStart : el.selectionEnd!
+    let at = el.selectionStart != el.selectionEnd ? from : Math.max(0, Math.min(el.value.length, from + by))
+    # Never stop in the middle of an emoji.
+    if /[\uDC00-\uDFFF]/.test(el.value[at] ?? '') {
+      at += by
+    }
+    el.setSelectionRange(at, at)
+  } else {
+    const selection = window.getSelection() as Selection & { modify?: (how: string, way: string, unit: string) => void }
+    selection.modify?.('move', by < 0 ? 'backward' : 'forward', 'character')
+  }
+}
+
+# What pressing Return in a one-line box does on a real keyboard: send its form.
+export fn submitForm(el: HTMLElement) {
+  if not (el instanceof HTMLInputElement) or not el.form {
+    return
+  }
+  const form = el.form
+  const button = [...form.elements].find(e => (e instanceof HTMLButtonElement or e instanceof HTMLInputElement) and (e.type == 'submit' or e.type == 'image')) as HTMLButtonElement | undefined
+  if button {
+    if not button.disabled {
+      button.click()
+    }
+  } elif [...form.querySelectorAll('input')].filter(i => ['', 'text', 'search', 'email', 'url', 'tel', 'password', 'number'].includes(i.getAttribute('type') ?? '')).length == 1 {
+    form.requestSubmit()
+  }
+}
+
+export fn returnLabel(el: HTMLElement): string {
+  const hint = el.getAttribute('enterkeyhint')
+  if hint {
+    return { go: 'Go', search: 'Search', send: 'Send', done: 'Done', next: 'Next' }[hint] ?? 'Return'
+  }
+  if el instanceof HTMLInputElement {
+    if el.type == 'search' {
+      return 'Search'
+    }
+    const button = el.form?.querySelector('button[type=submit], button:not([type]), input[type=submit]')?.textContent?.trim() ?? ''
+    const known = ['Send', 'Search', 'Go', 'Done'].find(w => button.startsWith(w))
+    return known ?? (el.form ? 'Go' : 'Done')
+  }
+  return 'Return'
+}
+
+/** Next or previous text box on the page, for Tab. */
+export fn focusNext(el: HTMLElement) {
+  const all = [...document.querySelectorAll<HTMLElement>('input, textarea, select, button, [contenteditable=true]')].filter(e => not e.closest('[data-veynor-keyboard]') and e.checkVisibility() and not (e as HTMLButtonElement).disabled and e.tabIndex >= 0)
+  all[all.indexOf(el) + 1]?.focus()
+}
+
+/** Scrolls the lists around a box until it sits above `bottom` (screen pixels). Only real scrolling areas move. */
+export fn ensureVisible(el: HTMLElement, bottom: number) {
+  let node = el.parentElement
+  while node and node != document.body {
+    const style = getComputedStyle(node)
+    if /(auto|scroll)/.test(style.overflowY) and node.scrollHeight > node.clientHeight + 1 {
+      const box = el.getBoundingClientRect()
+      const frame = node.getBoundingClientRect()
+      const floor = Math.min(frame.bottom, bottom) - 8
+      if box.bottom > floor {
+        node.scrollTop += Math.min(box.bottom - floor, box.top - frame.top - 4)
+      } elif box.top < frame.top {
+        node.scrollTop -= frame.top - box.top + 4
+      }
+    }
+    node = node.parentElement
+  }
+}

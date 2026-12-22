@@ -34,6 +34,9 @@ const csp: Plugin = {
 };
 
 export default defineConfig({
+  // Vite cannot see imports inside .vey files when it starts. Listing React here stops a screen that loads later from failing
+  // with "504 Outdated Optimize Dep".
+  optimizeDeps: { include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime'] },
   server: { allowedHosts: ['clikey.store', 'www.clikey.store'] },
   // Web workers (Unzipper, Subtitles) are written in Vey too.
   worker: { plugins: () => [vey()] },
@@ -59,7 +62,8 @@ export default defineConfig({
       },
       // Whisper's 27 MB runtime (.wasm) isn't precached; only Subtitles needs
       // it, and the browser caches it the first time it's used.
-      workbox: { globPatterns: ['**/*.{js,css,html,svg}'], maximumFileSizeToCacheInBytes: 3 * 1024 * 1024 },
+      // keyboard/*.txt is the on-screen keyboard's word file, so typing help works offline too.
+      workbox: { globPatterns: ['**/*.{js,css,html,svg}', 'keyboard/*.txt'], maximumFileSizeToCacheInBytes: 3 * 1024 * 1024 },
     }),
   ],
 });

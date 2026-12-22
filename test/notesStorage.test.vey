@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+
+# Folders and notes through a real encrypted lock and unlock, with an in-memory
+# stand-in for browser storage. Invented data only.
+const values = new Map<string, string>()
+const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    get length() {
+      return values.size
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, String(value)),
+    removeItem: (key: string) => values.delete(key),
+  },
+})
+const { createVault, openVault, closeVault, clearAppVault, secureStorageFor, onBeforeVaultClose } = await import('../src/kernel/vault')
+const { pagesStore, createPage, writePage } = await import('../src/kernel/pagesStore')
+const { addFolder } = await import('../src/kernel/folders')
+
+after(async () => {
+  await closeVault()
+  if before {
+    Object.defineProperty(globalThis, 'localStorage', before)
+  }
+})
+
+test('old notes load with no folders; folders survive lock and unlock; clearing app data empties both', async () => {
+  await createVault('2468')
+  await openVault('2468')
+  # As saved by the version before pages: the flat list only.
+  secureStorageFor('notes').remove('pages')
+  secureStorageFor('notes').set('notes', [{ id: 'old', title: 'Old note', body: 'kept', updated: 5 }])
+  await closeVault()
+  await openVault('2468')
+  assert.deepEqual(pagesStore.get().pages.map(p => [p.id, p.folderId]), [['old', undefined]])
+  assert.deepEqual(pagesStore.get().folders, [])
+
+  const made = addFolder(pagesStore.get().folders, 'School', 10, 'f1')
+  pagesStore.set({ folders: made.folders })
+  const id = createPage(null, 'Homework', 'f1')
+  await closeVault()
+  assert.deepEqual([pagesStore.get().pages, pagesStore.get().folders], [[], []], 'nothing readable while locked')
+  await openVault('2468')
+  assert.equal(pagesStore.get().folders[0].name, 'School')
+  assert.equal(pagesStore.get().pages.find(p => p.id == id)!.folderId, 'f1')
+
+  clearAppVault('notes')
+  assert.deepEqual([pagesStore.get().pages, pagesStore.get().folders], [[], []])
+})
+
+test('typing still held by a screen is saved as the device locks', async () => {
+  await openVault('2468')
+  const id = createPage(null, 'Draft')
+  const off = onBeforeVaultClose(() => writePage({ ...pagesStore.get().pages.find(p => p.id == id)!, title: 'Draft, last words' }))
+  await closeVault()
+  off()
+  await openVault('2468')
+  assert.equal(pagesStore.get().pages.find(p => p.id == id)!.title, 'Draft, last words')
+})
+
+test('a screen that crashes while saving never stops the vault from locking', async () => {
+  await createVault('4321')
+  const off = onBeforeVaultClose(() => {
+    throw new Error('save failed')
+  })
+  const quiet = console.error
+  console.error = () => {}
+  try {
+    await closeVault()
+  } finally {
+    console.error = quiet
+    off()
+  }
+  assert.equal(secureStorageFor('notes').get('pages', 'locked'), 'locked')
+  assert.equal(await openVault('0000'), false)
+})

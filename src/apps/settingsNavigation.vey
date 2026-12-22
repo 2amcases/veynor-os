@@ -1,6 +1,6 @@
 export const SETTINGS_CATEGORIES = [
   { id: 'appearance', name: 'Appearance', icon: 'photos', detail: 'Theme, colors & home screen' },
-  { id: 'apps', name: 'Sound & apps', icon: 'media', detail: 'Volume & startup' },
+  { id: 'apps', name: 'Sound & apps', icon: 'media', detail: 'Volume, keyboard & startup' },
   { id: 'security', name: 'Privacy & security', icon: 'passwords', detail: 'Passcode & permissions' },
   { id: 'performance', name: 'Display & power', icon: 'fitness', detail: 'Motion, refresh & performance' },
   { id: 'storage', name: 'Storage', icon: 'files', detail: 'Space & cleanup' },
@@ -11,7 +11,7 @@ export const SETTINGS_CATEGORIES = [
 export type SettingsCategory = typeof SETTINGS_CATEGORIES[number]['id']
 const GROUPS: Record<string, SettingsCategory> = {
   'Appearance': 'appearance', 'Accent color': 'appearance', 'App appearance': 'appearance', 'App icon style': 'appearance', 'Wallpaper': 'appearance', 'Music-reactive wallpaper': 'appearance', 'Music wallpaper': 'appearance', 'Home layout': 'appearance', 'Home folders': 'appearance',
-  'App volume': 'apps', 'Startup apps': 'apps',
+  'App volume': 'apps', 'Startup apps': 'apps', 'Keyboard': 'apps',
   'Passcode': 'security', 'Emergency SOS': 'security', 'Auto-lock': 'security', 'Privacy · analytics': 'security', 'Privacy · app permissions': 'security',
   'Performance': 'performance', 'Performance limits': 'performance', 'Bottleneck check': 'performance', 'Refresh rate': 'performance', 'E-ink display': 'performance', 'Software update': 'performance', 'Driver updates': 'performance',
   'Storage': 'storage',

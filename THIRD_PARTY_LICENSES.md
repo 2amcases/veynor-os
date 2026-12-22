@@ -36,3 +36,17 @@ the Rust `Cargo.lock` (106 crates, not yet checked one by one) and files in `pub
 | `public/*.svg`, `vscode-vey/icon.svg`, `linux/desktop/probro/probro.svg` | Mambru's own logos | code licence doesn't cover trademarks — say so in README |
 | Python: `mediapipe` (Apache-2.0), `python-xlib` (LGPL-2.1) | pip | fine; installed on the user's PC, not bundled |
 | Rust crates (106) | not checked yet | run `cargo install cargo-license && cargo license` in `linux/handtrack/rust` |
+
+## On-screen keyboard word list (`public/keyboard/en.txt`)
+
+Built by `tools/keyboard-words.vey` from two files of the SymSpell project; the
+source files themselves are not in this repo.
+
+| Source | Licence | Credit |
+|---|---|---|
+| [SymSpell](https://github.com/wolfgarbe/SymSpell) frequency dictionaries (commit 91fe939) | MIT, Copyright (c) 2018 Wolf Garbe | full text ships with the data in `public/keyboard/LICENSE.txt` |
+| Google Books Ngram data, the source of the word counts | CC BY 3.0 | "Google Books Ngram Viewer", https://books.google.com/ngrams |
+| SCOWL (Spell Checker Oriented Word Lists), used by SymSpell to filter words | SCOWL's permissive licence, Copyright Kevin Atkinson | http://wordlist.aspell.net/ |
+
+Changes made: trimmed to the most used words and followers, counts reduced to a
+rough weight, and offensive words removed.

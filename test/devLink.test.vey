@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 import { formatMadi, maskMadi, normalizeMadi, deviceMadi } from '../src/kernel/deviceIdentity'
 import { allowAsk, mirrorBlock, writeSavedValues, runLoop, savedValues, sendFrame, setDeveloperMode, statusText, stopMirror, useRequest, useToken, validateDevAsk, validateDevProgram, devLink } from '../src/kernel/devLink'
 import { devProgram } from '../src/kernel/devProgram'
@@ -252,4 +253,10 @@ test('writing saved values changes only the named ones, in the vault, and refuse
   await closeVault()
   const locked = writeSavedValues({ score: '1' })
   assert.equal(locked.ok, false, 'a locked device keeps nothing and says so')
+})
+
+test('each program sent to the device gets its own fresh frame, so a second run replaces the first', () => {
+  const runner = readFileSync(new URL('../src/apps/ShopAppRunner.vey', import.meta.url), 'utf8')
+  assert.match(runner, /<iframe key=\{isDev \? dev\?\.runId : appId\}/)
+  assert.match(runner, /setError\(''\) \}, \[dev\?\.runId\]\)/)
 })

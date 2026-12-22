@@ -16,6 +16,9 @@ npm test           # Vey + TypeScript tests
 npm run build      # type-check, then build into dist/
 ```
 
+To try the build on a phone or tablet on the same Wi-Fi, run `npm run phone-test` after building and open the
+address it prints. The on-screen keyboard is described in `KEYBOARD.md`.
+
 Optional local helpers:
 
 ```bash

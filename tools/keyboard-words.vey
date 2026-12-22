@@ -1,0 +1,86 @@
+# Builds public/keyboard/en.txt, the word file the on-screen keyboard loads.
+#
+# The sources are not kept in this repo. They come from SymSpell (MIT, Wolf Garbe):
+#   https://github.com/wolfgarbe/SymSpell  (folder SymSpell/, commit 91fe939e9c1259813ee817e95239629c5badf8ec)
+#     frequency_dictionary_en_82_765.txt      "word count"
+#     frequency_bigramdictionary_en_243_342.txt "word1 word2 count"
+# Put both files in one folder and run, from the repo root:
+#   npm run vey -- run tools/keyboard-words.vey            (then give the folder in KEYBOARD_SOURCES)
+#   KEYBOARD_SOURCES=/path/to/folder npm run vey -- run tools/keyboard-words.vey
+# The files are read as plain data. Nothing in them is run.
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { isBlockedWord } from '../src/kernel/keyboardBlock'
+
+export const WORD_LIMIT = 90_000     # all of the source list: a real word that is missing gets "corrected"
+export const HEAD_LIMIT = 15_000     # words that get a next-word list
+export const FOLLOW_LIMIT = 8
+
+# Very short entries in the source are mostly abbreviations, which would stop autocorrect from fixing real slips.
+const SHORT = new Set(['a', 'i', 'of', 'to', 'in', 'is', 'on', 'by', 'it', 'or', 'be', 'at', 'as', 'an', 'we', 'us', 'if', 'my', 'do', 'no', 'he', 'up', 'so', 'am', 'me', 'go', 'hi'])
+const WORD = /^[a-z]+(?:'[a-z]{1,2})?$/
+
+export fn parseCounts(text: string, words: number): [string[], number][] {
+  const out: [string[], number][] = []
+  for line in text.replace(/^﻿/, '').split('\n') {
+    const parts = line.trim().split(' ')
+    const count = Number(parts[words])
+    if parts.length == words + 1 and count > 0 {
+      out.push([parts.slice(0, words), count])
+    }
+  }
+  return out
+}
+
+export fn buildWordFile(unigrams: string, bigrams: string, limit: number = WORD_LIMIT, heads: number = HEAD_LIMIT): string {
+  const ids = new Map<string, number>()
+  const lines = ['VKW1']
+  let weight = -1
+  const counts = parseCounts(unigrams, 1).sort((a, b) => b[1] - a[1])
+  for [[word], count] in counts {
+    if ids.size >= limit {
+      break
+    }
+    if not WORD.test(word) or ids.has(word) or isBlockedWord(word) or (word.length <= 2 and not SHORT.has(word)) {
+      continue
+    }
+    # Steps of 2 (a tenth of a power of ten) keep the number of weight lines small.
+    const next = Math.round(Math.log10(count) * 10) * 2
+    if next != weight {
+      weight = next
+      lines.push(`=${weight}`)
+    }
+    ids.set(word, ids.size)
+    lines.push(word)
+  }
+  const after = new Map<number, [number, number][]>()
+  for [[first, second], count] in parseCounts(bigrams, 2) {
+    const a = ids.get(first.toLowerCase())
+    const b = ids.get(second.toLowerCase())
+    if a == undefined or b == undefined or a >= heads {
+      continue
+    }
+    const list = after.get(a) ?? []
+    list.push([b, count])
+    after.set(a, list)
+  }
+  lines.push('@')
+  for id in [...after.keys()].sort((x, y) => x - y) {
+    const seen = new Set<number>()
+    const best = after.get(id)!.sort((x, y) => y[1] - x[1]).map(pair => pair[0]).filter(f => not seen.has(f) and Boolean(seen.add(f))).slice(0, FOLLOW_LIMIT)
+    lines.push([id, ...best].map(n => n.toString(36)).join(' '))
+  }
+  return lines.join('\n') + '\n'
+}
+
+if process.argv.some(a => a.endsWith('keyboard-words.vey')) {
+  const folder = process.env.KEYBOARD_SOURCES
+  if not folder {
+    console.error('Set KEYBOARD_SOURCES to the folder holding the two SymSpell frequency files.')
+    process.exit(1)
+  }
+  const read = (name: string) => readFileSync(join(folder, name), 'utf8')
+  const out = buildWordFile(read('frequency_dictionary_en_82_765.txt'), read('frequency_bigramdictionary_en_243_342.txt'))
+  writeFileSync(new URL('../public/keyboard/en.txt', import.meta.url), out)
+  console.log(`Wrote public/keyboard/en.txt: ${(Buffer.byteLength(out) / 1024).toFixed(0)} KB`)
+}

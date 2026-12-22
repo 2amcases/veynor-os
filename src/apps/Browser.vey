@@ -74,7 +74,7 @@ export default fn Browser({ appId, target, windowId }: AppProps) {
     <form className="address-bar" onSubmit={event => { event.preventDefault(); void navigate(address) }}>
       <div className="address-pill">
         <Icon name="search" size={16} weight={2} />
-        <input className="address-input" aria-label="Website address or search" placeholder="Search or enter a website" value={address} onChange={event => setAddress(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+        <input className="address-input" aria-label="Website address or search" data-no-learn="" inputMode="url" enterKeyHint="go" placeholder="Search or enter a website" value={address} onChange={event => setAddress(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
         {address.trim() != '' and address != url and <button className="address-go" type="submit">Go</button>}
         <button type="button" className="icon-btn" aria-label="Reload website" disabled={not url} onClick={() => update(item => ({ ...item, revision: item.revision + 1 }))}><Icon name="reload" size={16} /></button>
       </div>

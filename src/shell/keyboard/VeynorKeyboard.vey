@@ -1,0 +1,526 @@
+# The keyboard on screen: keys, touches, and nothing clever. The typing rules are in kernel/keyboardEngine.vey.
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { KeyboardEngine, atSentenceStart, type Edit, type Suggestion } from '../../kernel/keyboardEngine'
+import { parseLexicon, type Lexicon } from '../../kernel/keyboardLexicon'
+import { ROW_PITCH, alternatesFor, keyRows, type Key, type Layer, type Point } from '../../kernel/keyboardLayout'
+import { policyFor, type Policy } from '../../kernel/keyboardFields'
+import { keyboardMemory, keyboardSettings, learnedData, saveLearned } from '../../kernel/keyboardMemory'
+import { applyEdit, deleteBack, describe, ensureVisible, focusNext, moveCaret, newLine, pressKey, returnLabel, submitForm, textBefore } from './fieldEdit'
+import { closeKeyboard, setKeyTouches, type KeyTouches } from './controller'
+import SuggestionStrip from './SuggestionStrip'
+import './keyboardStyles'
+
+const LONG_PRESS_MS = 420
+const REPEAT_AFTER_MS = 450
+const REPEAT_MS = 65
+const CAPS_TAP_MS = 350
+const SLIDE_START = 14
+const SLIDE_STEP = 10
+
+# The word file is fetched once, the first time the keyboard is shown, and kept.
+let words: Promise<Lexicon> | null = null
+let loaded: Lexicon | null = null
+fn loadWords(): Promise<Lexicon> {
+  words ??= fetch(new URL('keyboard/en.txt', document.baseURI)).then(r => {
+    if not r.ok {
+      throw new Error('The word file did not load')
+    }
+    return r.text()
+  }).then(text => (loaded = parseLexicon(text))).catch(error => {
+    words = null
+    throw error
+  })
+  return words
+}
+
+const engine = new KeyboardEngine({ data: learnedData, shortcuts: () => keyboardMemory.get().shortcuts, changed: saveLearned })
+# Locking or clearing also empties what the typing rules were holding.
+let cleared = keyboardMemory.get().cleared
+keyboardMemory.subscribe(() => {
+  if keyboardMemory.get().cleared != cleared {
+    cleared = keyboardMemory.get().cleared
+    engine.forget()
+  }
+})
+
+type Shift = 'off' | 'once' | 'caps'
+interface Press {
+  key: Key; el: Element; x: number; y: number; mode: 'tap' | 'glide' | 'slide' | 'alternates' | 'held' | 'done';
+  path: Point[]; slid: number; timer?: ReturnType<typeof setTimeout>;
+}
+interface Alternates { items: string[]; index: number; left: number; bottom: number; cell: number; x: number }
+# Drawn, not typed: the arrow characters come out tiny in iPhone Safari's fonts.
+fn KeyIcon({ kind, caps }: { kind: 'shift' | 'backspace'; caps: boolean }) {
+  return <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinejoin="round" strokeLinecap="round">
+    {kind == 'shift'
+      ? <><path d="M12 4l8 8.500h-4.500V17h-7v-4.500H4z" />{caps and <path d="M8.500 20.500h7" />}</>
+      : <><path d="M9 5.500h11.500v13H9L3.500 12z" /><path d="M12 9.500l5 5M17 9.500l-5 5" /></>}
+  </svg>
+}
+
+interface View { layer: Layer; shift: Shift; items: Suggestion[]; pressed: string[]; preview: { label: string; left: number; bottom: number } | null; alternates: Alternates | null }
+
+export default fn VeynorKeyboard({ field }: { field: HTMLElement }) {
+  const settings = keyboardSettings.use(s => s)
+  const root = useRef<HTMLDivElement>(null)
+  const keys = useRef<HTMLDivElement>(null)
+  const trail = useRef<SVGPolylineElement>(null)
+  const [view, setView] = useState<View>({ layer: 'letters', shift: 'off', items: [], pressed: [], preview: null, alternates: null })
+  const [ready, setReady] = useState(Boolean(loaded))
+  const policy: Policy = policyFor(describe(field), settings)
+  const tablet = Math.min(window.innerWidth, window.innerHeight) >= 600
+  const host = field.closest<HTMLElement>('dialog[open]') ?? document.querySelector<HTMLElement>('.os') ?? document.body
+
+  # The live state the touch handlers read; React only draws it.
+  const model = useRef({ layer: 'letters' as Layer, manualShift: null as Shift | null, shiftAt: 0, expected: '', field, policy })
+  model.current.field = field
+  model.current.policy = policy
+  const presses = useRef(new Map<number, Press>())
+  const repeat = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  const effectiveShift = (): Shift => {
+    const m = model.current
+    return m.manualShift ?? (m.policy.autoCap and atSentenceStart(textBefore(m.field)) ? 'once' : 'off')
+  }
+
+  # Anything done to the box by someone else (a tap that moved the cursor, the app rewriting a line) ends
+  # the engine's short memory of the last correction and space.
+  const sync = () => {
+    const now = textBefore(model.current.field)
+    if now != model.current.expected {
+      engine.reset()
+      model.current.expected = now
+    }
+    return now
+  }
+
+  const refresh = () => {
+    const m = model.current
+    if not m.field.isConnected {
+      return
+    }
+    const before = sync()
+    const items = engine.strip(before, m.policy)
+    setView(v => ({ ...v, layer: m.layer, shift: effectiveShift(), items }))
+  }
+
+  const apply = (edit: Edit) => {
+    const m = model.current
+    applyEdit(m.field, edit)
+    m.expected = textBefore(m.field)
+  }
+
+  const setLayer = (layer: Layer) => {
+    model.current.layer = layer
+    setView(v => ({ ...v, layer }))
+  }
+
+  const character = (ch: string) => {
+    const m = model.current
+    const before = sync()
+    if pressKey(m.field, ch) {
+      apply(engine.type(before, ch, m.policy))
+    }
+    if m.manualShift != 'caps' {
+      m.manualShift = null
+    }
+    if m.layer != 'letters' and m.policy.layout == 'text' and (ch == ' ' or ch == "'") {
+      m.layer = 'letters'
+    }
+    refresh()
+  }
+
+  const enter = () => {
+    const m = model.current
+    const el = m.field
+    apply(engine.type(sync(), '\n', m.policy))
+    if pressKey(el, 'Enter') {
+      if el instanceof HTMLInputElement {
+        submitForm(el)
+      } else {
+        newLine(el)
+      }
+    }
+    if el.isConnected {
+      m.expected = textBefore(el)
+    }
+    m.manualShift = m.manualShift == 'caps' ? 'caps' : null
+    refresh()
+  }
+
+  const erase = () => {
+    const m = model.current
+    const before = sync()
+    if pressKey(m.field, 'Backspace') {
+      const undo = engine.backspace(before, m.policy)
+      if undo {
+        apply(undo)
+      } else {
+        deleteBack(m.field)
+        m.expected = textBefore(m.field)
+      }
+    }
+    if m.manualShift != 'caps' {
+      m.manualShift = null
+    }
+    refresh()
+  }
+
+  const toggleShift = () => {
+    const m = model.current
+    const now = Date.now()
+    const current = effectiveShift()
+    m.manualShift = current == 'caps' ? 'off' : now - m.shiftAt < CAPS_TAP_MS ? 'caps' : current == 'off' ? 'once' : 'off'
+    m.shiftAt = now
+    setView(v => ({ ...v, shift: m.manualShift! }))
+  }
+
+  const pick = (item: Suggestion) => {
+    apply(engine.pick(sync(), item, model.current.policy))
+    model.current.manualShift = null
+    refresh()
+  }
+
+  const shown = (value: string) => effectiveShift() != 'off' and /^\p{L}$/u.test(value) ? value.toUpperCase() : value
+
+  const activate = (key: Key) => {
+    if key.kind == 'char' {
+      character(shown(key.value))
+    } elif key.kind == 'space' {
+      character(' ')
+    } elif key.kind == 'return' {
+      enter()
+    } elif key.kind == 'backspace' {
+      erase()
+    } elif key.kind == 'shift' {
+      toggleShift()
+    } elif key.kind == 'layer' {
+      setLayer(key.to!)
+    } elif key.kind == 'tab' {
+      if pressKey(model.current.field, 'Tab') {
+        focusNext(model.current.field)
+      }
+      refresh()
+    }
+  }
+
+  # ── Touches ───────────────────────────────────────────────
+  const rows = keyRows(policy.layout, view.layer, tablet)
+  const byId = new Map(rows.flat().map(k => [k.id, k]))
+  const byIdRef = useRef(byId)
+  byIdRef.current = byId
+
+  # The key at a point, or else the closest one, so there are no dead gaps.
+  const keyAt = (x: number, y: number): { key: Key; el: Element } | null => {
+    let best: Element | null = null
+    let distance = 1e9
+    for el in keys.current!.querySelectorAll('[data-k]') {
+      const box = el.getBoundingClientRect()
+      const d = Math.hypot(Math.max(box.left - x, 0, x - box.right), Math.max(box.top - y, 0, y - box.bottom))
+      if d < distance {
+        distance = d
+        best = el
+      }
+    }
+    const key = best ? byIdRef.current.get(best.getAttribute('data-k')!) : undefined
+    return best and key ? { key, el: best } : null
+  }
+
+  const letterScale = () => {
+    const box = keys.current!.querySelector('[data-k="c:q"]')!.getBoundingClientRect()
+    const origin = keys.current!.getBoundingClientRect()
+    return (x: number, y: number): Point => ({ x: (x - origin.left) / box.width, y: (y - origin.top) / box.height * ROW_PITCH })
+  }
+  const letterCentres = () => {
+    const scale = letterScale()
+    return new Map([...'qwertyuiopasdfghjklzxcvbnm'].map(c => {
+      const box = keys.current!.querySelector(`[data-k="c:${c}"]`)!.getBoundingClientRect()
+      return [c, scale(box.left + box.width / 2, box.top + box.height / 2)] as [string, Point]
+    }))
+  }
+
+  const draw = (path: Point[]) => {
+    const origin = keys.current!.getBoundingClientRect()
+    trail.current?.setAttribute('points', path.slice(-48).map(p => `${p.x - origin.left},${p.y - origin.top}`).join(' '))
+  }
+
+  const stopTimers = (press: Press) => {
+    clearTimeout(press.timer)
+    if press.key.kind == 'backspace' {
+      clearTimeout(repeat.current)
+    }
+  }
+
+  const release = (id: number) => {
+    presses.current.delete(id)
+    setView(v => ({ ...v, pressed: [...presses.current.values()].map(p => p.key.id), preview: null, alternates: null }))
+  }
+
+  # Ends one finger's press and does what it asked for.
+  const finish = (press: Press, alternates: Alternates | null) => {
+    stopTimers(press)
+    const mode = press.mode
+    press.mode = 'done'
+    if mode == 'glide' {
+      trail.current?.setAttribute('points', '')
+      const m = model.current
+      const scale = letterScale()
+      const edit = engine.glide(sync(), press.path.map(p => scale(p.x, p.y)), effectiveShift(), m.policy, letterCentres())
+      if edit {
+        apply(edit)
+        m.manualShift = m.manualShift == 'caps' ? 'caps' : null
+      }
+      refresh()
+    } elif mode == 'alternates' and alternates {
+      const chosen = alternates.items[alternates.index]
+      character(chosen.length == 1 ? shown(chosen) : chosen)
+    } elif mode == 'tap' and press.key.kind != 'shift' and press.key.kind != 'backspace' {
+      activate(press.key)
+    }
+  }
+
+  const alternatesNow = useRef<Alternates | null>(null)
+  const showAlternates = (press: Press) => {
+    const items = alternatesFor(press.key.value, model.current.policy.layout)
+    # No bubbles of any kind over a password.
+    if not items.length or press.mode != 'tap' or not model.current.policy.popups {
+      return
+    }
+    press.mode = 'alternates'
+    const box = press.el.getBoundingClientRect()
+    const frame = root.current!.getBoundingClientRect()
+    const cell = items[0].length > 1 ? 56 : 36
+    const width = items.length * cell
+    const left = Math.max(2, Math.min(box.left - frame.left, frame.width - width - 2))
+    alternatesNow.current = { items, index: 0, left, bottom: frame.bottom - box.top + 2, cell, x: frame.left + left }
+    setView(v => ({ ...v, preview: null, alternates: alternatesNow.current }))
+  }
+
+  const down = (e: PointerEvent) => {
+    # A second thumb landing means the first key was meant: type it now so letters keep their order.
+    for [id, other] in presses.current {
+      if other.mode == 'tap' and (other.key.kind == 'char' or other.key.kind == 'space') or other.mode == 'glide' or other.mode == 'alternates' {
+        finish(other, alternatesNow.current)
+        release(id)
+      }
+    }
+    const hit = keyAt(e.clientX, e.clientY)
+    if not hit {
+      return
+    }
+    const press: Press = { key: hit.key, el: hit.el, x: e.clientX, y: e.clientY, mode: 'tap', path: [{ x: e.clientX, y: e.clientY }], slid: e.clientX }
+    presses.current.set(e.pointerId, press)
+    const frame = root.current!.getBoundingClientRect()
+    const box = hit.el.getBoundingClientRect()
+    const bubble = model.current.policy.popups and hit.key.kind == 'char' and not tablet
+    setView(v => ({ ...v, pressed: [...presses.current.values()].map(p => p.key.id), preview: bubble ? { label: shown(hit.key.value), left: box.left - frame.left + box.width / 2, bottom: frame.bottom - box.top + 2 } : null }))
+    if hit.key.kind == 'shift' or hit.key.kind == 'backspace' {
+      activate(hit.key)
+    }
+    if hit.key.kind == 'backspace' {
+      clearTimeout(repeat.current)
+      const again = () => {
+        erase()
+        repeat.current = setTimeout(again, REPEAT_MS)
+      }
+      repeat.current = setTimeout(again, REPEAT_AFTER_MS)
+    } elif hit.key.kind == 'char' {
+      press.timer = setTimeout(() => showAlternates(press), LONG_PRESS_MS)
+    }
+  }
+
+  const move = (e: PointerEvent) => {
+    const press = presses.current.get(e.pointerId)
+    if not press or press.mode == 'done' {
+      return
+    }
+    const dx = e.clientX - press.x
+    const far = Math.hypot(dx, e.clientY - press.y)
+    if press.mode == 'alternates' {
+      const now = alternatesNow.current!
+      const index = Math.max(0, Math.min(now.items.length - 1, Math.floor((e.clientX - now.x) / now.cell)))
+      if index != now.index {
+        alternatesNow.current = { ...now, index }
+        setView(v => ({ ...v, alternates: alternatesNow.current }))
+      }
+      return
+    }
+    if press.key.kind == 'space' {
+      if press.mode == 'tap' and Math.abs(dx) > SLIDE_START {
+        press.mode = 'slide'
+        press.slid = e.clientX
+      }
+      if press.mode == 'slide' {
+        while Math.abs(e.clientX - press.slid) >= SLIDE_STEP {
+          const by = e.clientX > press.slid ? 1 : -1
+          press.slid += by * SLIDE_STEP
+          moveCaret(model.current.field, by)
+          refresh()
+        }
+      }
+      return
+    }
+    if press.mode == 'glide' {
+      press.path.push({ x: e.clientX, y: e.clientY })
+      draw(press.path)
+      return
+    }
+    if press.mode == 'tap' and press.key.kind == 'char' {
+      const width = press.el.getBoundingClientRect().width
+      const letter = /^[a-z]$/.test(press.key.value)
+      if far > width * 0.3 {
+        clearTimeout(press.timer)
+      }
+      press.path.push({ x: e.clientX, y: e.clientY })
+      if letter and model.current.policy.glide and loaded and presses.current.size == 1 and far > width * 0.7 and keyAt(e.clientX, e.clientY)?.key.id != press.key.id {
+        press.mode = 'glide'
+        setView(v => ({ ...v, preview: null, pressed: [] }))
+        draw(press.path)
+      }
+    }
+  }
+
+  const up = (e: PointerEvent) => {
+    const press = presses.current.get(e.pointerId)
+    if not press {
+      return
+    }
+    if press.mode == 'glide' {
+      press.path.push({ x: e.clientX, y: e.clientY })
+    }
+    finish(press, alternatesNow.current)
+    release(e.pointerId)
+  }
+
+  const cancel = (e: PointerEvent) => {
+    const press = presses.current.get(e.pointerId)
+    if press {
+      stopTimers(press)
+      trail.current?.setAttribute('points', '')
+      release(e.pointerId)
+    }
+  }
+
+  # The controller calls through this ref, so the handlers always see the current screen.
+  const handlers = useRef<KeyTouches>({ down, move, up, cancel })
+  handlers.current = { down, move, up, cancel }
+
+  useLayoutEffect(() => {
+    setKeyTouches({ down: e => handlers.current.down(e), move: e => handlers.current.move(e), up: e => handlers.current.up(e), cancel: e => handlers.current.cancel(e) })
+    return () => {
+      setKeyTouches(null)
+      presses.current.forEach(stopTimers)
+      presses.current.clear()
+      clearTimeout(repeat.current)
+      engine.reset()
+    }
+  }, [])
+
+  # On the top layer, so it also works over dialogs; a dialog's keyboard has to live inside the dialog.
+  # Also tells the rest of the screen how much room to leave.
+  useLayoutEffect(() => {
+    const el = root.current!
+    if el.showPopover and not el.matches(':popover-open') {
+      el.showPopover()
+    }
+    # A touch on a key must never move focus or turn into a click.
+    const hold = (e: TouchEvent) => e.preventDefault()
+    const area = keys.current!
+    area.addEventListener('touchstart', hold, { passive: false })
+    const size = () => {
+      document.documentElement.style.setProperty('--kb-h', `${el.offsetHeight}px`)
+      document.documentElement.classList.add('kb-open')
+    }
+    size()
+    const watch = new ResizeObserver(size)
+    watch.observe(el)
+    return () => {
+      area.removeEventListener('touchstart', hold)
+      watch.disconnect()
+      document.documentElement.classList.remove('kb-open')
+      document.documentElement.style.removeProperty('--kb-h')
+    }
+  }, [host])
+
+  # A new box starts fresh, and is scrolled into the room that is left.
+  useEffect(() => {
+    engine.reset()
+    model.current.expected = textBefore(field)
+    model.current.layer = 'letters'
+    model.current.manualShift = null
+    refresh()
+    const show = setTimeout(() => ensureVisible(field, window.innerHeight - (root.current?.offsetHeight ?? 0)), 60)
+    let frame = 0
+    const later = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        if not presses.current.size {
+          refresh()
+        }
+      })
+    }
+    # Typing can push the cursor's line below the keyboard as a box grows.
+    const typed = () => {
+      later()
+      requestAnimationFrame(() => ensureVisible(field, window.innerHeight - (root.current?.offsetHeight ?? 0)))
+    }
+    document.addEventListener('selectionchange', later)
+    window.addEventListener('resize', typed)
+    field.addEventListener('input', typed)
+    return () => {
+      clearTimeout(show)
+      cancelAnimationFrame(frame)
+      document.removeEventListener('selectionchange', later)
+      window.removeEventListener('resize', typed)
+      field.removeEventListener('input', typed)
+    }
+  }, [field])
+
+  useEffect(() => {
+    let live = true
+    loadWords().then(lex => {
+      engine.lexicon = lex
+      if live {
+        setReady(true)
+        refresh()
+      }
+    }).catch(() => {
+      # Typing works without the word file; only the suggestions are missing.
+    })
+    return () => {
+      live = false
+    }
+  }, [])
+  engine.lexicon ??= loaded
+
+  const label = (key: Key) => key.kind == 'return' ? returnLabel(field) : key.kind == 'char' ? (view.shift != 'off' and /^\p{L}$/u.test(key.value) ? key.value.toUpperCase() : key.label) : key.kind == 'shift' ? (view.shift == 'caps' ? '⇪' : '⇧') : key.label
+
+  return createPortal(<div ref={root} popover="manual" className={`vkb${tablet ? ' vkb-tablet' : ''}${policy.layout == 'numeric' or policy.layout == 'decimal' or policy.layout == 'tel' ? ' vkb-pad' : ''}`} data-veynor-keyboard="" data-words={ready ? 'ready' : 'loading'} role="group" aria-label="Veynor keyboard">
+    <div className="vkb-top">
+      <SuggestionStrip items={view.items} onPick={item => setTimeout(() => pick(item), 0)} />
+      <button type="button" tabIndex={-1} className="vkb-hide" aria-label="Hide keyboard" onClick={() => {
+        closeKeyboard()
+        field.blur()
+      }}><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
+    </div>
+    <div ref={keys} className="vkb-keys" data-veynor-keys="">
+      {rows.map((row, r) => <div className="vkb-row" key={r}>{row.map(key => key.kind == 'gap'
+        ? <span key={key.id} style={{ flexGrow: key.width }} className="vkb-gap" />
+        : <button type="button" tabIndex={-1} key={key.id} data-k={key.id} style={{ flexGrow: key.width }}
+          className={`vkb-key vkb-is-${key.kind}${policy.popups and view.pressed.includes(key.id) ? ' down' : ''}${key.kind == 'shift' and view.shift != 'off' ? ' on' : ''}`}
+          aria-label={key.kind == 'return' ? returnLabel(field) : key.name ?? label(key)} aria-pressed={key.kind == 'shift' ? view.shift != 'off' : undefined}
+          onClick={e => {
+            # Screen readers press keys with a click and no touch.
+            if e.detail == 0 {
+              setTimeout(() => activate(key), 0)
+            }
+          }}><span>{key.kind == 'shift' or key.kind == 'backspace' ? <KeyIcon kind={key.kind} caps={view.shift == 'caps'} /> : label(key)}</span></button>)}</div>)}
+      <svg className="vkb-trail" aria-hidden="true"><polyline ref={trail} /></svg>
+    </div>
+    {view.preview and <div className="vkb-preview" aria-hidden="true" style={{ left: view.preview.left, bottom: view.preview.bottom }}>{view.preview.label}</div>}
+    {view.alternates and <div className="vkb-alternates" style={{ left: view.alternates.left, bottom: view.alternates.bottom }} aria-hidden="true">
+      {view.alternates.items.map((item, i) => <span key={item} className={i == view.alternates!.index ? 'on' : ''} style={{ width: view.alternates!.cell }}>{view.shift != 'off' and /^\p{L}$/u.test(item) ? item.toUpperCase() : item}</span>)}
+    </div>}
+  </div>, host)
+}

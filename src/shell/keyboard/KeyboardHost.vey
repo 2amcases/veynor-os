@@ -1,0 +1,30 @@
+# Turns the Veynor keyboard on for touch screens with a phone or tablet layout. The keyboard itself, and its
+# word file, load only when a text box is first tapped.
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { useFormFactor } from '../../kernel/platform'
+import { keyboardSettings } from '../../kernel/keyboardMemory'
+import { hasLinuxDesktop } from '../LinuxWorkspace'
+import { keyboardState, startKeyboardController } from './controller'
+
+const VeynorKeyboard = lazy(() => import('./VeynorKeyboard'))
+
+fn useTouchScreen(): boolean {
+  const [touch, setTouch] = useState(() => window.matchMedia('(pointer: coarse)').matches)
+  useEffect(() => {
+    const media = window.matchMedia('(pointer: coarse)')
+    const change = () => setTouch(media.matches)
+    media.addEventListener('change', change)
+    return () => media.removeEventListener('change', change)
+  }, [])
+  return touch
+}
+
+export default fn KeyboardHost() {
+  const enabled = keyboardSettings.use(s => s.enabled)
+  const touch = useTouchScreen()
+  const form = useFormFactor()
+  const active = enabled and touch and form != 'desktop' and not hasLinuxDesktop
+  const field = keyboardState.use(s => s.field)
+  useEffect(() => active ? startKeyboardController() : undefined, [active])
+  return active and field ? <Suspense fallback={null}><VeynorKeyboard field={field} /></Suspense> : null
+}

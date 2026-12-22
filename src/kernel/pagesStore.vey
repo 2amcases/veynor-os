@@ -5,23 +5,29 @@
 # and 'pagesMigratedAt' records when the move happened.
 import { childrenOf, newBlock, savePage, type NoteLike, type Page } from './pages'
 import { startingPages } from './pagesCompat'
+import { cleanFolders, type Folder } from './folders'
 import { createStore } from './store'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
 
 const disk = secureStorageFor('notes')
-export const pagesStore = createStore<{ pages: Page[] }>({ pages: [] })
+# Folders sit beside the pages under their own key, so data saved before folders
+# existed loads exactly as it was.
+export const pagesStore = createStore<{ pages: Page[]; folders: Folder[] }>({ pages: [], folders: [] })
 let loading = false
+let savedFolders: Folder[] = pagesStore.get().folders
 
 fn clearPages() {
   loading = true
-  pagesStore.set({ pages: [] })
+  savedFolders = []
+  pagesStore.set({ pages: [], folders: savedFolders })
   loading = false
 }
 
 onVaultOpen(() => {
   loading = true
   const start = startingPages(disk.get<unknown>('pages', null), disk.get<NoteLike[]>('notes', []))
-  pagesStore.set({ pages: start.pages })
+  savedFolders = cleanFolders(disk.get<unknown>('folders', null))
+  pagesStore.set({ pages: start.pages, folders: savedFolders })
   if start.migrated {
     disk.set('pages', start.pages)
     disk.set('pagesMigratedAt', Date.now())
@@ -31,8 +37,14 @@ onVaultOpen(() => {
 onVaultClose(clearPages)
 onAppDataCleared('notes', clearPages)
 pagesStore.subscribe(() => {
-  if not loading {
-    disk.set('pages', pagesStore.get().pages)
+  if loading {
+    return
+  }
+  const { pages, folders } = pagesStore.get()
+  disk.set('pages', pages)
+  if folders != savedFolders {
+    savedFolders = folders
+    disk.set('folders', folders)
   }
 })
 
@@ -47,11 +59,11 @@ export fn pagesMigratedAt(): number | null {
 }
 
 # A new empty page under a parent (null = top level), placed after its siblings.
-export fn createPage(parentId: string | null, title = ''): string {
+export fn createPage(parentId: string | null, title = '', folderId: string | null = null): string {
   const id = crypto.randomUUID()
   pagesStore.set(s => {
     const last = childrenOf(s.pages, parentId).reduce((m, p) => Math.max(m, p.order), -1)
-    return { pages: savePage(s.pages, { id, parentId, order: last + 1, title: title.trim(), blocks: [newBlock()], updated: Date.now(), rev: 1 }) }
+    return { pages: savePage(s.pages, { id, parentId, order: last + 1, title: title.trim(), blocks: [newBlock()], updated: Date.now(), rev: 1, ...(folderId ? { folderId } : {}) }) }
   })
   return id
 }

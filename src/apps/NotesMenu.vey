@@ -1,0 +1,113 @@
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { pagesStore } from '../kernel/pagesStore'
+import { addFolder, liveFolders } from '../kernel/folders'
+import { Icon } from '../shell/icons'
+
+# The small pop-up menus of the Notes screen: a button, and a list that opens
+# beside it inside the app window. Arrow keys move, Escape returns to the button.
+
+interface Open { host: HTMLElement }
+
+fn Popup({ open, opener, label, onClose, children }: { open: Open; opener: HTMLElement; label: string; onClose: () => void; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null)
+  const place = () => {
+    const el = box.current!
+    # Read the button where it is now: the on-screen keyboard can push it up after the menu has opened.
+    const anchor = opener.getBoundingClientRect()
+    const host = open.host.getBoundingClientRect()
+    const width = el.offsetWidth
+    const height = el.offsetHeight
+    const left = Math.max(8, Math.min(anchor.left - host.left, host.width - width - 8))
+    let top = anchor.bottom - host.top + 4
+    if top + height > host.height - 8 {
+      top = Math.max(8, Math.min(anchor.top - host.top - height - 4, host.height - height - 8))
+    }
+    el.style.left = `${left}px`
+    el.style.top = `${top}px`
+    el.style.visibility = 'visible'
+  }
+  useLayoutEffect(place)
+  useEffect(() => {
+    const watch = new ResizeObserver(() => place())
+    watch.observe(open.host)
+    return () => watch.disconnect()
+  }, [])
+  useEffect(() => {
+    box.current?.querySelector<HTMLElement>('input, button:not(:disabled)')?.focus()
+    const outside = (e: PointerEvent) => {
+      const at = e.target as Node
+      if not box.current?.contains(at) and not opener.contains(at) {
+        onClose()
+      }
+    }
+    window.addEventListener('pointerdown', outside, true)
+    return () => window.removeEventListener('pointerdown', outside, true)
+  }, [])
+  const keys = (e: KeyboardEvent<HTMLDivElement>) => {
+    if e.key == 'Escape' or e.key == 'Tab' {
+      e.preventDefault()
+      e.stopPropagation()
+      onClose()
+      opener.focus()
+      return
+    }
+    if e.key != 'ArrowDown' and e.key != 'ArrowUp' {
+      return
+    }
+    e.preventDefault()
+    const items = [...box.current!.querySelectorAll<HTMLElement>('input, button:not(:disabled)')]
+    const at = items.indexOf(document.activeElement as HTMLElement)
+    items[(at + (e.key == 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus()
+  }
+  return createPortal(<div ref={box} className="nt-menu" role="menu" aria-label={label} style={{ visibility: 'hidden' }} onKeyDown={keys}>{children}</div>, open.host)
+}
+
+interface MenuButtonProps { label: string; className?: string; pressed?: boolean; children: ReactNode; menu: (close: () => void) => ReactNode }
+
+export fn MenuButton({ label, className, pressed, children, menu }: MenuButtonProps) {
+  const button = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState<Open | null>(null)
+  return (<>
+    <button ref={button} type="button" className={className ?? 'nt-icon'} aria-label={label} title={label} aria-haspopup="menu" aria-expanded={open != null} aria-pressed={pressed}
+      onMouseDown={e => e.preventDefault()}
+      onClick={() => {
+        const host = button.current?.closest<HTMLElement>('.nt')
+        setOpen(open or not host ? null : { host })
+      }}>{children}</button>
+    {open and <Popup open={open} opener={button.current!} label={label} onClose={() => setOpen(null)}>{menu(() => setOpen(null))}</Popup>}
+  </>)
+}
+
+export fn MenuItem({ icon, onClick, disabled, danger, checked, children }: { icon?: string; onClick: () => void; disabled?: boolean; danger?: boolean; checked?: boolean; children: ReactNode }) {
+  return (<button type="button" role={checked == undefined ? 'menuitem' : 'menuitemradio'} aria-checked={checked} className={danger ? 'danger' : ''} disabled={disabled} onClick={onClick}>
+    <span className="nt-menu-icon">{checked ? <Icon name="check" size={16} /> : icon ? <Icon name={icon} size={16} /> : null}</span>
+    <span>{children}</span>
+  </button>)
+}
+
+# "Move to folder": every folder, no folder, and a box to make a new one.
+export fn FolderPicker({ current, onPick }: { current: string | null; onPick: (folderId: string | null) => void }) {
+  const folders = pagesStore.use(s => s.folders)
+  const [naming, setNaming] = useState(false)
+  const [name, setName] = useState('')
+  const create = () => {
+    const made = addFolder(pagesStore.get().folders, name)
+    if made.id {
+      pagesStore.set({ folders: made.folders })
+      onPick(made.id)
+    }
+  }
+  return (<>
+    <MenuItem checked={current == null} onClick={() => onPick(null)}>No folder</MenuItem>
+    {liveFolders(folders).map(f => <MenuItem key={f.id} checked={current == f.id} onClick={() => onPick(f.id)}>{f.name}</MenuItem>)}
+    {naming
+      ? <input className="nt-input" autoFocus aria-label="New folder name" placeholder="Folder name" maxLength={60} value={name} onChange={e => setName(e.target.value)} onKeyDown={e => {
+        if e.key == 'Enter' {
+          e.preventDefault()
+          create()
+        }
+      }} />
+      : <MenuItem icon="folder-new" onClick={() => setNaming(true)}>New folder</MenuItem>}
+  </>)
+}

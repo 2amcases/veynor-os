@@ -15,7 +15,7 @@ export interface Column { id: string; name: string; type: ColumnType }
 export interface Filter { columnId: string; op: FilterOp; value: string }
 export interface Sort { columnId: string; dir: 'asc' | 'desc' }
 export interface DatabaseDef { columns: Column[]; filters: Filter[]; sort: Sort | null }
-export interface Page { id: string; parentId: string | null; order: number; title: string; blocks: Block[]; updated: number; rev: number; pinned?: boolean; tags?: string[]; strokes?: InkStroke[]; deleted?: number; database?: DatabaseDef; cells?: Record<string, string> }
+export interface Page { id: string; parentId: string | null; order: number; title: string; blocks: Block[]; updated: number; rev: number; pinned?: boolean; tags?: string[]; strokes?: InkStroke[]; deleted?: number; database?: DatabaseDef; cells?: Record<string, string>; folderId?: string }
 export interface NoteLike { id: string; title: string; body: string; updated: number; pinned?: boolean; tags?: string[]; strokes?: InkStroke[] }
 export interface BlockShortcut { type: BlockType; text: string }
 

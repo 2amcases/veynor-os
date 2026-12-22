@@ -67,7 +67,7 @@ fn Viewer({ onStop }: { onStop: () => void }) {
       <button className="btn ghost" onClick={() => { setTyping(t => !t); setTimeout(() => typeRef.current?.focus(), 0) }} aria-pressed={typing}>Keyboard</button>
       <button className="btn" onClick={onStop}>Stop</button>
     </div>
-    {typing and <input ref={typeRef} className="field" aria-label="Type here to type on the other device" placeholder="Type here. It appears on the other device."
+    {typing and <input ref={typeRef} className="field" aria-label="Type here to type on the other device" data-no-learn="" placeholder="Type here. It appears on the other device."
       onChange={e => { const text = e.target.value; if text { sendInput({ t: 'text', s: text.slice(0, 200) }); e.target.value = '' } }}
       onKeyDown={e => { if ['Backspace', 'Enter', 'ArrowLeft', 'ArrowRight'].includes(e.key) { e.preventDefault(); sendInput({ t: 'key', a: 'down', key: e.key, mods: { shift: false, ctrl: false, alt: false, meta: false } }) } }} />}
     <p className="muted small">Tap and drag to use the other device. Shift+Esc leaves the keyboard capture.</p>
@@ -117,7 +117,7 @@ export default fn SecondScreen(_props: AppProps) {
       {s.state == 'waiting' and codeOut and <>
         <Section label={s.room ? 'Or copy and paste instead' : 'Step 2: on the other device'}><p>{s.room ? 'If the short code does not work, paste this long code on the other device.' : <>Open Second Screen, choose <strong>Be the second screen</strong>, and paste this code.</>}</p><CopyBox label="Your pairing code" value={codeOut} /></Section>
         <Section label={s.room ? 'Then paste its answer here' : 'Step 3: paste its answer here'}>
-          <textarea className="field" rows={3} aria-label="Answer code from the other device" value={codeIn} onChange={e => setCodeIn(e.target.value)} placeholder="Paste the answer code" />
+          <textarea className="field" rows={3} aria-label="Answer code from the other device" data-no-learn="" spellCheck={false} value={codeIn} onChange={e => setCodeIn(e.target.value)} placeholder="Paste the answer code" />
           <button className="btn" disabled={busy or not codeIn.trim()} onClick={async () => { setBusy(true); await hostAccept(codeIn); setBusy(false) }}>Connect</button>
         </Section></>}
       {s.state == 'verify' and s.verify and <Section label="Do the numbers match?">
@@ -133,7 +133,7 @@ export default fn SecondScreen(_props: AppProps) {
     {status and <p role="status" aria-live="polite"><strong>{status}</strong></p>}
     {s.error and <p role="alert" style={{ color: '#ef4444' }}>{s.error}</p>}
     {(s.state == 'idle' or s.state == 'failed' or s.state == 'ended') and <Section label="Step 1: type the host's code">
-      <textarea className="field" rows={normalizeRoomCode(codeIn) ? 1 : 4} aria-label="Pairing code from the host" value={codeIn} onChange={e => setCodeIn(e.target.value)} placeholder="Type the short code (like K7M 2QX), or paste the long code" />
+      <textarea className="field" rows={normalizeRoomCode(codeIn) ? 1 : 4} aria-label="Pairing code from the host" data-no-learn="" spellCheck={false} value={codeIn} onChange={e => setCodeIn(e.target.value)} placeholder="Type the short code (like K7M 2QX), or paste the long code" />
       <button className="btn" disabled={busy or not codeIn.trim()} onClick={async () => {
         setBusy(true)
         if normalizeRoomCode(codeIn) { const ok = await screenJoinViaRelay(codeIn); setViaRelay(ok); setCodeOut('') }

@@ -1,0 +1,21 @@
+# The small hand-written word list that sits on top of the dictionary file.
+
+# [word as it should be written, weight]. The weight is 20 x log10 of a use count, the same scale the data file uses.
+export const EXTRA_WORDS: [string, number][] = [
+  ['I', 188], ["I'm", 168], ["I'll", 160], ["I've", 158], ["I'd", 152],
+  ['mom', 150], ['mum', 131], ['dad', 148], ['lol', 140], ['omg', 130], ['idk', 126], ['brb', 118], ['btw', 126], ['tbh', 118],
+  ['ok', 158], ['okay', 144], ['yeah', 156], ['yep', 128], ['nope', 128], ['nah', 124], ['hey', 150], ['gonna', 143], ['wanna', 138], ['gotta', 134], ['kinda', 130],
+  ['bro', 130], ['sus', 112], ['yeet', 104], ['rizz', 104], ['emoji', 122], ['emojis', 116], ['selfie', 118], ['selfies', 112], ['wifi', 132], ['app', 146], ['apps', 138],
+  ['homework', 134], ['texting', 120], ['minecraft', 112], ['Roblox', 112], ['Fortnite', 110], ['Arduino', 112], ['ESP32', 100], ['gta', 104], ['stl', 100], ['gcode', 100],
+  ['Veynor', 130], ['Solis', 118], ['Mambru', 118], ['BetterMe', 110], ['CarSpotz', 110], ['iPhone', 130], ['NASA', 122],
+  ['Monday', 140], ['Tuesday', 136], ['Wednesday', 136], ['Thursday', 136], ['Friday', 142], ['Saturday', 140], ['Sunday', 140],
+  ['January', 134], ['February', 132], ['April', 134], ['June', 136], ['July', 136], ['August', 134], ['September', 134], ['October', 136], ['November', 134], ['December', 134],
+]
+
+# Typed without the apostrophe. Words that mean something else without it (were, well, ill, its, id, lets) are left out.
+export const CONTRACTIONS: Record<string, string> = {
+  dont: "don't", doesnt: "doesn't", didnt: "didn't", isnt: "isn't", arent: "aren't", wasnt: "wasn't", werent: "weren't",
+  cant: "can't", wont: "won't", couldnt: "couldn't", shouldnt: "shouldn't", wouldnt: "wouldn't", havent: "haven't", hasnt: "hasn't", hadnt: "hadn't",
+  im: "I'm", ive: "I've", youre: "you're", youve: "you've", youll: "you'll", theyre: "they're", theyve: "they've", theyll: "they'll",
+  weve: "we've", thats: "that's", whats: "what's", heres: "here's", theres: "there's", hes: "he's", shes: "she's", wouldve: "would've", couldve: "could've", shouldve: "should've",
+}

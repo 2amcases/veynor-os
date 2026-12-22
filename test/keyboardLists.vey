@@ -1,0 +1,20 @@
+# Fixed lists for measuring keyboard quality. They were written before the engine, so the numbers are not tuned to them.
+# Each typo is [what was typed, what was meant].
+export const TYPOS = """
+teh the|adn and|taht that|hte the|wich which|becuase because|freind friend|recieve receive|adress address|thier their
+definately definitely|seperate separate|untill until|tomorow tomorrow|tommorow tomorrow|realy really|beleive believe|wierd weird|peice piece|goign going
+soemthing something|abotu about|woudl would|coudl could|shoudl should|jsut just|knwo know|liek like|yuo you|yoru your
+waht what|whcih which|peopel people|littel little|tihnk think|thnik think|mkae make|amke make|tiem time|hwo how
+agian again|arond around|befor before|schol school|scool school|frist first|gret great|awsome awesome|birhtday birthday|brithday birthday
+mesage message|messge message|phoen phone|pohne phone|homewrok homework|homwork homework|computr computer|compter computer|keybaord keyboard|keyvoard keyboard
+wiht with|wirh with|hppy happy|happt happy|thanls thanks|thabks thanks|goid good|gpod good|morninf morning|mornign morning
+niht night|nigth night|pkease please|plesae please|sorru sorry|sory sorry|tody today|todya today|yestreday yesterday|sometiems sometimes
+probaly probably|propably probably|intresting interesting|diffrent different|importnat important|beautifull beautiful|succesful successful|neccessary necessary|occured occurred|begining beginning
+enviroment environment|goverment government|libary library|febuary february|calender calendar|rember remember|remeber remember|dont don't|cant can't|im I'm
+youre you're|doesnt doesn't
+""".trim().split(/[|\n]/).map(pair => pair.trim().split(' ') as [string, string])
+
+# Words that are spelled the way the writer meant them. Changing any of these is a mistake.
+export const LEAVE_ALONE = "the and you lol mom dad brb omg idk yeet rizz sus bro nah yep gonna wanna kinda Veynor Solis Mambru Alex Bettermade carspotz minecraft roblox fortnite arduino gta esp32 3d PLA stl gcode wifi NASA iPhone McDonald emojis selfies sooo hahaha yesss Zoe Liam Aiden Mateo".split(' ')
+
+export const GLIDE_WORDS = "hello the and you that with have this from they would there what about which when make like time just know people into year good some could them other than then look only come over think also back after work first well even want because these give most school friend phone keyboard morning tomorrow happy birthday computer little coffee letter pizza game play music homework message really great thanks please tonight weekend project printer robot design water".split(' ')

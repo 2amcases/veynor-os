@@ -1,0 +1,15 @@
+# The row of suggested words. It only shows what it is given and says which one was chosen, so another
+# surface (a touch bar, say) can use it with its own engine calls.
+import type { Suggestion } from '../../kernel/keyboardEngine'
+
+export fn suggestionName(item: Suggestion): string {
+  return item.kind == 'typed' ? `Keep “${item.text}” as typed` : item.kind == 'restore' ? `Put back “${item.text}”` : item.kind == 'correction' ? `Correction: ${item.text}` : item.text
+}
+
+export default fn SuggestionStrip({ items, onPick }: { items: Suggestion[]; onPick: (item: Suggestion) => void }) {
+  return <div className="vkb-strip" role="group" aria-label="Suggestions">
+    {items.map(item => <button type="button" tabIndex={-1} key={`${item.kind}:${item.text}`} className={`vkb-word vkb-${item.kind}`} aria-label={suggestionName(item)} onPointerDown={e => e.preventDefault()} onClick={() => onPick(item)}>
+      {item.kind == 'typed' ? `“${item.text}”` : item.kind == 'restore' ? `↺ ${item.text}` : item.text}
+    </button>)}
+  </div>
+}

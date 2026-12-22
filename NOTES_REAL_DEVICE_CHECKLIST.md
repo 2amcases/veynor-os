@@ -1,38 +1,48 @@
-# Notes workspace: real-device checklist (stage 6)
+# Notes: real-device checklist
 
 Do this on your phone and tablet once the build is on them (or at the desk in the dev build).
 Tick each line. Write what went wrong next to any line that fails and give it to Claude.
 Everything here was only tried in a desktop browser pretending to be a phone, never on a real screen.
 
 ## Phone (fingers, on-screen keyboard)
-- [ ] Open Notes. The list shows, nothing runs off the right edge.
-- [ ] Tap New. The keyboard opens on the title. Type a title, tap the first line, type a sentence.
-- [ ] Type `/` at the start of a line. The block menu shows fully above or below the keyboard. Tap "Heading 1". The line turns into a heading.
-- [ ] Type `[[` then a page name. The page menu shows. Tap one. The link is added.
-- [ ] The line you are typing stays visible above the keyboard (it should scroll into view).
-- [ ] Type `[] buy milk`. Tap the tick box. It ticks.
-- [ ] Tap the ↑ ↓ ✕ buttons on a line. Each does its job and they are easy to hit.
-- [ ] Tap the + beside a page in the list. A page opens inside it. Breadcrumb at the top goes back.
-- [ ] Turn a page into a table. Add 3 columns. Scroll the table sideways: the Name column stays on the left.
-- [ ] Tap a cell, type, tap elsewhere. The text stays. The screen does not zoom in when a cell is focused.
-- [ ] Open the ⋯ column menu on the last column. It stays on screen.
-- [ ] Add a filter and a sort. "Showing X of Y rows" is right.
-- [ ] Delete a row, open the bin, Restore it.
-- [ ] Lock the phone and unlock it. Everything you wrote is still there.
+- [ ] Open Notes. The list shows with "Folders" top left and the new-note button top right. Nothing runs off the right edge.
+- [ ] Tap "Folders", then "New Folder". Name it. It opens, empty.
+- [ ] Tap the new-note button. The keyboard opens on the title. Type a title, press Return, type a sentence.
+- [ ] The toolbar sits just above the keyboard, and drops back to the bottom when the keyboard closes.
+- [ ] The bottom toolbar buttons are easy to hit and the swipe-home bar does not get in the way.
+- [ ] Tap "Aa" and pick "Title". The line gets big and the cursor stays in it.
+- [ ] Type `/` at the start of a line. The menu shows fully above or below the keyboard. Pick "Heading 2".
+- [ ] Type `[[` then a note name. Pick one. The link chip below opens that note.
+- [ ] Tap the checklist button, type, tap the round box. It fills and the text greys.
+- [ ] Put the cursor in a line, open "⋯", use "Move line up", "Move line down", "Delete line".
+- [ ] The back button (named after the folder) returns to the list.
+- [ ] In the list, tap "⋯" on a row: Pin, Move to folder and Delete work.
+- [ ] Folders, then "⋯" on your folder: Rename, then Delete folder. Its notes are still in All Notes.
+- [ ] Delete a note, open Folders then "Recently Deleted", Restore it. Delete another one forever (two taps).
+- [ ] Add a table (toolbar), add 3 columns, scroll it sideways: the Name column stays on the left.
+- [ ] Tap a cell, type, tap elsewhere. The text stays and the screen does not zoom in.
+- [ ] Type a line, then lock at once and unlock. The line is there.
+- [ ] Open the Journal and Voice journal tabs, then come back to Notes.
 
 ## Tablet
-- [ ] Same list as above, in both portrait and landscape.
-- [ ] Draw with a finger or pencil in Handwriting on a page that also has blocks. It saves.
-- [ ] A page with a long table (20+ rows) still scrolls smoothly.
+- [ ] Same list as above, portrait and landscape. Portrait shows list and note; a wide enough landscape also shows folders.
+- [ ] Draw with a finger or pencil with the handwriting button. It saves.
+- [ ] A note with a long table (20+ rows) still scrolls smoothly.
+
+## Desktop window
+- [ ] Drag the window narrow, medium and wide while a note is open. Nothing typed is lost.
+- [ ] Maximize: three columns. The sidebar button hides and shows Folders.
+- [ ] Right-click a note in the list: its menu opens.
+- [ ] Tab reaches every button, Escape closes a menu.
 
 ## Desktop keyboard (Mac: Cmd, Windows: Ctrl)
-- [ ] Cmd/Ctrl + Alt + 0 to 8 changes the line: text, 3 headings, to-do, bullet, numbered, quote, code.
-- [ ] Cmd/Ctrl + Enter makes a to-do, press again to tick it.
+- [ ] Cmd/Ctrl + Alt + 0 to 8 changes the line: body, 3 headings, checklist, bulleted, numbered, quote, code.
+- [ ] Cmd/Ctrl + Enter makes a checklist line, press again to tick it.
 - [ ] Alt + Up / Alt + Down moves the line.
-- [ ] On the page list, `/` jumps to Search (and does not type a slash).
+- [ ] `/` outside a text box jumps to Search.
 - [ ] Browser shortcuts still work (Cmd+1 switches tab, Cmd+B is not stolen).
-- [ ] The "Keyboard shortcuts" box at the bottom of a page lists these.
+- [ ] "⋯" then "Keyboard shortcuts" lists these.
 
 ## Old notes
-- [ ] Your old notes all show as pages with their text, pins, tags and handwriting.
+- [ ] Your old notes all show with their text, pins, tags and handwriting.
 - [ ] Notes you open from Search, the Assistant or Creative Suite still open.

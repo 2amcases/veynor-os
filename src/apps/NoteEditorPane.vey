@@ -1,0 +1,556 @@
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
+import { createPage, pagesStore, writePage } from '../kernel/pagesStore'
+import { onBeforeVaultClose } from '../kernel/vault'
+import { backlinks, childrenOf, deletePage, linkSuggestions, linksOf, moveBlock, newBlock, pagePath, pagePreview, removeBlock, resolveLink, setBlockType, toggleTodo, type Block, type BlockType, type Page } from '../kernel/pages'
+import { applyShortcut, applySlash, completeLink, ensureTrailingText, linkQueryAt, neighborId, numberOf, pressBackspaceAtStart, pressEnter, shortcutFor, slashMatches, slashQuery, typeInBlock, type EditResult } from '../kernel/pagesEditor'
+import { folderIdOf, moveToFolder } from '../kernel/folders'
+import { isRow, isTopLevel, mergeDraft, togglePin } from '../kernel/notesView'
+import { makeDatabase, unmakeDatabase } from '../kernel/databases'
+import { Icon } from '../shell/icons'
+import NoteInk from './NoteInk'
+import { RowProperties, TableView } from './DatabaseTable'
+import { FolderPicker, MenuButton, MenuItem } from './NotesMenu'
+
+# One open note. The first line is the title, the rest are blocks. What is typed
+# is held here and saved shortly after, and also the moment the note is left, the
+# page is hidden or the device locks. All the rules are in the kernel.
+
+interface Caret { id: string; caret: number }
+
+const STYLES: { type: BlockType; label: string }[] = [
+  { type: 'h1', label: 'Title' }, { type: 'h2', label: 'Heading' }, { type: 'h3', label: 'Subheading' }, { type: 'text', label: 'Body' },
+  { type: 'bullet', label: 'Bulleted list' }, { type: 'number', label: 'Numbered list' }, { type: 'quote', label: 'Quote' }, { type: 'code', label: 'Code' },
+]
+
+const parseTags = (text: string): string[] => [...new Set(text.split(',').map(tag => tag.trim().toLowerCase()).filter(Boolean))].slice(0, 8)
+
+interface Props { id: string; narrow: boolean; backLabel: string; onOpen: (id: string | null) => void; flushRef: MutableRefObject<(() => void) | null> }
+
+export default fn NoteEditorPane({ id, narrow, backLabel, onOpen, flushRef }: Props) {
+  const pages = pagesStore.use(s => s.pages)
+  const folders = pagesStore.use(s => s.folders)
+  const stored = pages.find(p => p.id == id)
+  const [draft, setDraft] = useState<Page>(stored as Page)
+  const latest = useRef<Page>(stored as Page)
+  const base = useRef<Page>(stored as Page)
+  const dirty = useRef(false)
+  const [focus, setFocus] = useState<Caret | null>(null)
+  const last = useRef<Caret | null>(null)
+  const title = useRef<HTMLTextAreaElement>(null)
+  const pane = useRef<HTMLDivElement>(null)
+  const ink = useRef<HTMLElement>(null)
+  const [inkOpen, setInkOpen] = useState(false)
+  const [tagsOpen, setTagsOpen] = useState(false)
+  const [tagText, setTagText] = useState((stored?.tags ?? []).join(', '))
+  const [keysOpen, setKeysOpen] = useState(false)
+
+  const show = (next: Page) => {
+    latest.current = next
+    setDraft(next)
+  }
+  const edit = (patch: Partial<Page>) => {
+    dirty.current = true
+    show({ ...latest.current, ...patch })
+  }
+  # Takes in a change made somewhere else without losing what was typed here.
+  const absorb = (current: Page) => {
+    const merged = mergeDraft(base.current, latest.current, current)
+    const copy = merged.copy
+    base.current = current
+    if copy {
+      pagesStore.set(s => ({ pages: [...s.pages, copy] }))
+    }
+    show(merged.draft)
+  }
+  const flush = () => {
+    if not dirty.current {
+      return
+    }
+    const current = pagesStore.get().pages.find(p => p.id == id)
+    if not current or current.deleted {
+      return
+    }
+    if current != base.current {
+      absorb(current)
+    }
+    dirty.current = false
+    writePage(latest.current)
+    base.current = pagesStore.get().pages.find(p => p.id == id) as Page
+  }
+  useEffect(() => {
+    if stored and not stored.deleted and stored != base.current {
+      if dirty.current {
+        absorb(stored)
+      } else {
+        base.current = stored
+        show(stored)
+      }
+    }
+  }, [stored])
+  useEffect(() => {
+    if not dirty.current {
+      return
+    }
+    const timer = setTimeout(flush, 250)
+    return () => clearTimeout(timer)
+  }, [draft])
+  useEffect(() => {
+    flushRef.current = flush
+    const hidden = () => {
+      if document.visibilityState == 'hidden' {
+        flush()
+      }
+    }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', hidden)
+    const off = onBeforeVaultClose(flush)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', hidden)
+      off()
+      flush()
+    }
+  }, [])
+  useEffect(() => {
+    if parseTags(tagText).join(',') != (draft?.tags ?? []).join(',') {
+      setTagText((draft?.tags ?? []).join(', '))
+    }
+  }, [draft?.tags])
+  useLayoutEffect(() => {
+    const el = title.current
+    if el {
+      el.style.height = 'auto'
+      el.style.height = `${el.scrollHeight}px`
+    }
+  })
+  # On a phone the on-screen keyboard covers the bottom of the page without
+  # resizing it, so the toolbar is lifted by however much is covered.
+  useEffect(() => {
+    const view = window.visualViewport
+    const el = pane.current
+    if not narrow or not view or not el {
+      return
+    }
+    const lift = () => {
+      # Only the phone's own keyboard can cover the page: a text box is active and the Veynor
+      # keyboard, which makes the app shorter itself, is closed. iPhone Safari can go on reporting
+      # the smaller viewport after a keyboard has gone, so its numbers alone are not enough.
+      const ours = document.documentElement.classList.contains('kb-open')
+      const typing = document.activeElement?.matches('input, textarea, [contenteditable=true]') ?? false
+      const covered = typing and not ours ? el.getBoundingClientRect().bottom - (view.offsetTop + view.height) : 0
+      el.style.paddingBottom = covered > 1 ? `${Math.min(covered, el.clientHeight * 0.7)}px` : ''
+      el.classList.toggle('nt-lifted', covered > 30)
+    }
+    lift()
+    view.addEventListener('resize', lift)
+    view.addEventListener('scroll', lift)
+    # Measure again when the Veynor keyboard opens or closes: that changes our height without a
+    # viewport event. The border box ignores our own padding, so this cannot loop.
+    const watch = new ResizeObserver(lift)
+    watch.observe(el, { box: 'border-box' })
+    const settle = () => setTimeout(lift, 0)      # after focus has finished moving
+    document.addEventListener('focusin', settle)
+    document.addEventListener('focusout', settle)
+    return () => {
+      watch.disconnect()
+      document.removeEventListener('focusin', settle)
+      document.removeEventListener('focusout', settle)
+      view.removeEventListener('resize', lift)
+      view.removeEventListener('scroll', lift)
+      el.style.paddingBottom = ''
+    }
+  }, [narrow])
+  if not stored or not draft {
+    return null
+  }
+
+  const path = pagePath(pages, id)
+  const parent = path.length > 1 ? path[path.length - 2] : null
+  const topLevel = isTopLevel(pages, stored)
+  const subPages = childrenOf(pages, id)
+  const linked = backlinks(pages, id)
+  const titles = linksOf(draft)
+  const table = Boolean(stored.database)
+  const blank = not draft.title and draft.blocks.length == 1 and draft.blocks[0].type == 'text' and draft.blocks[0].text == ''
+  const showInk = inkOpen or (draft.strokes?.length ?? 0) > 0
+  const showTags = tagsOpen or (draft.tags?.length ?? 0) > 0
+
+  const go = (next: string | null) => {
+    flush()
+    onOpen(next)
+  }
+  const openTitle = (name: string) => {
+    const hit = resolveLink(pagesStore.get().pages, name)
+    go(hit ? hit.id : createPage(null, name, folderIdOf(stored, folders)))
+  }
+  const change = (run: (all: Page[]) => Page[]) => {
+    flush()
+    pagesStore.set(s => ({ pages: run(s.pages) }))
+  }
+  const remove = () => {
+    change(all => deletePage(all, id))
+    onOpen(parent ? parent.id : null)
+  }
+
+  # ---------- the toolbar works on the line that was last typed in ----------
+  const lastBlock = (): Block | undefined => latest.current.blocks.find(b => b.id == last.current?.id and b.type != 'divider')
+  const target = (): Block => lastBlock() ?? [...latest.current.blocks].reverse().find(b => b.type != 'divider') ?? latest.current.blocks[0]
+  const place = (blocks: Block[], blockId: string, caret: number) => {
+    edit({ blocks })
+    last.current = { id: blockId, caret }
+    setFocus({ id: blockId, caret })
+  }
+  const setStyle = (type: BlockType) => {
+    const block = target()
+    place(ensureTrailingText(setBlockType(latest.current.blocks, block.id, type)), block.id, block.text.length)
+  }
+  const checklist = () => {
+    const block = lastBlock()
+    if block {
+      place(setBlockType(latest.current.blocks, block.id, block.type == 'todo' ? 'text' : 'todo'), block.id, block.text.length)
+      return
+    }
+    const end = latest.current.blocks[latest.current.blocks.length - 1]
+    if end.type == 'text' and not end.text {
+      place(setBlockType(latest.current.blocks, end.id, 'todo'), end.id, 0)
+      return
+    }
+    const added = newBlock('todo')
+    place([...latest.current.blocks, added], added.id, 0)
+  }
+  const insertLink = () => {
+    const block = target()
+    const at = last.current?.id == block.id ? Math.min(last.current.caret, block.text.length) : block.text.length
+    const text = block.text.slice(0, at) + '[[' + block.text.slice(at)
+    place(latest.current.blocks.map(b => b.id == block.id ? { ...b, text } : b), block.id, at + 2)
+  }
+  const moveLine = (by: -1 | 1) => {
+    const block = target()
+    const to = latest.current.blocks.findIndex(b => b.id == block.id) + by
+    if to >= 0 and to < latest.current.blocks.length {
+      place(moveBlock(latest.current.blocks, block.id, to), block.id, block.text.length)
+    }
+  }
+  const openInk = () => {
+    setInkOpen(not inkOpen)
+    if not inkOpen {
+      setTimeout(() => ink.current?.scrollIntoView({ block: 'nearest' }), 30)
+    }
+  }
+  const focusBody = () => {
+    const first = latest.current.blocks.find(b => b.type != 'divider')
+    if first {
+      setFocus({ id: first.id, caret: 0 })
+    }
+  }
+  const focusTitle = () => {
+    last.current = null
+    title.current?.focus()
+    const end = title.current?.value.length ?? 0
+    title.current?.setSelectionRange(end, end)
+  }
+
+  const keep = (e: { preventDefault: () => void }) => e.preventDefault()
+  const tools = (<div className="nt-toolbar" role="toolbar" aria-label="Note tools">
+    <MenuButton label="Format" menu={close => STYLES.map(style => <MenuItem key={style.type} checked={lastBlock()?.type == style.type} onClick={() => {
+      close()
+      setStyle(style.type)
+    }}><span className={`nt-style nt-style-${style.type}`}>{style.label}</span></MenuItem>)}><Icon name="text-style" size={20} /></MenuButton>
+    <button type="button" className="nt-icon" aria-label="Checklist" title="Checklist" onMouseDown={keep} onClick={checklist}><Icon name="checklist" size={20} /></button>
+    <button type="button" className="nt-icon" aria-label={table ? 'Go to table' : 'Add table'} title={table ? 'Go to table' : 'Turn this note into a table'} onMouseDown={keep} onClick={() => {
+      if table {
+        pane.current?.querySelector('.pg-table-section')?.scrollIntoView({ block: 'nearest' })
+      } else {
+        change(all => makeDatabase(all, id))
+      }
+    }}><Icon name="table" size={20} /></button>
+    <button type="button" className="nt-icon" aria-label="Link to a note" title="Link to a note" onMouseDown={keep} onClick={insertLink}><Icon name="link" size={20} /></button>
+    <button type="button" className="nt-icon" aria-label="Handwriting" title="Handwriting" aria-pressed={showInk} onClick={openInk}><Icon name="handwriting" size={20} /></button>
+    <MenuButton label="Move to folder" menu={close => topLevel
+      ? <FolderPicker current={folderIdOf(stored, folders)} onPick={folderId => {
+        close()
+        change(all => moveToFolder(all, pagesStore.get().folders, id, folderId))
+      }} />
+      : <p className="nt-menu-note">A page inside another note stays with it.</p>}><Icon name="folder" size={20} /></MenuButton>
+    <button type="button" className="nt-icon" aria-label={draft.pinned ? 'Unpin note' : 'Pin note'} title={draft.pinned ? 'Unpin note' : 'Pin note'} aria-pressed={Boolean(draft.pinned)} disabled={isRow(pages, stored)} onClick={() => change(all => togglePin(all, id))}><Icon name="pin" size={20} /></button>
+    <MenuButton label="More" menu={close => <NoteMenu close={close} table={table} hasLine={lastBlock() != undefined}
+      onInside={() => go(createPage(id))}
+      onTable={() => change(all => table ? unmakeDatabase(all, id) : makeDatabase(all, id))}
+      onTags={() => {
+        setTagsOpen(true)
+        setTimeout(() => pane.current?.querySelector<HTMLInputElement>('.nt-tags input')?.focus(), 30)
+      }}
+      onLine={moveLine}
+      onDeleteLine={() => edit({ blocks: removeBlock(latest.current.blocks, target().id) })}
+      onKeys={() => setKeysOpen(not keysOpen)}
+      onDelete={remove} />}><Icon name="more" size={20} weight={3} /></MenuButton>
+  </div>)
+
+  return (<div className="nt-note" ref={pane}>
+    <div className="nt-bar">
+      {narrow and <button type="button" className="nt-back" onClick={() => go(parent ? parent.id : null)}><Icon name="back" size={20} /><span>{parent ? parent.title or 'Untitled' : backLabel}</span></button>}
+      {not narrow and tools}
+    </div>
+    <div className="nt-sheet" onClick={e => {
+      # A tap on the empty paper below the text puts the cursor at the end.
+      if e.target == e.currentTarget {
+        const end = target()
+        setFocus({ id: end.id, caret: end.text.length })
+      }
+    }}>
+      <p className="nt-date"><time dateTime={new Date(stored.updated).toISOString()}>{new Date(stored.updated).toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' })} at {new Date(stored.updated).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time></p>
+      {path.length > 1 and <nav className="pg-crumbs" aria-label="Where this note is">
+        {path.slice(0, -1).map(p => <span key={p.id}><button type="button" onClick={() => go(p.id)}>{p.title or 'Untitled'}</button><i aria-hidden="true">›</i></span>)}
+      </nav>}
+      <textarea ref={title} className="nt-title" rows={1} aria-label="Title" placeholder={blank ? 'Title' : ''} autoFocus={blank} value={draft.title}
+        onFocus={() => { last.current = null }}
+        onChange={e => edit({ title: e.target.value.replace(/\n+/g, ' ') })}
+        onKeyDown={e => {
+          const el = e.currentTarget
+          if e.nativeEvent.isComposing {
+            return
+          }
+          if e.key == 'Enter' or e.key == 'ArrowDown' and el.selectionStart == el.value.length {
+            e.preventDefault()
+            focusBody()
+          }
+        }} />
+      <RowProperties row={stored} />
+      <BlockEditor blocks={draft.blocks} pages={pages} blank={blank} focus={focus} setFocus={setFocus} last={last} onTitle={focusTitle}
+        onChange={blocks => edit({ blocks })} onCreate={name => createPage(null, name, folderIdOf(stored, folders))} />
+      {titles.length > 0 and <div className="pg-links" aria-label="Notes this note links to">{titles.map(name => {
+        const hit = resolveLink(pages, name)
+        return <button type="button" key={name} className={`tag-chip ${hit ? '' : 'missing'}`} onClick={() => openTitle(name)}>{hit ? '→ ' : '+ '}{name}</button>
+      })}</div>}
+      {table and <TableView id={id} onOpen={go} />}
+      {not table and subPages.length > 0 and <section className="pg-section" aria-label="Pages inside this page">
+        <h2 className="pg-heading">Inside this page</h2>
+        <div className="nt-cards">{subPages.map(p => (<button type="button" key={p.id} className="nt-card" onClick={() => go(p.id)}><strong>{p.title or 'Untitled'}</strong><span>{pagePreview(p) or 'No additional text'}</span></button>))}</div>
+        <button type="button" className="nt-text-button" onClick={() => go(createPage(id))}>Add a page inside</button>
+      </section>}
+      {linked.length > 0 and <section className="pg-section" aria-label="Pages that link here">
+        <h2 className="pg-heading">Linked from</h2>
+        <div className="nt-cards">{linked.map(p => (<button type="button" key={p.id} className="nt-card" onClick={() => go(p.id)}><strong>{p.title or 'Untitled'}</strong><span>{pagePreview(p)}</span></button>))}</div>
+      </section>}
+      {showInk and <section ref={ink} className="note-ink-section" aria-label="Handwriting"><h2 className="pg-heading">Handwriting</h2><NoteInk strokes={draft.strokes ?? []} onChange={strokes => edit({ strokes })} /></section>}
+      {showTags and <label className="nt-tags"><span className="pg-heading">Tags</span>
+        <input className="nt-input" placeholder="home, ideas" value={tagText} onChange={e => {
+          setTagText(e.target.value)
+          edit({ tags: parseTags(e.target.value) })
+        }} />
+      </label>}
+      {keysOpen and <section className="pg-shortcuts" aria-label="Keyboard shortcuts"><h2 className="pg-heading">Keyboard shortcuts</h2><dl>
+        <dt>⌘/Ctrl + Alt + 0 to 8</dt><dd>body, three headings, checklist, bulleted, numbered, quote, code</dd>
+        <dt>⌘/Ctrl + Enter</dt><dd>make a checklist line, or tick it</dd>
+        <dt>Alt + ↑ / ↓</dt><dd>move the line</dd>
+        <dt>/ and [[</dt><dd>line styles and note links</dd>
+        <dt>/ outside a text box</dt><dd>jump to search</dd>
+      </dl></section>}
+    </div>
+    {narrow and tools}
+  </div>)
+}
+
+interface NoteMenuProps { close: () => void; table: boolean; hasLine: boolean; onInside: () => void; onTable: () => void; onTags: () => void; onLine: (by: -1 | 1) => void; onDeleteLine: () => void; onKeys: () => void; onDelete: () => void }
+
+fn NoteMenu({ close, table, hasLine, onInside, onTable, onTags, onLine, onDeleteLine, onKeys, onDelete }: NoteMenuProps) {
+  const [sure, setSure] = useState(false)
+  const run = (action: () => void) => () => {
+    close()
+    action()
+  }
+  return (<>
+    {not table and <MenuItem icon="plus" onClick={run(onInside)}>Add a page inside</MenuItem>}
+    {not table and <MenuItem icon="table" onClick={run(onTable)}>Turn into a table</MenuItem>}
+    {table and (sure
+      ? <MenuItem icon="table" danger onClick={run(onTable)}>Confirm: remove columns and filters</MenuItem>
+      : <MenuItem icon="table" onClick={() => setSure(true)}>Turn back into a note</MenuItem>)}
+    <MenuItem icon="tag" onClick={run(onTags)}>Tags</MenuItem>
+    <MenuItem disabled={not hasLine} onClick={run(() => onLine(-1))}>Move line up</MenuItem>
+    <MenuItem disabled={not hasLine} onClick={run(() => onLine(1))}>Move line down</MenuItem>
+    <MenuItem icon="close" disabled={not hasLine} onClick={run(onDeleteLine)}>Delete line</MenuItem>
+    <MenuItem icon="info" onClick={run(onKeys)}>Keyboard shortcuts</MenuItem>
+    <MenuItem icon="trash" danger onClick={run(onDelete)}>Delete note</MenuItem>
+  </>)
+}
+
+interface Choice { key: string; label: string; hint: string; run: () => void }
+interface BlocksProps { blocks: Block[]; pages: Page[]; blank: boolean; focus: Caret | null; setFocus: (to: Caret | null) => void; last: MutableRefObject<Caret | null>; onTitle: () => void; onChange: (blocks: Block[]) => void; onCreate: (title: string) => string }
+
+fn BlockEditor({ blocks, pages, blank, focus, setFocus, last, onTitle, onChange, onCreate }: BlocksProps) {
+  const root = useRef<HTMLDivElement>(null)
+  const [active, setActive] = useState<string | null>(null)
+  const [caret, setCaret] = useState(0)
+  const [choice, setChoice] = useState(0)
+  const [hiddenFor, setHiddenFor] = useState<string | null>(null)
+  const grow = () => root.current?.querySelectorAll<HTMLTextAreaElement>('textarea.pg-text').forEach(el => {
+    el.style.height = 'auto'
+    el.style.height = `${el.scrollHeight}px`
+  })
+  useEffect(() => {
+    let width = 0
+    const watch = new ResizeObserver(entries => {
+      if entries[0].contentRect.width != width {
+        width = entries[0].contentRect.width
+        grow()
+      }
+    })
+    watch.observe(root.current!)
+    return () => watch.disconnect()
+  }, [])
+  const remember = (id: string, at: number) => {
+    last.current = { id, caret: at }
+    setCaret(at)
+  }
+  useLayoutEffect(() => {
+    grow()
+    if focus {
+      const el = root.current?.querySelector<HTMLTextAreaElement>(`[data-block="${focus.id}"]`)
+      if el {
+        el.focus()
+        el.setSelectionRange(focus.caret, focus.caret)
+        remember(focus.id, focus.caret)
+        setActive(focus.id)
+      }
+      setFocus(null)
+    }
+  }, [blocks, focus])
+  const current = blocks.find(b => b.id == active)
+  const slash = current and current.type == 'text' ? slashQuery(current.text) : null
+  const linkQuery = current and current.type != 'code' and slash == null ? linkQueryAt(current.text, caret) : null
+  const apply = (result: EditResult) => {
+    onChange(result.blocks)
+    if result.focusId {
+      setFocus({ id: result.focusId, caret: result.caret })
+    }
+  }
+  const items: Choice[] = []
+  if current and slash != null {
+    slashMatches(slash).forEach(item => items.push({ key: item.type, label: item.label, hint: item.hint, run: () => apply(applySlash(blocks, current.id, item.type)) }))
+  } else if current and linkQuery {
+    const finish = (name: string) => {
+      const done = completeLink(current.text, caret, name)
+      onChange(blocks.map(b => b.id == current.id ? { ...b, text: done.text } : b))
+      setFocus({ id: current.id, caret: done.caret })
+    }
+    linkSuggestions(pages, linkQuery.query).forEach(page => items.push({ key: page.id, label: page.title, hint: pagePreview(page, 40), run: () => finish(page.title) }))
+    const typed = linkQuery.query.trim()
+    if typed and not pages.some(p => not p.deleted and p.title.trim().toLowerCase() == typed.toLowerCase()) {
+      items.push({ key: 'new', label: `Create "${typed}"`, hint: 'A new note', run: () => {
+        onCreate(typed)
+        finish(typed)
+      } })
+    }
+  }
+  const menuOpen = items.length > 0 and current != undefined and hiddenFor != `${current.id}:${current.text}`
+  useEffect(() => {
+    if menuOpen {
+      root.current?.querySelector('.pg-menu')?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [menuOpen])
+  const pick = (index: number) => {
+    const item = items[Math.max(0, Math.min(items.length - 1, index))]
+    if item {
+      item.run()
+      setChoice(0)
+    }
+  }
+  const keys = (e: KeyboardEvent<HTMLTextAreaElement>, block: Block) => {
+    const el = e.currentTarget
+    const shortcut = shortcutFor({ key: e.key, code: e.code, mod: e.metaKey or e.ctrlKey, alt: e.altKey, shift: e.shiftKey })
+    if shortcut {
+      e.preventDefault()
+      apply(applyShortcut(blocks, block.id, shortcut))
+      return
+    }
+    if menuOpen {
+      if e.key == 'ArrowDown' or e.key == 'ArrowUp' {
+        e.preventDefault()
+        setChoice(c => (c + (e.key == 'ArrowDown' ? 1 : -1) + items.length) % items.length)
+        return
+      }
+      if e.key == 'Enter' or e.key == 'Tab' {
+        e.preventDefault()
+        pick(choice)
+        return
+      }
+      if e.key == 'Escape' {
+        e.preventDefault()
+        setHiddenFor(`${block.id}:${block.text}`)
+        return
+      }
+    }
+    if e.key == 'Enter' and not e.shiftKey and not e.nativeEvent.isComposing {
+      e.preventDefault()
+      apply(pressEnter(blocks, block.id, el.selectionStart))
+      return
+    }
+    const first = blocks[0].id == block.id
+    if e.key == 'Backspace' and el.selectionStart == 0 and el.selectionEnd == 0 {
+      const result = pressBackspaceAtStart(blocks, block.id)
+      if result {
+        e.preventDefault()
+        apply(result)
+      } else if first {
+        e.preventDefault()
+        if not block.text and blocks.length > 1 {
+          onChange(removeBlock(blocks, block.id))
+        }
+        onTitle()
+      }
+      return
+    }
+    const atStart = el.selectionStart == 0 and el.selectionEnd == 0
+    const atEnd = el.selectionStart == block.text.length and el.selectionEnd == block.text.length
+    if e.key == 'ArrowUp' and atStart {
+      e.preventDefault()
+      const above = neighborId(blocks, block.id, -1)
+      if above {
+        setFocus({ id: above, caret: blocks.find(b => b.id == above)!.text.length })
+      } else {
+        onTitle()
+      }
+    } else if e.key == 'ArrowDown' and atEnd {
+      const below = neighborId(blocks, block.id, 1)
+      if below {
+        e.preventDefault()
+        setFocus({ id: below, caret: 0 })
+      }
+    }
+  }
+  return (<div className="pg-blocks" ref={root}>
+    {blocks.map((block, index) => (<div key={block.id} className={`pg-block pg-${block.type}`}>
+      {block.type == 'todo' and <label className="nt-tick"><input type="checkbox" className="pg-check" aria-label={`Done: ${block.text or 'empty line'}`} checked={Boolean(block.checked)} onChange={() => onChange(toggleTodo(blocks, block.id))} /></label>}
+      {block.type == 'bullet' and <span className="pg-mark" aria-hidden="true">•</span>}
+      {block.type == 'number' and <span className="pg-mark" aria-hidden="true">{numberOf(blocks, index)}.</span>}
+      {block.type == 'divider' ? <div className="pg-rule" tabIndex={0} role="separator" aria-label="Divider"><hr /></div> : (<div className="pg-field">
+        <textarea className={`pg-text${block.type == 'todo' and block.checked ? ' done' : ''}`} rows={1} data-block={block.id} value={block.text} placeholder={blank ? 'Start writing' : ''} aria-label={`Line ${index + 1}`} spellCheck={block.type != 'code'}
+          onChange={e => {
+            remember(block.id, e.target.selectionStart)
+            setChoice(0)
+            apply(typeInBlock(blocks, block.id, e.target.value))
+          }}
+          onKeyDown={e => keys(e, block)}
+          onFocus={e => {
+            setActive(block.id)
+            remember(block.id, e.currentTarget.selectionStart)
+            const el = e.currentTarget
+            setTimeout(() => el.scrollIntoView?.({ block: 'nearest' }), 300)
+          }}
+          onSelect={e => remember(block.id, e.currentTarget.selectionStart)}
+          onBlur={() => setActive(a => a == block.id ? null : a)} />
+        {menuOpen and current?.id == block.id and (<div className="pg-menu" role="listbox" aria-label={slash != null ? 'Line styles' : 'Notes to link'}>
+          {items.map((item, i) => <button type="button" key={item.key} role="option" aria-selected={i == choice} className={i == choice ? 'on' : ''} onMouseDown={e => {
+            e.preventDefault()
+            pick(i)
+          }}><span>{item.label}</span><small>{item.hint}</small></button>)}
+        </div>)}
+      </div>)}
+      <span className="pg-tools">
+        <button type="button" aria-label="Move line up" disabled={index == 0} onClick={() => onChange(moveBlock(blocks, block.id, index - 1))}>↑</button>
+        <button type="button" aria-label="Move line down" disabled={index == blocks.length - 1} onClick={() => onChange(moveBlock(blocks, block.id, index + 1))}>↓</button>
+        <button type="button" aria-label="Delete line" onClick={() => onChange(removeBlock(blocks, block.id))}><Icon name="close" size={14} /></button>
+      </span>
+    </div>))}
+  </div>)
+}

@@ -1,0 +1,168 @@
+import { isBlockedWord } from './keyboardBlock'
+
+# What the keyboard has learned, and the user's text shortcuts. Plain data: no storage here.
+
+export const LEARN_AFTER = 3          # a new word counts once it has been typed this often
+export const LIMITS = { words: 1500, waiting: 300, usage: 1000, pairs: 3000, restored: 500 }
+export const SHORTCUT_LIMITS = { count: 50, from: 20, to: 200 }
+
+export interface Entry { n: number; at: number; form: string }
+export interface LearnedData {
+  words: Record<string, Entry>;     // words the dictionary does not have
+  usage: Record<string, Entry>;     // dictionary words, to rank the ones used most
+  pairs: Record<string, Entry>;     // "first second"
+  restored: Record<string, number>; // words put back after a correction: never correct them again
+  clock: number;
+}
+export interface Shortcut { id: string; from: string; to: string }
+
+export const emptyLearned = (): LearnedData => ({ words: Object.create(null), usage: Object.create(null), pairs: Object.create(null), restored: Object.create(null), clock: 0 })
+
+const own = <T,>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined
+
+# Drops the least used, then least recent, once a list is over its limit.
+fn trim<T>(record: Record<string, T>, limit: number, keys: string[], weight: (value: T) => number[]) {
+  if keys.length <= limit {
+    return
+  }
+  const order = [...keys].sort((a, b) => {
+    const x = weight(record[a])
+    const y = weight(record[b])
+    return x[0] - y[0] or x[1] - y[1]
+  })
+  for key in order.slice(0, keys.length - Math.floor(limit * 0.9)) {
+    delete record[key]
+  }
+}
+
+export const canLearn = (word: string) => /^[\p{L}][\p{L}'’-]{1,23}$/u.test(word) and not isBlockedWord(word)
+
+fn bump(record: Record<string, Entry>, key: string, form: string, clock: number) {
+  const entry = own(record, key)
+  if entry {
+    entry.n += 1
+    entry.at = clock
+    # Keep "Zoe" once seen capitalised in the middle of a sentence.
+    if form != form.toLowerCase() {
+      entry.form = form
+    }
+  } else {
+    record[key] = { n: 1, at: clock, form }
+  }
+}
+
+/** Counts one use of `word`, typed after `previous`. `inDictionary` words only affect ranking. */
+export fn learnWord(data: LearnedData, word: string, previous: string | null, inDictionary: boolean, atStart: boolean) {
+  if not canLearn(word) and not /^[aiAI]$/.test(word) {
+    return
+  }
+  data.clock += 1
+  const lower = word.toLowerCase()
+  const form = atStart ? lower : word
+  bump(inDictionary ? data.usage : data.words, lower, form, data.clock)
+  if previous and (canLearn(previous) or /^[ai]$/i.test(previous)) {
+    bump(data.pairs, `${previous.toLowerCase()} ${lower}`, form, data.clock)
+    trim(data.pairs, LIMITS.pairs, Object.keys(data.pairs), e => [e.n, e.at])
+  }
+  const keys = Object.keys(data.words)
+  trim(data.words, LIMITS.waiting, keys.filter(k => data.words[k].n < LEARN_AFTER), e => [0, e.at])
+  trim(data.words, LIMITS.words, Object.keys(data.words).filter(k => data.words[k].n >= LEARN_AFTER), e => [e.n, e.at])
+  trim(data.usage, LIMITS.usage, Object.keys(data.usage), e => [e.n, e.at])
+}
+
+export fn unlearnWord(data: LearnedData, word: string) {
+  const lower = word.toLowerCase()
+  for record in [data.words, data.usage] {
+    const entry = own(record, lower)
+    if entry {
+      entry.n -= 1
+      if entry.n <= 0 {
+        delete record[lower]
+      }
+    }
+  }
+}
+
+export fn rememberRestored(data: LearnedData, word: string) {
+  data.clock += 1
+  data.restored[word.toLowerCase()] = data.clock
+  trim(data.restored, LIMITS.restored, Object.keys(data.restored), at => [0, at])
+}
+
+export const isLearned = (data: LearnedData, lower: string) => (own(data.words, lower)?.n ?? 0) >= LEARN_AFTER
+export const wasRestored = (data: LearnedData, lower: string) => own(data.restored, lower) != undefined
+export const usesOf = (data: LearnedData, lower: string) => own(data.words, lower)?.n ?? own(data.usage, lower)?.n ?? 0
+
+export const learnedWords = (data: LearnedData): { lower: string; form: string; n: number }[] => Object.keys(data.words).filter(k => data.words[k].n >= LEARN_AFTER).map(k => ({ lower: k, form: data.words[k].form, n: data.words[k].n }))
+
+/** Words this person has typed after `previous` at least twice, most used first. */
+export fn learnedFollowers(data: LearnedData, previous: string): string[] {
+  const start = `${previous.toLowerCase()} `
+  return Object.keys(data.pairs).filter(k => k.startsWith(start) and data.pairs[k].n >= 2).sort((a, b) => data.pairs[b].n - data.pairs[a].n or data.pairs[b].at - data.pairs[a].at).map(k => data.pairs[k].form).filter(w => not isBlockedWord(w))
+}
+
+# Stored data may be damaged or from an older build; keep only what is well formed.
+export fn readLearned(value: unknown): LearnedData {
+  const data = emptyLearned()
+  if not value or typeof value != 'object' {
+    return data
+  }
+  const raw = value as Partial<LearnedData>
+  for name in ['words', 'usage', 'pairs'] as const {
+    for [key, entry] in Object.entries(raw[name] ?? {}) {
+      const e = entry as Entry
+      if e and typeof e.n == 'number' and typeof e.form == 'string' {
+        data[name][key] = { n: e.n, at: Number(e.at) or 0, form: e.form }
+      }
+    }
+  }
+  for [key, at] in Object.entries(raw.restored ?? {}) {
+    data.restored[key] = Number(at) or 0
+  }
+  data.clock = Number(raw.clock) or 0
+  return data
+}
+
+# ── Text shortcuts ──────────────────────────────────────────
+
+export const EXAMPLE_SHORTCUTS: Shortcut[] = [
+  { id: 'omw', from: 'omw', to: 'on my way' },
+  { id: 'brb', from: 'brb', to: 'be right back' },
+  { id: 'gn', from: 'gn', to: 'good night' },
+]
+
+/** A short problem to show, or null if the shortcut can be saved. `id` is the one being edited. */
+export fn shortcutProblem(list: Shortcut[], from: string, to: string, id: string | null = null): string | null {
+  const short = from.trim()
+  const long = to.trim()
+  if not /^[\p{L}\p{N}']{2,20}$/u.test(short) {
+    return 'The shortcut is 2 to 20 letters or numbers, with no spaces.'
+  }
+  if not long or long.length > SHORTCUT_LIMITS.to or /[\n\r]/.test(long) {
+    return `The phrase is 1 to ${SHORTCUT_LIMITS.to} characters on one line.`
+  }
+  if list.some(s => s.id != id and s.from.toLowerCase() == short.toLowerCase()) {
+    return 'That shortcut already exists.'
+  }
+  if not id and list.length >= SHORTCUT_LIMITS.count {
+    return `You can keep ${SHORTCUT_LIMITS.count} shortcuts.`
+  }
+  return null
+}
+
+export const readShortcuts = (value: unknown): Shortcut[] => Array.isArray(value) ? (value as Shortcut[]).filter(s => s and typeof s.id == 'string' and typeof s.from == 'string' and typeof s.to == 'string' and s.from.length <= SHORTCUT_LIMITS.from and s.to.length <= SHORTCUT_LIMITS.to).slice(0, SHORTCUT_LIMITS.count) : []
+
+/** The phrase for a typed word, capitalised the way the word was. */
+export fn expandShortcut(list: Shortcut[], word: string): string | null {
+  const hit = list.find(s => s.from.toLowerCase() == word.toLowerCase())
+  if not hit {
+    return null
+  }
+  if word.length > 1 and word == word.toUpperCase() and word != word.toLowerCase() and hit.from != hit.from.toUpperCase() {
+    return hit.to.toUpperCase()
+  }
+  if word[0] != word[0].toLowerCase() and hit.from[0] == hit.from[0].toLowerCase() {
+    return hit.to[0].toUpperCase() + hit.to.slice(1)
+  }
+  return hit.to
+}

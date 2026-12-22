@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { dateLabel, daysAgo, groupNotes, isTopLevel, mergeDraft, pinnedFor, rowPreview, rowTitle, togglePin, viewPages } from '../src/kernel/notesView'
+import { newBlock, type Page } from '../src/kernel/pages'
+import { addRow, makeDatabase } from '../src/kernel/databases'
+
+# Invented data only. Times are local, so the tests hold in any time zone.
+const at = (y: number, m: number, d: number, h = 12, min = 0) => new Date(y, m - 1, d, h, min).getTime()
+const page = (id: string, updated: number, text = '', parentId: string | null = null, title = id): Page => ({ id, parentId, order: 0, title, blocks: [newBlock('text', text, `${id}-b`)], updated, rev: 1 })
+
+test('date groups change at midnight, not 24 hours later', () => {
+  const now = at(2026, 12, 21, 0, 1)
+  assert.equal(dateLabel(at(2026, 12, 21, 0, 0), now), 'Today')
+  assert.equal(dateLabel(at(2026, 12, 20, 23, 59), now), 'Yesterday')
+  assert.equal(dateLabel(at(2026, 12, 19), now), 'Previous 7 Days')
+  assert.equal(dateLabel(at(2026, 12, 14), now), 'Previous 7 Days')
+  assert.equal(dateLabel(at(2026, 12, 13), now), 'Previous 30 Days')
+  assert.equal(dateLabel(at(2026, 11, 21), now), 'Previous 30 Days')
+  assert.equal(dateLabel(at(2026, 11, 20), now), 'November')
+  assert.equal(dateLabel(at(2026, 1, 1, 0, 0), now), 'January')
+  assert.equal(dateLabel(at(2025, 12, 31, 23, 59), now), '2025')
+  assert.equal(dateLabel(at(2026, 12, 22), now), 'Today', 'a clock that runs ahead')
+})
+
+test('around new year the recent groups come before the year', () => {
+  const now = at(2027, 1, 3)
+  assert.equal(dateLabel(at(2027, 1, 2), now), 'Yesterday')
+  assert.equal(dateLabel(at(2026, 12, 29), now), 'Previous 7 Days')
+  assert.equal(dateLabel(at(2026, 12, 10), now), 'Previous 30 Days')
+  assert.equal(dateLabel(at(2026, 11, 1), now), '2026')
+})
+
+test('days are calendar days across a daylight saving change', () => {
+  assert.equal(daysAgo(at(2026, 3, 7, 23, 30), at(2026, 3, 9, 0, 30)), 2)
+  assert.equal(daysAgo(at(2026, 10, 31, 0, 30), at(2026, 11, 1, 23, 30)), 1)
+})
+
+test('pinned come first, then newest first under each heading', () => {
+  const now = at(2026, 12, 21)
+  const list = [page('old', at(2025, 5, 1)), page('today1', at(2026, 12, 21, 9)), page('today2', at(2026, 12, 21, 11)), { ...page('pin', at(2025, 1, 1)), pinned: true }]
+  const groups = groupNotes(list, [list[3]], now)
+  assert.deepEqual(groups.map(g => [g.label, g.pages.map(p => p.id)]), [['Pinned', ['pin']], ['Today', ['today2', 'today1']], ['2025', ['old']]])
+})
+
+test('only top-level pages are listed; rows never; a page with a missing parent is not lost', () => {
+  let pages = [page('a', 3), page('in', 2, '', 'a'), page('db', 4), page('orphan', 1, '', 'nobody')]
+  pages = addRow(makeDatabase(pages, 'db', 5), 'db', 'Row', 6)
+  assert.deepEqual(viewPages(pages, [], { kind: 'all' }).map(p => p.id).sort(), ['a', 'db', 'orphan'])
+  assert.equal(isTopLevel(pages, pages[1]), false)
+  const pinned = togglePin(togglePin(pages, 'in'), pages.find(p => p.parentId == 'db')!.id)
+  assert.deepEqual(pinnedFor(pinned, [], { kind: 'all' }).map(p => p.id), ['in'], 'a pinned page inside a page shows, a row does not')
+})
+
+test('pinning keeps the edit time', () => {
+  const pinned = togglePin([page('a', 50)], 'a')
+  assert.deepEqual([pinned[0].pinned, pinned[0].updated, pinned[0].rev], [true, 50, 2])
+  assert.equal('pinned' in togglePin(pinned, 'a')[0], false)
+})
+
+test('rows show a title and a preview even for a note with no title', () => {
+  const two: Page = { ...page('x', 1, '', null, ''), blocks: [newBlock('text', 'first line'), newBlock('text', 'second line')] }
+  assert.equal(rowTitle(two), 'first line')
+  assert.equal(rowPreview(two), 'second line')
+  assert.equal(rowTitle(page('y', 1, '', null, '')), 'New note')
+  assert.equal(rowPreview(page('z', 1)), 'No additional text')
+})
+
+test('a change from outside is taken in when the screen did not touch that part', () => {
+  const base = page('a', 1, 'hello')
+  const draft = { ...base, blocks: [newBlock('text', 'hello typed', 'a-b')] }
+  const stored = { ...base, title: 'renamed elsewhere', pinned: true }
+  const merged = mergeDraft(base, draft, stored)
+  assert.equal(merged.copy, null)
+  assert.deepEqual([merged.draft.title, merged.draft.blocks[0].text, merged.draft.pinned], ['renamed elsewhere', 'hello typed', true])
+})
+
+test('when both sides changed the same text, the other version is kept as its own note', () => {
+  const base = page('a', 1, 'hello')
+  const draft = { ...base, blocks: [newBlock('text', 'mine', 'a-b')] }
+  const stored = { ...base, blocks: [newBlock('text', 'theirs', 'zz')] }
+  const merged = mergeDraft(base, draft, stored, 'copy')
+  assert.equal(merged.draft.blocks[0].text, 'mine')
+  assert.deepEqual([merged.copy?.id, merged.copy?.title, merged.copy?.blocks[0].text], ['copy', 'a (other version)', 'theirs'])
+})

@@ -1,0 +1,104 @@
+import { isBlockedWord } from './keyboardBlock'
+import { followersOf, type Lexicon } from './keyboardLexicon'
+import { LETTER_CENTRES, type Point } from './keyboardLayout'
+
+# Glide typing: match the path a finger drew against the path each word would draw.
+
+const SAMPLES = 40
+const END_REACH = 1.35   # how far from a key centre the path may start or end, in key widths
+
+export fn resample(points: Point[], count: number = SAMPLES): Point[] {
+  const lengths = [0]
+  for (let i = 1; i < points.length; i++) {
+    lengths.push(lengths[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y))
+  }
+  const total = lengths[lengths.length - 1]
+  const out: Point[] = []
+  let segment = 1
+  for (let i = 0; i < count; i++) {
+    const at = total * i / (count - 1)
+    while segment < points.length - 1 and lengths[segment] < at {
+      segment += 1
+    }
+    const a = points[segment - 1] ?? points[0]
+    const b = points[segment] ?? points[0]
+    const span = (lengths[segment] ?? 0) - (lengths[segment - 1] ?? 0)
+    const t = span > 0 ? Math.max(0, Math.min(1, (at - lengths[segment - 1]) / span)) : 0
+    out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+  }
+  return out
+}
+
+export const pathLength = (points: Point[]) => points.reduce((sum, p, i) => i ? sum + Math.hypot(p.x - points[i - 1].x, p.y - points[i - 1].y) : 0, 0)
+
+/** The keys a word passes through. Double letters are one stop. */
+export fn wordPath(key: string, centres: Map<string, Point> = LETTER_CENTRES): Point[] | null {
+  const out: Point[] = []
+  let last = ''
+  for c in key {
+    const at = centres.get(c)
+    if not at {
+      return null
+    }
+    if c != last {
+      out.push(at)
+    }
+    last = c
+  }
+  return out
+}
+
+const centroid = (points: Point[]): Point => ({ x: points.reduce((s, p) => s + p.x, 0) / points.length, y: points.reduce((s, p) => s + p.y, 0) / points.length })
+
+const nearLetters = (at: Point, centres: Map<string, Point>) => new Set([...centres].filter(([, p]) => Math.hypot(p.x - at.x, p.y - at.y) <= END_REACH).map(([c]) => c))
+
+export interface GlideInput { path: Point[]; previous?: string | null; centres?: Map<string, Point>; boost?: (lower: string) => number; extra?: string[] }
+
+/** Best words for a path, best first. */
+export fn glideCandidates(lex: Lexicon, input: GlideInput, count: number = 4): string[] {
+  const centres = input.centres ?? LETTER_CENTRES
+  const path = input.path
+  if path.length < 2 {
+    return []
+  }
+  const starts = nearLetters(path[0], centres)
+  const ends = nearLetters(path[path.length - 1], centres)
+  const drawn = resample(path)
+  const length = pathLength(path)
+  const middle = centroid(drawn)
+  const follows = new Set(input.previous ? followersOf(lex, input.previous).map(w => w.toLowerCase()) : [])
+  const found: { word: string; score: number }[] = []
+  const consider = (word: string, key: string, frequency: number) => {
+    if key.length < 2 or not starts.has(key[0]) or not ends.has(key[key.length - 1]) {
+      return
+    }
+    const stops = wordPath(key, centres)
+    if not stops or stops.length < 2 or Math.abs(pathLength(stops) - length) > Math.max(2.5, length * 0.4) or isBlockedWord(word) {
+      return
+    }
+    const ideal = resample(stops)
+    const center = centroid(ideal)
+    let place = 0
+    let shape = 0
+    for (let i = 0; i < SAMPLES; i++) {
+      place += Math.hypot(drawn[i].x - ideal[i].x, drawn[i].y - ideal[i].y)
+      shape += Math.hypot(drawn[i].x - middle.x - ideal[i].x + center.x, drawn[i].y - middle.y - ideal[i].y + center.y)
+    }
+    const startOff = Math.hypot(path[0].x - stops[0].x, path[0].y - stops[0].y)
+    const endOff = Math.hypot(path[path.length - 1].x - stops[stops.length - 1].x, path[path.length - 1].y - stops[stops.length - 1].y)
+    const distance = place / SAMPLES + 0.6 * shape / SAMPLES + 0.3 * (startOff + endOff)
+    const lower = word.toLowerCase()
+    const score = frequency + (follows.has(lower) ? 0.6 : 0) + (input.boost?.(lower) ?? 0) - 6 * distance
+    found.push({ word, score })
+  }
+  for (let id = 0; id < lex.words.length; id++) {
+    consider(lex.words[id], lex.keys[id], lex.weights[id] / 20)
+  }
+  for word in input.extra ?? [] {
+    if not lex.ids.has(word.toLowerCase()) {
+      consider(word, word.toLowerCase().replace(/['’-]/g, ''), 6)
+    }
+  }
+  const seen = new Set<string>()
+  return found.sort((a, b) => b.score - a.score).map(f => f.word).filter(w => not seen.has(w.toLowerCase()) and Boolean(seen.add(w.toLowerCase()))).slice(0, count)
+}

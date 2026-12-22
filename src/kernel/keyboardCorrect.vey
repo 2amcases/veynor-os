@@ -1,0 +1,120 @@
+import { isBlockedWord } from './keyboardBlock'
+import { followersOf, letterMask, lettersOf, type Lexicon } from './keyboardLexicon'
+import { isNeighbor } from './keyboardLayout'
+import { CONTRACTIONS } from './keyboardWords'
+
+# Autocorrect. It would rather leave a mistake than change a word that was meant.
+
+const VOWELS = 'aeiou'
+
+# Weighted edit distance from what was typed to a dictionary word. A transposition, a neighbouring key and a
+# dropped or doubled letter cost less than any other change. Gives up once it passes `limit`.
+export fn typingCost(typed: string, word: string, limit: number): number {
+  const n = typed.length
+  const m = word.length
+  let before: number[] = []
+  let previous: number[] = Array.from({ length: m + 1 }, (_, j) => j)
+  for (let i = 1; i <= n; i++) {
+    const row: number[] = [i]
+    const a = typed[i - 1]
+    let lowest = i
+    for (let j = 1; j <= m; j++) {
+      const b = word[j - 1]
+      const swap = a == b ? 0 : isNeighbor(a, b) ? 0.7 : (VOWELS.includes(a) and VOWELS.includes(b)) ? 0.8 : 1.2
+      # An extra letter that repeats the one before it, or sits next to it, is a likely slip.
+      const extra = i > 1 and a == typed[i - 2] ? 0.55 : i > 1 and isNeighbor(a, typed[i - 2]) ? 0.85 : 1.1
+      # A missed letter; missing one half of a double letter is very common.
+      const missed = (j > 1 and b == word[j - 2]) or b == word[j] ? 0.55 : 0.9
+      let cost = Math.min(previous[j - 1] + swap, previous[j] + extra, row[j - 1] + missed)
+      if i > 1 and j > 1 and a == word[j - 2] and typed[i - 2] == b and a != b {
+        cost = Math.min(cost, before[j - 2] + 0.6)
+      }
+      row.push(cost)
+      lowest = Math.min(lowest, cost)
+    }
+    if lowest > limit {
+      return lowest
+    }
+    before = previous
+    previous = row
+  }
+  return previous[m]
+}
+
+const limitFor = (length: number) => length <= 2 ? 0 : length == 3 ? 0.75 : length == 4 ? 0.95 : length <= 7 ? 1.3 : 2.0
+
+export interface Correction { word: string; cost: number }
+
+/** `typed` is lower case letters and apostrophes. Returns the word to put in its place, or null to leave it. */
+export fn correctionFor(lex: Lexicon, typed: string, previous: string | null, isKnown: (lower: string) => boolean): Correction | null {
+  if typed != 'cant' and typed != 'wont' and isKnown(typed) {
+    return null
+  }
+  if Object.hasOwn(CONTRACTIONS, typed) {
+    return { word: CONTRACTIONS[typed], cost: 0.2 }
+  }
+  if isBlockedWord(typed) or /(.)\1\1/.test(typed) {
+    return null
+  }
+  # "emoji's", "emojis": a known word with an ending is left alone.
+  if typed.endsWith("'s") and isKnown(typed.slice(0, -2)) or typed.endsWith('s') and typed.length > 4 and isKnown(typed.slice(0, -1)) {
+    return null
+  }
+  const key = lettersOf(typed)
+  const limit = limitFor(key.length)
+  if not limit {
+    return null
+  }
+  const follows = new Set(previous ? followersOf(lex, previous).map(w => w.toLowerCase()) : [])
+  const firsts = new Set([key[0], key[1]])
+  const near = new Set([...'abcdefghijklmnopqrstuvwxyz'].filter(c => firsts.has(c) or isNeighbor(c, key[0])))
+  const mask = letterMask(key)
+  # Every letter a word has that was not typed costs at least 0.55.
+  const spare = Math.floor((limit + 0.001) / 0.55)
+  let best: Correction | null = null
+  let bestScore = -99
+  let second = -99
+  for (let length = key.length - 2; length <= key.length + 2; length++) {
+    for id in lex.lengths.get(length) ?? [] {
+      const other = lex.keys[id]
+      # Only words that start like what was typed, or on the key beside it.
+      if not near.has(other[0]) {
+        continue
+      }
+      let unseen = lex.masks[id] & ~mask
+      let extra = 0
+      while unseen and extra <= spare {
+        unseen &= unseen - 1
+        extra += 1
+      }
+      if extra > spare {
+        continue
+      }
+      const frequency = lex.weights[id] / 20
+      # Rare words are never put in place of what someone typed.
+      if frequency < (key.length <= 3 ? 7.2 : 5.6) or frequency - 2.2 * 0.2 < second {
+        continue
+      }
+      let cost = typingCost(key, other, limit + 0.4)
+      if other[0] != key[0] and not (other[0] == key[1] and other[1] == key[0]) {
+        cost += 0.35   # the first letter is rarely the wrong one
+      }
+      if cost > limit {
+        continue
+      }
+      const word = lex.words[id]
+      const score = frequency - 2.2 * cost + (follows.has(word.toLowerCase()) ? 0.7 : 0)
+      if score > bestScore {
+        if not isBlockedWord(word) {
+          second = bestScore
+          bestScore = score
+          best = { word, cost }
+        }
+      } elif score > second {
+        second = score
+      }
+    }
+  }
+  # Two words that fit about equally well: leave it to the writer.
+  return best and bestScore - second >= 0.25 ? best : null
+}

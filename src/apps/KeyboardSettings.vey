@@ -1,0 +1,90 @@
+import { useEffect, useState } from 'react'
+import { clearLearned, keyboardMemory, keyboardSettings, removeShortcut, saveShortcut, setKeyboardSetting, type KeyboardSettings } from '../kernel/keyboardMemory'
+import { SHORTCUT_LIMITS, type Shortcut } from '../kernel/keyboardLearned'
+import { Section } from './ui'
+
+fn Toggle({ name, detail, setting, disabled }: { name: string; detail: string; setting: keyof KeyboardSettings; disabled?: boolean }) {
+  const on = keyboardSettings.use(s => s[setting])
+  return <div className="toggle-row">
+    <span>{name}<span className="muted">{detail}</span></span>
+    <button role="switch" aria-checked={on} aria-label={name} disabled={disabled} className={`switch ${on ? 'on' : ''}`} onClick={() => setKeyboardSetting({ [setting]: not on })} />
+  </div>
+}
+
+fn ShortcutForm({ editing, onDone }: { editing: Shortcut | null; onDone: () => void }) {
+  const [from, setFrom] = useState(editing?.from ?? '')
+  const [to, setTo] = useState(editing?.to ?? '')
+  const [problem, setProblem] = useState('')
+  useEffect(() => {
+    setFrom(editing?.from ?? '')
+    setTo(editing?.to ?? '')
+    setProblem('')
+  }, [editing])
+  return <form className="stack" data-no-learn="" onSubmit={e => {
+    e.preventDefault()
+    const wrong = saveShortcut(from, to, editing?.id ?? null)
+    setProblem(wrong ?? '')
+    if not wrong {
+      setFrom('')
+      setTo('')
+      onDone()
+    }
+  }}>
+    <input className="field" aria-label="Shortcut" placeholder="Shortcut, like omw" maxLength={SHORTCUT_LIMITS.from} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} value={from} onChange={e => setFrom(e.target.value)} />
+    <input className="field" aria-label="Phrase" placeholder="Phrase, like on my way" maxLength={SHORTCUT_LIMITS.to} autoComplete="off" value={to} onChange={e => setTo(e.target.value)} />
+    {problem and <p className="small error" role="alert">{problem}</p>}
+    <div className="row gap">
+      <button className="btn" type="submit" disabled={not from.trim() or not to.trim()}>{editing ? 'Save shortcut' : 'Add shortcut'}</button>
+      {editing and <button className="btn ghost" type="button" onClick={onDone}>Cancel</button>}
+    </div>
+  </form>
+}
+
+export fn KeyboardSection() {
+  const enabled = keyboardSettings.use(s => s.enabled)
+  const shortcuts = keyboardMemory.use(s => s.shortcuts)
+  const count = keyboardMemory.use(s => s.count)
+  const [sure, setSure] = useState(false)
+  const [editing, setEditing] = useState<Shortcut | null>(null)
+  useEffect(() => {
+    if not sure {
+      return
+    }
+    const timer = setTimeout(() => setSure(false), 5000)
+    return () => clearTimeout(timer)
+  }, [sure])
+  return <Section label="Keyboard">
+    <Toggle setting="enabled" name="Use Veynor keyboard" detail="On touch screens with the phone or tablet layout. Off uses your device’s own keyboard." />
+    <Toggle setting="suggestions" name="Suggestions" detail="Words to tap above the keys." disabled={not enabled} />
+    <Toggle setting="autocorrect" name="Autocorrect" detail="Fixes slips when you press space. Delete puts your word back." disabled={not enabled} />
+    <Toggle setting="glide" name="Glide typing" detail="Slide across the letters of a word." disabled={not enabled} />
+    <Toggle setting="learn" name="Learn my words" detail="Remembers names and words you use often." disabled={not enabled} />
+    <p className="muted small">Everything works offline. Learned words and shortcuts are kept encrypted on this device and are never sent anywhere. Nothing is learned from passwords, numbers, addresses or the Browser.</p>
+    <div className="row gap">
+      <button className={sure ? 'btn danger' : 'btn ghost'} disabled={not count and not sure} onClick={() => {
+        if sure {
+          clearLearned()
+          setSure(false)
+        } else {
+          setSure(true)
+        }
+      }}>{sure ? 'Tap again to clear' : 'Clear learned words'}</button>
+    </div>
+    {not count and <p className="muted small" role="status">Nothing learned yet.</p>}
+    <h3 className="kb-shortcuts-title">Text shortcuts</h3>
+    <p className="muted small">Type the shortcut and a space to get the whole phrase.</p>
+    {shortcuts.map(s => <div className="toggle-row" key={s.id}>
+      <span>{s.from}<span className="muted">{s.to}</span></span>
+      <span className="row gap-sm">
+        <button type="button" className="btn ghost compact" aria-label={`Edit shortcut ${s.from}`} onClick={() => setEditing(s)}>Edit</button>
+        <button type="button" className="btn ghost compact" aria-label={`Delete shortcut ${s.from}`} onClick={() => {
+          removeShortcut(s.id)
+          if editing?.id == s.id {
+            setEditing(null)
+          }
+        }}>Delete</button>
+      </span>
+    </div>)}
+    <ShortcutForm editing={editing} onDone={() => setEditing(null)} />
+  </Section>
+}

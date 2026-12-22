@@ -445,7 +445,7 @@ export fn EcosystemSection() {
       <Switch on={c.bridge} label="App bridge" onChange={on => ecosystemControls.set({ bridge: on })} />
     </div>
     {c.bridge and hasEcoApps and <>
-      <div className="row gap-sm origin-add"><input className="field" placeholder="https://bettermade.app" value={origin} aria-label="Trusted origin" onChange={e => setOrigin(e.target.value)} /><button className="btn ghost" onClick={() => {
+      <div className="row gap-sm origin-add"><input className="field" placeholder="https://bettermade.app" value={origin} aria-label="Trusted origin" data-no-learn="" onChange={e => setOrigin(e.target.value)} /><button className="btn ghost" onClick={() => {
         if ecosystemControls.addTrustedOrigin(origin) {
           setOrigin('')
         }
@@ -547,7 +547,7 @@ export fn DeveloperRows() {
     {code and <div className="row"><button className="btn ghost compact" onClick={() => { setShown(!shown); setNote('') }}>{shown ? 'Hide' : 'Show'}</button><button className="btn ghost compact" onClick={() => void copy()}>Copy</button></div>}
     <p className="muted small">{code ? 'This code pairs the device to your developer account in the IDE. Treat it like a password: anyone who has it can pair this device.' : 'Veynor devices get a MADI code at the factory. A browser build has none.'}</p>
     {note and <p className="muted small" role="status">{note}</p>}
-    {loaded and not hostCode and (code ? <div className="row"><span className="muted small">Using a demo code for this tab only.</span><button className="btn ghost compact" onClick={removeTest}>Remove it</button></div> : testCodeAllowed() ? <div className="row"><input className="field" aria-label="Test MADI code" placeholder="MADI-XXXX-XXXX-XXXX-XXXX" autoComplete="off" spellCheck={false} value={typed} onChange={e => setTyped(e.target.value)} /><button className="btn ghost compact" onClick={useTest}>Use a test code</button></div> : null)}
+    {loaded and not hostCode and (code ? <div className="row"><span className="muted small">Using a demo code for this tab only.</span><button className="btn ghost compact" onClick={removeTest}>Remove it</button></div> : testCodeAllowed() ? <div className="row"><input className="field" aria-label="Test MADI code" data-no-learn="" placeholder="MADI-XXXX-XXXX-XXXX-XXXX" autoComplete="off" spellCheck={false} value={typed} onChange={e => setTyped(e.target.value)} /><button className="btn ghost compact" onClick={useTest}>Use a test code</button></div> : null)}
     {loaded and not hostCode and testCodeAllowed() and not code and <p className="muted small">For testing on your own computer only: type a code you registered yourself. It stays in this tab and is gone when you close it.</p>}
     <div className="kv"><span>Developer mode</span><button className={`switch ${link.on ? 'on' : ''}`} role="switch" aria-checked={link.on} aria-label="Developer mode" disabled={not code} onClick={() => void setDeveloperMode(not link.on).then(r => setNote(r.ok ? '' : r.reason ?? ''))} /></div>
     <p className="muted small">{statusText(link, Boolean(code))}</p>

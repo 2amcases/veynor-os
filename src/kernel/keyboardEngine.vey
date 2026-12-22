@@ -1,0 +1,365 @@
+import { isBlockedWord } from './keyboardBlock'
+import { correctionFor } from './keyboardCorrect'
+import { glideCandidates } from './keyboardGlide'
+import { followersOf, lettersOf, prefixMatches, type Lexicon } from './keyboardLexicon'
+import type { Point } from './keyboardLayout'
+import { emptyLearned, expandShortcut, isLearned, learnedFollowers, learnedWords, learnWord, rememberRestored, unlearnWord, usesOf, wasRestored, type LearnedData, type Shortcut } from './keyboardLearned'
+import type { Policy } from './keyboardFields'
+
+# The typing rules. It knows nothing about any keyboard on screen: it is given the text before the cursor
+# and answers with what to change there and what to offer. A touch bar could drive the same engine.
+
+export interface Edit { remove: number; insert: string }
+export interface Suggestion { text: string; kind: 'word' | 'next' | 'typed' | 'correction' | 'restore' | 'glide' }
+export interface Store {
+  data: () => LearnedData;
+  shortcuts: () => Shortcut[];
+  changed: () => void;                // called after the learned data changes
+}
+
+const WORD_END = /[\p{L}\p{N}'’]+$/u
+const DELIMITERS = ' .,!?;:)"\n'
+const PULLS_BACK = '.,!?;:)'
+const DOUBLE_SPACE_MS = 1500
+
+/** The word being typed: letters, digits and apostrophes just before the cursor, without opening quotes. */
+export const trailingWord = (before: string) => (before.match(WORD_END)?.[0] ?? '').replace(/^['’]+/, '')
+
+export const atSentenceStart = (before: string) => /^\s*["'(\[]*$/.test(before) or /\n[ \t]*["'(\[]*$/.test(before) or /[.!?…]["')\]]*\s+["'(\[]*$/.test(before)
+
+# The word before this one, if nothing but spaces or a comma separates them.
+const previousWord = (before: string): string | null => before.match(/([\p{L}'’]+)[ \t]+$/u)?.[1] ?? null
+
+export fn matchCase(word: string, typed: string, atStart: boolean = false): string {
+  if typed.length > 1 and typed == typed.toUpperCase() and typed != typed.toLowerCase() {
+    return word.toUpperCase()
+  }
+  if atStart or typed and typed[0] != typed[0].toLowerCase() {
+    return word[0].toUpperCase() + word.slice(1)
+  }
+  return word
+}
+
+const START_WORDS = ['I', 'The', 'Thanks']
+const COMMON_WORDS = ['the', 'and', 'to']
+
+export class KeyboardEngine {
+  lexicon: Lexicon | null = null
+  store: Store
+  now: () => number
+  private correction: { original: string; replacement: string; end: string } | null = null
+  private autoSpace = false
+  private lastSpaceAt: number | null = null
+  private glided: { inserted: string; lead: string; word: string; others: string[] } | null = null
+  private session = new Set<string>()
+  private memo: { key: string; word: string | null } = { key: '', word: null }
+
+  init(store: Store, now: () => number = () => Date.now()) {
+    this.store = store
+    this.now = now
+  }
+
+  /** Forget what was just done: the cursor moved, or another box has the keyboard. */
+  reset() {
+    this.correction = null
+    this.autoSpace = false
+    this.lastSpaceAt = null
+    this.glided = null
+  }
+
+  /** The vault closed or the learned words were cleared. */
+  forget() {
+    this.reset()
+    this.session.clear()
+    this.memo = { key: '', word: null }
+  }
+
+  private data(policy: Policy): LearnedData {
+    # A private box never reads what was learned.
+    return policy.suggest or policy.correct or policy.glide ? this.store.data() : emptyLearned()
+  }
+
+  private known(data: LearnedData, lower: string): boolean {
+    const id = this.lexicon?.ids.get(lower)
+    return id != undefined or isLearned(data, lower) or wasRestored(data, lower) or this.session.has(lower) or isBlockedWord(lower)
+  }
+
+  /** The word autocorrect would put in place of `typed`, or null. */
+  correctionOf(typed: string, before: string, policy: Policy): string | null {
+    const lex = this.lexicon
+    if not lex or not policy.correct or not typed or /[\p{N}]/u.test(typed) or typed.length < 2 and typed != 'i' {
+      return null
+    }
+    # A capital inside the word, or ALL CAPS, is on purpose.
+    if typed.slice(1) != typed.slice(1).toLowerCase() {
+      return null
+    }
+    const lead = before.slice(0, before.length - typed.length)
+    # Part of an address, a tag or a path.
+    if /[@#/\\_.:\p{N}-]$/u.test(lead) {
+      return null
+    }
+    const data = this.data(policy)
+    const lower = typed.toLowerCase().replace(/’/g, "'")
+    if wasRestored(data, lower) or this.session.has(lower) {
+      return null
+    }
+    if lower == 'i' {
+      return typed == 'i' ? 'I' : null
+    }
+    if isLearned(data, lower) {
+      return null
+    }
+    const previous = previousWord(lead)
+    const key = `${previous ?? ''} ${typed} ${atSentenceStart(lead)} ${data.clock}`
+    if this.memo.key == key {
+      return this.memo.word
+    }
+    let word: string | null = null
+    const exact = lex.ids.get(lower)
+    if exact != undefined and lex.words[exact] != lower and typed == lower and (lex.words[exact].startsWith("I'") or lex.words[exact] == 'Veynor') {
+      word = lex.words[exact]
+    } else {
+      const found = correctionFor(lex, lower, previous, w => this.known(data, w))
+      # A capitalised word in the middle of a sentence is probably a name.
+      const name = typed[0] != lower[0] and not atSentenceStart(lead)
+      word = found and (not name or found.cost <= 0.2) ? matchCase(found.word, typed) : null
+    }
+    this.memo = { key, word }
+    return word
+  }
+
+  private completions(word: string, previous: string | null, data: LearnedData): string[] {
+    const lex = this.lexicon
+    const prefix = lettersOf(word)
+    if not lex or not prefix {
+      return []
+    }
+    const follows = previous ? [...learnedFollowers(data, previous), ...followersOf(lex, previous)].map(w => w.toLowerCase()) : []
+    const found: [string, number][] = []
+    let worst = -99
+    const offer = (text: string, score: number) => {
+      if found.length >= 8 and score <= worst {
+        return
+      }
+      if isBlockedWord(text) {
+        return
+      }
+      found.push([text, score])
+      found.sort((a, b) => b[1] - a[1])
+      if found.length > 8 {
+        found.pop()
+      }
+      worst = found[found.length - 1][1]
+    }
+    const boost = (lower: string) => {
+      const at = follows.indexOf(lower)
+      return (at < 0 ? 0 : 1.6 - Math.min(at, 8) * 0.1) + Math.log10(1 + usesOf(data, lower)) * 1.2
+    }
+    for id in prefixMatches(lex, prefix) {
+      const lower = lex.words[id].toLowerCase()
+      offer(lex.words[id], lex.weights[id] / 20 + boost(lower))
+    }
+    for entry in learnedWords(data) {
+      if lettersOf(entry.lower).startsWith(prefix) and not lex.ids.has(entry.lower) {
+        offer(entry.form, 6 + boost(entry.lower))
+      }
+    }
+    return found.map(f => f[0])
+  }
+
+  private nextWords(before: string, data: LearnedData, capitals: boolean): string[] {
+    const lex = this.lexicon
+    if not lex {
+      return []
+    }
+    const opening = atSentenceStart(before)
+    const start = opening and capitals
+    const previous = opening ? null : previousWord(before)
+    const list = previous ? [...learnedFollowers(data, previous), ...followersOf(lex, previous)] : []
+    const seen = new Set<string>()
+    return [...list, ...(opening ? START_WORDS : COMMON_WORDS)].map(w => start ? matchCase(w, '', true) : w).filter(w => not isBlockedWord(w) and not seen.has(w.toLowerCase()) and Boolean(seen.add(w.toLowerCase()))).slice(0, 3)
+  }
+
+  /** Up to three things to offer for the text before the cursor. */
+  strip(before: string, policy: Policy): Suggestion[] {
+    if not policy.suggest and not (policy.glide and this.glided) and not (policy.correct and this.correction) {
+      return []
+    }
+    if this.glided and before.endsWith(this.glided.inserted) {
+      return this.glided.others.slice(0, 3).map(text => ({ text, kind: 'glide' }) as Suggestion)
+    }
+    const data = this.data(policy)
+    const word = trailingWord(before)
+    if not word {
+      const next = policy.suggest ? this.nextWords(before, data, policy.autoCap).map(text => ({ text, kind: 'next' }) as Suggestion) : []
+      if this.correction and before.endsWith(this.correction.replacement + this.correction.end) {
+        return [{ text: this.correction.original, kind: 'restore' } as Suggestion, ...next].slice(0, 3)
+      }
+      return next
+    }
+    if not policy.suggest {
+      return []
+    }
+    const lead = before.slice(0, before.length - word.length)
+    const start = policy.autoCap and atSentenceStart(lead)
+    const replacement = expandShortcutFor(this.store.shortcuts(), word, policy) ?? this.correctionOf(word, before, policy)
+    const others = this.completions(word, previousWord(lead), data).map(w => matchCase(w, word, start)).filter(w => w != word and w != replacement)
+    if replacement and replacement != word {
+      const list: Suggestion[] = [{ text: word, kind: 'typed' }, { text: replacement, kind: 'correction' }]
+      if others.length {
+        list.push({ text: others[0], kind: 'word' })
+      }
+      return list
+    }
+    return others.slice(0, 3).map(text => ({ text, kind: 'word' }) as Suggestion)
+  }
+
+  private learn(word: string, lead: string, policy: Policy) {
+    # Pieces of web and email addresses are not words of yours.
+    if not policy.learn or not this.lexicon or not word or /[@#\/\\_.:]$/.test(lead) {
+      return
+    }
+    learnWord(this.store.data(), word, previousWord(lead), this.lexicon.ids.has(word.toLowerCase()), atSentenceStart(lead))
+    this.store.changed()
+  }
+
+  /** One character from a key. Anything that ends a word also applies shortcuts, autocorrect and learning. */
+  type(before: string, ch: string, policy: Policy): Edit {
+    const autoSpaced = this.autoSpace
+    const spacedAt = this.lastSpaceAt
+    this.autoSpace = false
+    this.lastSpaceAt = null
+    this.correction = null
+    this.glided = null
+    if not DELIMITERS.includes(ch) {
+      return { remove: 0, insert: ch }
+    }
+    if autoSpaced and before.endsWith(' ') {
+      if PULLS_BACK.includes(ch) {
+        return { remove: 1, insert: ch }
+      }
+      if ch == ' ' {
+        this.lastSpaceAt = this.now()
+        return { remove: 0, insert: '' }
+      }
+    }
+    if ch == ' ' and policy.punctuate and spacedAt != null and this.now() - spacedAt < DOUBLE_SPACE_MS and /[\p{L}\p{N})\]"'’] $/u.test(before) {
+      return { remove: 1, insert: '. ' }
+    }
+    if ch == ' ' {
+      this.lastSpaceAt = this.now()
+    }
+    const word = trailingWord(before)
+    const end = ch == '\n' ? '' : ch
+    if not word {
+      return { remove: 0, insert: end }
+    }
+    const lead = before.slice(0, before.length - word.length)
+    const expanded = expandShortcutFor(this.store.shortcuts(), word, policy)
+    if expanded != null {
+      this.correction = { original: word, replacement: expanded, end }
+      return { remove: word.length, insert: expanded + end }
+    }
+    const fixed = this.correctionOf(word, before, policy)
+    if fixed != null and fixed != word {
+      this.correction = { original: word, replacement: fixed, end }
+      this.learn(fixed, lead, policy)
+      return { remove: word.length, insert: fixed + end }
+    }
+    this.learn(word, lead, policy)
+    return { remove: 0, insert: end }
+  }
+
+  private keep(original: string, replacement: string, policy: Policy) {
+    const lower = original.toLowerCase()
+    this.session.add(lower)
+    this.memo = { key: '', word: null }
+    if policy.learn {
+      const data = this.store.data()
+      rememberRestored(data, lower)
+      unlearnWord(data, replacement)
+      this.store.changed()
+    }
+  }
+
+  /** Backspace. Returns the change that undoes a correction or a glide, or null for an ordinary delete. */
+  backspace(before: string, policy: Policy): Edit | null {
+    const fixed = this.correction
+    const glided = this.glided
+    this.reset()
+    if fixed and before.endsWith(fixed.replacement + fixed.end) {
+      this.keep(fixed.original, fixed.replacement, policy)
+      return { remove: fixed.replacement.length + fixed.end.length, insert: fixed.original }
+    }
+    if glided and before.endsWith(glided.inserted) {
+      if policy.learn {
+        unlearnWord(this.store.data(), glided.word)
+        this.store.changed()
+      }
+      return { remove: glided.inserted.length, insert: '' }
+    }
+    return null
+  }
+
+  /** A tap on a suggestion. */
+  pick(before: string, item: Suggestion, policy: Policy): Edit {
+    const fixed = this.correction
+    const glided = this.glided
+    this.reset()
+    if item.kind == 'restore' and fixed and before.endsWith(fixed.replacement + fixed.end) {
+      this.keep(fixed.original, fixed.replacement, policy)
+      return { remove: fixed.replacement.length + fixed.end.length, insert: fixed.original + fixed.end }
+    }
+    if item.kind == 'glide' and glided and before.endsWith(glided.inserted) {
+      const lead = before.slice(0, before.length - glided.inserted.length) + glided.lead
+      if policy.learn {
+        unlearnWord(this.store.data(), glided.word)
+      }
+      this.learn(item.text, lead, policy)
+      this.autoSpace = true
+      this.glided = { inserted: `${glided.lead}${item.text} `, lead: glided.lead, word: item.text, others: [glided.word, ...glided.others.filter(w => w != item.text)] }
+      return { remove: glided.inserted.length, insert: this.glided.inserted }
+    }
+    const word = item.kind == 'next' ? '' : trailingWord(before)
+    const lead = before.slice(0, before.length - word.length)
+    const space = not word and lead and not /[\s(\["'\-/]$/.test(lead) ? ' ' : ''
+    if item.kind == 'typed' {
+      this.keep(word, word, { ...policy, learn: false })
+      if policy.learn {
+        rememberRestored(this.store.data(), word)
+      }
+    }
+    this.learn(item.text, lead + space, policy)
+    this.autoSpace = true
+    return { remove: word.length, insert: `${space}${item.text} ` }
+  }
+
+  /** A finished glide. `shift` is how the word should be capitalised. */
+  glide(before: string, path: Point[], shift: 'off' | 'once' | 'caps', policy: Policy, centres?: Map<string, Point>): Edit | null {
+    const lex = this.lexicon
+    this.reset()
+    if not lex or not policy.glide {
+      return null
+    }
+    const data = this.data(policy)
+    const lead = /[^\s(\["'\-/@#]$/.test(before) ? ' ' : ''
+    const previous = previousWord(before + lead)
+    const personal = learnedWords(data)
+    const found = glideCandidates(lex, { path, previous, centres, extra: personal.map(w => w.form), boost: lower => Math.log10(1 + usesOf(data, lower)) * 0.8 })
+    if not found.length {
+      return null
+    }
+    # The space added here can be what starts a new sentence ("done." then a glide).
+    const capital = shift == 'once' or policy.autoCap and lead == ' ' and atSentenceStart(before + lead)
+    const cased = found.map(w => shift == 'caps' ? w.toUpperCase() : matchCase(w, '', capital))
+    const word = cased[0]
+    const inserted = `${lead}${word} `
+    this.learn(word, before + lead, policy)
+    this.autoSpace = true
+    this.glided = { inserted, lead, word, others: cased.slice(1) }
+    return { remove: 0, insert: inserted }
+  }
+}
+
+const expandShortcutFor = (list: Shortcut[], word: string, policy: Policy): string | null => policy.shortcuts ? expandShortcut(list, word) : null

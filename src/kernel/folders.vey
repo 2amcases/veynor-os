@@ -1,0 +1,94 @@
+# Note folders. Pure rules, no storage and no screen.
+# Folders are a separate list; a page only carries an optional `folderId`.
+# A deleted folder stays in the list as a marker (`deleted`), so a later merge
+# of two devices does not bring it back. Deleting a folder never deletes a note.
+import type { Page } from './pages'
+
+export interface Folder { id: string; name: string; order: number; updated: number; rev: number; deleted?: number }
+export interface FoldersAndPages { folders: Folder[]; pages: Page[] }
+
+export const MAX_FOLDER_NAME = 60
+
+export fn cleanName(name: string): string {
+  return name.replace(/\s+/g, ' ').trim().slice(0, MAX_FOLDER_NAME)
+}
+
+# What was saved on disk, minus anything too damaged to use.
+export fn cleanFolders(saved: unknown): Folder[] {
+  if not Array.isArray(saved) {
+    return []
+  }
+  return saved.filter((f: any) => f and typeof f.id == 'string' and typeof f.name == 'string' and typeof f.order == 'number' and typeof f.updated == 'number' and typeof f.rev == 'number') as Folder[]
+}
+
+export fn liveFolders(folders: Folder[]): Folder[] {
+  return folders.filter(f => not f.deleted).sort((a, b) => a.order - b.order or a.name.localeCompare(b.name))
+}
+
+# The folder a page is in, or null. A folder that is missing or deleted counts
+# as no folder, so a note can never be hidden inside something that is gone.
+export fn folderIdOf(page: Page, folders: Folder[]): string | null {
+  return page.folderId and folders.some(f => f.id == page.folderId and not f.deleted) ? page.folderId : null
+}
+
+export fn addFolder(folders: Folder[], name: string, now = Date.now(), id: string = crypto.randomUUID()): { folders: Folder[]; id: string | null } {
+  const clean = cleanName(name)
+  if not clean {
+    return { folders, id: null }
+  }
+  const order = folders.reduce((m, f) => Math.max(m, f.order), -1) + 1
+  return { folders: [...folders, { id, name: clean, order, updated: now, rev: 1 }], id }
+}
+
+export fn renameFolder(folders: Folder[], id: string, name: string, now = Date.now()): Folder[] {
+  const clean = cleanName(name)
+  const target = folders.find(f => f.id == id)
+  if not clean or not target or target.deleted or target.name == clean {
+    return folders
+  }
+  return folders.map(f => f.id == id ? { ...f, name: clean, updated: now, rev: f.rev + 1 } : f)
+}
+
+# Moving keeps the edit time (filing a note is not editing it); `rev` counts it.
+fn filed(page: Page, folderId: string | null): Page {
+  const next: Page = { ...page, rev: page.rev + 1 }
+  if folderId {
+    next.folderId = folderId
+  } else {
+    delete next.folderId
+  }
+  return next
+}
+
+export fn deleteFolder(folders: Folder[], pages: Page[], id: string, now = Date.now()): FoldersAndPages {
+  const target = folders.find(f => f.id == id)
+  if not target or target.deleted {
+    return { folders, pages }
+  }
+  return {
+    folders: folders.map(f => f.id == id ? { ...f, deleted: now, updated: now, rev: f.rev + 1 } : f),
+    pages: pages.map(p => p.folderId == id ? filed(p, null) : p),
+  }
+}
+
+export fn moveToFolder(pages: Page[], folders: Folder[], pageId: string, folderId: string | null): Page[] {
+  if folderId and not folders.some(f => f.id == folderId and not f.deleted) {
+    return pages
+  }
+  return pages.map(p => p.id == pageId and (p.folderId ?? null) != folderId ? filed(p, folderId) : p)
+}
+
+# The same rule as for pages: the newer change wins, then the higher rev.
+export fn mergeFolders(local: Folder[], remote: Folder[]): Folder[] {
+  const merged = new Map<string, Folder>()
+  for f in local {
+    merged.set(f.id, f)
+  }
+  for r in remote {
+    const mine = merged.get(r.id)
+    if not mine or r.updated > mine.updated or (r.updated == mine.updated and r.rev > mine.rev) {
+      merged.set(r.id, r)
+    }
+  }
+  return [...merged.values()]
+}

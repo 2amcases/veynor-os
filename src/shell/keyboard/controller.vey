@@ -1,0 +1,198 @@
+# Decides when our keyboard is wanted: which box has it, keeping the device's own keyboard away, and getting
+# out of the way of a physical one. Started once, early, so its pointer listeners run before any menu's.
+import { createStore } from '../../kernel/store'
+import { policyFor } from '../../kernel/keyboardFields'
+import { ORIGINAL_MODE, describe, isTextBox } from './fieldEdit'
+
+export const keyboardState = createStore<{ field: HTMLElement | null }>({ field: null })
+
+# The keyboard on screen registers here to receive the touches on its keys.
+export interface KeyTouches { down: (e: PointerEvent) => void; move: (e: PointerEvent) => void; up: (e: PointerEvent) => void; cancel: (e: PointerEvent) => void }
+let touches: KeyTouches | null = null
+export const setKeyTouches = (next: KeyTouches | null) => { touches = next }
+
+const ANY = { suggestions: true, autocorrect: true, glide: true, learn: true }
+const TAP_MS = 700
+const BOXES = 'input, textarea, [contenteditable]:not([contenteditable=false])'
+
+# Would this box get our keyboard? Password boxes do; pickers, sliders, read-only and switched-off boxes do not.
+export const wantsKeyboard = (el: HTMLElement) => policyFor(describe(el), ANY).keyboard
+
+export const closeKeyboard = () => keyboardState.set({ field: null })
+
+fn claim(el: HTMLElement) {
+  if not el.hasAttribute(ORIGINAL_MODE) {
+    if not wantsKeyboard(el) {
+      return
+    }
+    el.setAttribute(ORIGINAL_MODE, el.getAttribute('inputmode') ?? '')
+  } elif el.getAttribute('inputmode') == 'none' {
+    return
+  } else {
+    el.setAttribute(ORIGINAL_MODE, el.getAttribute('inputmode') ?? '')
+  }
+  el.setAttribute('inputmode', 'none')
+}
+
+fn release(el: Element) {
+  const original = el.getAttribute(ORIGINAL_MODE)
+  if original == null {
+    return
+  }
+  if original {
+    el.setAttribute('inputmode', original)
+  } else {
+    el.removeAttribute('inputmode')
+  }
+  el.removeAttribute(ORIGINAL_MODE)
+}
+
+export fn startKeyboardController(): () => void {
+  let tappedAt = 0
+  let downAt: { x: number; y: number; id: number } | null = null
+  const owned = new Set<number>()
+
+  const claimAll = (root: Element) => {
+    if root.matches(BOXES) {
+      claim(root as HTMLElement)
+    }
+    root.querySelectorAll<HTMLElement>(BOXES).forEach(claim)
+  }
+  const open = (el: HTMLElement) => {
+    claim(el)
+    if wantsKeyboard(el) {
+      keyboardState.set({ field: el })
+    } else {
+      closeKeyboard()
+    }
+  }
+  # After things settle: is the box we are typing in still there and still the one with the cursor?
+  const check = () => setTimeout(() => {
+    const field = keyboardState.get().field
+    if not field {
+      return
+    }
+    const now = document.activeElement
+    if now instanceof HTMLElement and now.closest('[data-veynor-keyboard]') and field.isConnected {
+      return
+    }
+    if now != field or not field.isConnected or not field.checkVisibility() {
+      if isTextBox(now) and wantsKeyboard(now) {
+        keyboardState.set({ field: now })
+      } else {
+        closeKeyboard()
+      }
+    }
+  }, 0)
+
+  const watch = new MutationObserver(changes => {
+    for change in changes {
+      if change.type == 'attributes' {
+        const el = change.target as HTMLElement
+        if el.matches(BOXES) {
+          claim(el)
+        }
+      } else {
+        change.addedNodes.forEach(node => {
+          if node instanceof Element {
+            claimAll(node)
+          }
+        })
+      }
+    }
+    if keyboardState.get().field {
+      check()
+    }
+  })
+  claimAll(document.body)
+  watch.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['inputmode', 'type', 'contenteditable', 'hidden', 'readonly', 'disabled'] })
+
+  const inKeyboard = (e: Event) => e.target instanceof Element and e.target.closest('[data-veynor-keyboard]') != null
+  const focusin = (e: FocusEvent) => {
+    if inKeyboard(e) {
+      return
+    }
+    const el = e.target
+    if isTextBox(el) and wantsKeyboard(el) {
+      # A box focused by the app opens the keyboard only if it is already up, or a tap asked for it.
+      if keyboardState.get().field or Date.now() - tappedAt < TAP_MS {
+        open(el)
+      } else {
+        claim(el)
+      }
+    } else {
+      check()
+    }
+  }
+  const pointerdown = (e: PointerEvent) => {
+    if inKeyboard(e) {
+      # Keep the box focused, and keep "tap outside to close" menus open.
+      e.stopImmediatePropagation()
+      e.preventDefault()
+      window.dispatchEvent(new Event('veynor-kb-activity'))
+      if (e.target as Element).closest('[data-veynor-keys]') {
+        owned.add(e.pointerId)
+        touches?.down(e)
+      }
+      return
+    }
+    downAt = e.isTrusted and e.pointerType != 'mouse' ? { x: e.clientX, y: e.clientY, id: e.pointerId } : null
+  }
+  const pointermove = (e: PointerEvent) => {
+    if owned.has(e.pointerId) {
+      e.stopImmediatePropagation()
+      touches?.move(e)
+    }
+  }
+  const pointerup = (e: PointerEvent) => {
+    if owned.delete(e.pointerId) {
+      e.stopImmediatePropagation()
+      touches?.up(e)
+      return
+    }
+    if downAt and downAt.id == e.pointerId and Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) < 12 {
+      tappedAt = Date.now()
+    }
+    downAt = null
+  }
+  const pointercancel = (e: PointerEvent) => {
+    if owned.delete(e.pointerId) {
+      touches?.cancel(e)
+    }
+    downAt = null
+  }
+  # A tap on the box that already has the cursor, after the keyboard was hidden.
+  const click = (e: MouseEvent) => {
+    const el = e.target
+    if Date.now() - tappedAt < TAP_MS and isTextBox(el) and document.activeElement == el {
+      open(el)
+    }
+  }
+  const keydown = (e: KeyboardEvent) => {
+    if e.isTrusted and not e.isComposing and e.keyCode != 229 and e.key != 'Unidentified' and not inKeyboard(e) {
+      tappedAt = 0
+      closeKeyboard()
+    }
+  }
+  window.addEventListener('pointerdown', pointerdown, true)
+  window.addEventListener('pointermove', pointermove, true)
+  window.addEventListener('pointerup', pointerup, true)
+  window.addEventListener('pointercancel', pointercancel, true)
+  window.addEventListener('keydown', keydown, true)
+  document.addEventListener('focusin', focusin, true)
+  document.addEventListener('focusout', check, true)
+  document.addEventListener('click', click, true)
+  return () => {
+    watch.disconnect()
+    window.removeEventListener('pointerdown', pointerdown, true)
+    window.removeEventListener('pointermove', pointermove, true)
+    window.removeEventListener('pointerup', pointerup, true)
+    window.removeEventListener('pointercancel', pointercancel, true)
+    window.removeEventListener('keydown', keydown, true)
+    document.removeEventListener('focusin', focusin, true)
+    document.removeEventListener('focusout', check, true)
+    document.removeEventListener('click', click, true)
+    closeKeyboard()
+    document.querySelectorAll(`[${ORIGINAL_MODE}]`).forEach(release)
+  }
+}

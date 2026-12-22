@@ -93,7 +93,7 @@ fn ImportBox({ onDone }: { onDone: (id: string) => void }) {
   }
   return <div className="vpn-form">
     <input className="field" aria-label="Profile name" placeholder="Name, for example Home server" maxLength={40} value={name} onChange={e => setName(e.target.value)} />
-    <textarea className="field vpn-config" aria-label="WireGuard config" placeholder="Paste the contents of a .conf file here" rows={8} value={text} onChange={e => { setText(e.target.value); setError('') }} />
+    <textarea className="field vpn-config" aria-label="WireGuard config" data-no-learn="" spellCheck={false} placeholder="Paste the contents of a .conf file here" rows={8} value={text} onChange={e => { setText(e.target.value); setError('') }} />
     <input type="file" aria-label="Choose a .conf file" accept=".conf,text/plain" onChange={async e => {
       const file = e.target.files?.[0]
       if file and file.size < 20_000 { setText(await file.text()); setName(n => n or file.name.replace(/\.conf$/i, '')) }
@@ -136,7 +136,7 @@ fn ServerWizard({ onDone }: { onDone: (id: string) => void }) {
   return <div className="vpn-form">
     <p className="muted small">I make the keys here on your device. You get one script to run on your own server.</p>
     <input className="field" aria-label="Profile name" maxLength={40} value={name} onChange={e => setName(e.target.value)} />
-    <input className="field" aria-label="Server address" placeholder="Server IP or domain, for example 203.0.113.5" value={host} onChange={e => { setHost(e.target.value); setError('') }} />
+    <input className="field" aria-label="Server address" data-no-learn="" spellCheck={false} placeholder="Server IP or domain, for example 203.0.113.5" value={host} onChange={e => { setHost(e.target.value); setError('') }} />
     <input className="field" aria-label="Port" inputMode="numeric" value={port} onChange={e => setPort(e.target.value)} />
     <label className="md-check"><input type="checkbox" checked={full} onChange={e => setFull(e.target.checked)} /> Send all my internet traffic through the VPN</label>
     <label className="focus-field">DNS (who looks up website names)
