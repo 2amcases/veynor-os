@@ -185,6 +185,7 @@ class Workspace(Gtk.Application):
         self.gesture_notice = ''
         self.gesture_feedback = ''
         self.screen_lock_sources = set()
+        self.system_bus = None
         self.mac_tracker_linked = False
         self.gesture_stats = {'events': 0, 'rejected': 0, 'pinchesSeen': 0}
         self.gesture_session_stats = {}
@@ -286,8 +287,8 @@ class Workspace(Gtk.Application):
                         lambda *_: IMPORT.exists() and IMPORT.rename(DATA / 'import.done.json'))
             ucm.register_script_message_handler('veynorImport')
         view = WebKit2.WebView(web_context=self.context, user_content_manager=ucm)
-        ucm.connect('script-message-received::veynorDesktop',
-                    lambda _m, result: self.on_message(tool, view, result))
+        bridge = ucm.connect('script-message-received::veynorDesktop',
+                             lambda _m, result: self.on_message(tool, view, result))
         ucm.register_script_message_handler('veynorDesktop')
         settings = view.get_settings()
         settings.set_enable_developer_extras(False)
@@ -313,7 +314,14 @@ class Workspace(Gtk.Application):
         win.add(view)
         if identity is None:
             view.connect('notify::title', lambda v, _p: win.set_title(v.get_title() or title))
-        win.connect('destroy', lambda *_: self.tool_closed(tool))
+
+        def closed(*_):
+            # The message handler and the page hold on to each other. Without this, every closed
+            # window kept its page in memory (about 120 MB) until the last Veynor window closed.
+            ucm.unregister_script_message_handler('veynorDesktop')
+            ucm.disconnect(bridge)
+            self.tool_closed(tool)
+        win.connect('destroy', closed)
         self.windows[tool] = win
         view.load_uri(tool_url(tool, target))
         win.show_all()
@@ -872,18 +880,14 @@ class Workspace(Gtk.Application):
 
     def watch_screen_lock(self):
         # Locking the screen pauses gestures, so the camera never runs behind a lock screen.
+        self.watch_login_session()
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         except GLib.Error:
             return
         def changed(_c, _sender, _path, iface, _signal, params, *_):
-            if params.unpack() == (True,):
-                self.screen_lock_sources.add(iface)
-                self.gesture_command('gesture-pause', 'Search gestures paused when the desktop locked.')
-                # Also pause desktop hand tracking and turn the Mac camera off. Resume stays manual.
-                tell_hand_daemon(b'camera-off\n', 'turn the Mac camera off')
-            elif params.unpack() == (False,):
-                self.screen_lock_sources.discard(iface)
+            if params.unpack() in ((True,), (False,)):
+                self.screen_locked(iface, params.unpack()[0])
         for iface, path in (('org.xfce.ScreenSaver', '/org/xfce/ScreenSaver'),
                             ('org.freedesktop.ScreenSaver', '/org/freedesktop/ScreenSaver')):
             bus.signal_subscribe(iface, iface, 'ActiveChanged', None, None, Gio.DBusSignalFlags.NONE, changed)
@@ -895,6 +899,51 @@ class Workspace(Gtk.Application):
             except GLib.Error:
                 # Only the screen locker used by this session will answer.
                 continue
+
+    def watch_login_session(self):
+        # light-locker (Debian's Xfce default) sends ActiveChanged when the screen blanks, but not for
+        # Lock: that switches to the login screen, which makes this login session inactive. The system
+        # login service (logind) reports it, and LockedHint for lockers that set that instead.
+        login, iface = 'org.freedesktop.login1', 'org.freedesktop.login1.Session'
+        props = 'org.freedesktop.DBus.Properties'
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self.system_bus = bus   # kept: without a reference the connection closes and no signal comes
+
+            def call(path, name, method, args, reply):
+                return bus.call_sync(login, path, name, method, args, GLib.VariantType.new(reply),
+                                     Gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()[0]
+            user = call('/org/freedesktop/login1', 'org.freedesktop.login1.Manager', 'GetUser',
+                        GLib.Variant('(u)', (os.getuid(),)), '(o)')
+            # Display: this user's desktop session, however Veynor was started.
+            session = call(user, props, 'Get', GLib.Variant('(ss)', ('org.freedesktop.login1.User', 'Display')), '(v)')[1]
+            state = {}
+
+            def update(values):
+                state.update({k: values[k] for k in ('Active', 'LockedHint') if k in values})
+                locked = state.get('Active') is False or state.get('LockedHint') is True
+                if locked != (login in self.screen_lock_sources):
+                    self.screen_locked(login, locked)
+
+            def changed(_c, _sender, _path, _iface, _signal, params, *_):
+                name, values, _gone = params.unpack()
+                if name == iface:
+                    update(values)
+            bus.signal_subscribe(login, props, 'PropertiesChanged', session, None, Gio.DBusSignalFlags.NONE, changed)
+            update(call(session, props, 'GetAll', GLib.Variant('(s)', (iface,)), '(a{sv})'))
+        except GLib.Error as error:
+            print(f'Veynor: could not watch the login session for locking: {error}', file=sys.stderr)
+
+    def screen_locked(self, source, locked):
+        if not locked:
+            self.screen_lock_sources.discard(source)   # resuming gestures stays manual
+            return
+        self.screen_lock_sources.add(source)
+        self.gesture_command('gesture-pause', 'Search gestures paused when the desktop locked.')
+        # Also pause desktop hand tracking and turn its camera off.
+        tell_hand_daemon(b'camera-off\n', 'turn the hand tracking camera off')
+        if self.hand_conn is None:
+            self.local_tracker_stop()   # vhand is not there to pass it on (it crashed): stop the webcam directly
 
     @staticmethod
     def on_policy(_view, decision, kind):

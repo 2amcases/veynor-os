@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Lock and window-closing tests for veynor-workspace, with a stand-in for GTK, WebKit and D-Bus.
+
+  python3 linux/desktop/workspace/test_workspace.py
+"""
+import gc
+import importlib.machinery
+import importlib.util
+import sys
+import types
+import unittest
+import weakref
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+LOGIN = 'org.freedesktop.login1'
+SESSION = LOGIN + '.Session'
+
+
+class Value:
+    def __init__(self, value):
+        self.value = value
+
+    def unpack(self):
+        return self.value
+
+
+class Bus:
+    """The system bus. Like the real one, signals stop when nobody holds the connection."""
+    session = {'Active': True, 'LockedHint': False}
+    live = None
+
+    def __init__(self):
+        self.handlers = []
+
+    def call_sync(self, _name, _path, _iface, method, _args, *_):
+        return Value({'GetUser': ('/user',), 'Get': (('8', '/session/8'),),
+                      'GetAll': (dict(self.session),)}[method])
+
+    def signal_subscribe(self, _sender, _iface, _signal, path, _arg, _flags, callback):
+        self.handlers.append((path, callback))
+
+
+def send(values, iface=SESSION):
+    bus = Bus.live and Bus.live()
+    for path, callback in (bus.handlers if bus else []):
+        callback(None, LOGIN, path, '', 'PropertiesChanged', Value((iface, values, [])))
+
+
+def bus_get_sync(kind, _cancel):
+    if kind != 'system':
+        raise GLibError('no session bus in this test')
+    bus = Bus()
+    Bus.live = weakref.ref(bus)
+    return bus
+
+
+class GLibError(Exception):
+    pass
+
+
+class Object:
+    """A GTK or WebKit object: keeps its handlers (and what they hold) until they are disconnected."""
+    def __init__(self, *_, **kw):
+        self.handlers, self.kw, self.child = {}, kw, None
+
+    def connect(self, name, callback):
+        self.handlers[len(self.handlers) + 1] = (name, callback)
+        return len(self.handlers)
+
+    def disconnect(self, number):
+        del self.handlers[number]
+
+    def add(self, child):
+        self.child = child
+
+    def destroy(self):
+        # GTK drops the handlers of destroyed widgets itself, but not those of other objects.
+        handlers, self.handlers, child, self.child = self.handlers, {}, self.child, None
+        for name, callback in handlers.values():
+            if name == 'destroy':
+                callback(self)
+        child.handlers = {}
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        return lambda *_, **__: mock.MagicMock()
+
+
+def load():
+    glib = types.SimpleNamespace(Error=GLibError, Variant=lambda _t, v: v, VariantType=mock.MagicMock())
+    gio = mock.MagicMock()
+    gio.bus_get_sync, gio.BusType.SYSTEM, gio.BusType.SESSION = bus_get_sync, 'system', 'session'
+    gtk = mock.MagicMock()
+    gtk.Application, gtk.ApplicationWindow = type('Application', (), {'__init__': lambda self, **_: None}), Object
+    webkit = mock.MagicMock()
+    webkit.WebView, webkit.UserContentManager = Object, Object
+    repo = types.SimpleNamespace(Gdk=mock.MagicMock(), Gio=gio, Gtk=gtk, GLib=glib, WebKit2=webkit)
+    gi = types.SimpleNamespace(require_version=lambda *_: None, repository=repo)
+    path = str(Path(__file__).with_name('veynor-workspace'))
+    with mock.patch.dict(sys.modules, {'gi': gi, 'gi.repository': repo}), mock.patch.object(sys, 'argv', ['x']):
+        loader = importlib.machinery.SourceFileLoader('workspace', path)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader('workspace', loader))
+        loader.exec_module(module)
+    return module
+
+
+class LockTest(unittest.TestCase):
+    def setUp(self):
+        Bus.session = {'Active': True, 'LockedHint': False}
+        self.module = load()
+        self.sent = []
+        self.module.tell_hand_daemon = lambda command, _what: self.sent.append(command)
+        self.app = self.module.Workspace()
+        self.app.gesture_changed = lambda: None
+        self.app.gesture_mode = 'on'
+        self.app.hand_conn = object()
+        self.app.watch_screen_lock()
+        gc.collect()
+
+    def test_lock_turns_the_camera_off_and_pauses_gestures(self):
+        self.assertEqual(self.sent, [])
+        send({'Active': False})
+        self.assertEqual(self.sent, [b'camera-off\n'])
+        self.assertEqual(self.app.gesture_mode, 'paused')
+
+    def test_unlock_never_turns_anything_back_on(self):
+        send({'Active': False})
+        send({'Active': True})
+        self.assertEqual(self.app.gesture_mode, 'paused')
+        self.assertEqual(self.sent, [b'camera-off\n'])
+        self.assertFalse(self.app.screen_lock_sources)
+
+    def test_every_lock_counts(self):
+        for active in (False, True, False):
+            send({'Active': active})
+        self.assertEqual(len(self.sent), 2)
+
+    def test_lockers_that_only_set_the_hint(self):
+        send({'LockedHint': True})
+        self.assertEqual(self.sent, [b'camera-off\n'])
+
+    def test_other_changes_are_ignored(self):
+        send({'IdleHint': True})
+        send({'Active': False}, iface=LOGIN + '.User')
+        self.assertEqual(self.sent, [])
+
+    def test_already_locked_at_start(self):
+        Bus.session = {'Active': False, 'LockedHint': False}
+        app = self.module.Workspace()
+        app.gesture_changed = lambda: None
+        app.watch_screen_lock()
+        self.assertTrue(app.screen_lock_sources)
+
+    def test_webcam_stops_even_if_the_tracking_service_is_gone(self):
+        tracker = self.app.local_tracker = mock.MagicMock()
+        self.app.hand_conn = None
+        send({'Active': False})
+        tracker.send_signal.assert_called_once_with(15)
+
+
+class CloseTest(unittest.TestCase):
+    def test_a_closed_window_lets_go_of_its_page(self):
+        app = load().Workspace()
+        app.context, app.device_key, app.native = object(), 'key', []
+        app.open_tool('maps')
+        window = app.windows['maps']
+        page = weakref.ref(window.child)
+        gc.collect()
+        gc.disable()   # GObject reference cycles are not found by Python's collector
+        try:
+            window.destroy()
+            self.assertNotIn('maps', app.windows)
+            self.assertFalse(page() and any(n.endswith('veynorDesktop') for n, _ in
+                                            page().kw['user_content_manager'].handlers.values()))
+        finally:
+            gc.enable()
+
+
+if __name__ == '__main__':
+    unittest.main()

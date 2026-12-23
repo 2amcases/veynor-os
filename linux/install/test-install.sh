@@ -171,6 +171,9 @@ check "first login restarts the panel exactly once" [ "$(grep -c -- -r "$T/resta
 check "first login is marked done" [ -s "$LIN/first-login-done" ]
 for f in install-launchers.py rollback-launchers.py; do check "$f leaves the restart to first login and uninstall" grep -q VEYNOR_PANEL_RESTART "$W/$f"; done
 
+echo "── windows and locking"
+check "Lock turns the camera off, and closed apps let go of their memory" "$REALPY" "$ROOT/linux/desktop/workspace/test_workspace.py"
+
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"
 fake systemctl 'case "$*" in *getty*) echo masked;; *) echo enabled;; esac'
