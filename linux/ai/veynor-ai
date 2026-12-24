@@ -19,7 +19,15 @@ yes_no() { if "$@"; then echo true; else echo false; fi; }
 installed() { [ -x "$D/bin/llama-server" ]; }
 has_model() { [ -f "$D/model.gguf" ]; }
 running() { systemctl --user is-active --quiet "$UNIT" 2>/dev/null; }
-ready() { curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; }
+answers() { curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; }
+
+# The key and your goals go to this port, so make sure our own runner holds it and not another user's program.
+ours() {
+  local pid; pid=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)
+  [ "${pid:-0}" -gt 0 ] 2>/dev/null && ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -qF "127.0.0.1:$PORT " &&
+    ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -qF "pid=$pid,"
+}
+ready() { answers && ours; }
 
 # The runner has faster code for newer processors and picks one itself. Some virtual machines promise
 # AVX-512 but crash on it ("illegal instruction"), so try it once and set that code aside if it does.

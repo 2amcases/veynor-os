@@ -254,6 +254,34 @@ class EngineTest(unittest.TestCase):
         page.get_uri = lambda: self.module.URL
         self.app.on_message(tool, page, text)
 
+    def test_the_wifi_password_never_shows_in_the_command(self):
+        ran = []
+        with mock.patch.object(self.module, 'run_cmd', side_effect=lambda args, *_: ran.append(args) or (0, '', '')), \
+                mock.patch.object(self.module, 'wifi_join', return_value=(True, 'Connected to Home.')) as join:
+            ok, _ = self.module.run_host_action({'do': 'wifi-connect', 'ssid': 'Home', 'password': 'correct horse'})
+            self.module.run_host_action({'do': 'wifi-connect', 'ssid': 'Cafe'})
+        self.assertTrue(ok)
+        join.assert_called_once_with('Home', 'correct horse')
+        self.assertEqual(ran, [['nmcli', 'device', 'wifi', 'connect', 'Cafe']])
+
+    def test_only_a_device_that_paired_is_trusted(self):
+        for said, trusted in (('Pairing successful', True), ('org.bluez.Error.AlreadyExists', True), ('Failed to pair', False)):
+            ran = []
+            with mock.patch.object(self.module, 'run_cmd', side_effect=lambda args, *_: ran.append(args) or (0, said, '')):
+                ok, _ = self.module.run_host_action({'do': 'bt-pair', 'mac': 'AA:BB:CC:DD:EE:FF'})
+            self.assertEqual(ok, trusted)
+            self.assertEqual(['bluetoothctl', 'trust', 'AA:BB:CC:DD:EE:FF'] in ran, trusted)
+
+    def test_admin_only_runs_a_file_nobody_else_can_change(self):
+        safe = self.module.only_admin_can_change
+        with tempfile.TemporaryDirectory() as folder:
+            mine = Path(folder) / 'veynor-password-policy'
+            mine.write_text('#!/bin/sh\n')
+            self.assertFalse(safe(mine))
+        self.assertFalse(safe(Path('/usr/local/lib/veynor/not-there')))
+        self.assertTrue(safe(Path('/bin/ls')) or Path('/bin').is_symlink())
+        self.assertFalse(str(self.module.Workspace.PASSWORD_POLICY).startswith(str(Path.home())))
+
     def test_only_the_top_page_can_give_commands(self):
         # An App Shop app runs in a locked frame, and WebKit lets frames use the same channel.
         def said(value, text=True):

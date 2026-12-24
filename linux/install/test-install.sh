@@ -194,12 +194,21 @@ check "a file that is not the real model is refused and deleted" [ $r -ne 0 -a !
 check "processor code that crashes is set aside, the rest stays" [ ! -e "$AI/bin/libggml-cpu-icelake.so" -a -e "$AI/unused/libggml-cpu-icelake.so" -a -e "$AI/bin/libggml-cpu-haswell.so" ]
 touch "$AI/model.gguf"
 check "status after setup says ready and off" says '"installed": true, "model": true, "running": false'
+aifake curl 'exit 0'; aifake systemctl 'case "$*" in *MainPID*) echo 4242;; *) exit 0;; esac'; echo key > "$AI/key"
+aifake systemd-run 'exit 0'; aifake seq 'echo 1'
+aifake ss 'echo "LISTEN 0 512 127.0.0.1:47654 0.0.0.0:* users:((\"llama-server\",pid=4242,fd=3))"'
+check "our own AI runner on the port is used" ai start
+aifake ss 'echo "LISTEN 0 512 127.0.0.1:47654 0.0.0.0:*"'
+ai start; r=$?; check "another user's program on the AI port never gets the key" [ $r -ne 0 ]
+aifake curl 'exit 1'; aifake systemctl 'exit 1'
 touch "$H/keep.txt"; ai remove >/dev/null
 check "remove deletes only the AI folder" [ ! -e "$AI" -a -e "$H/keep.txt" ]
 check "the AI needs a key, listens on this computer only, stays offline and has a 2 GB limit" bash -c 'grep -q -- "--host 127.0.0.1" "$1" && grep -q -- "--api-key-file" "$1" && grep -q -- "--offline" "$1" && grep -q "MemoryMax=2G" "$1" && ! grep -q "0\.0\.0\.0" "$1"' _ "$AIB"
 for f in veynor-ai veynor-alerts; do check "$f is in the download and gets installed" bash -c 'grep -q "linux/ai/$1" "$2/build-release.sh" && grep -q "$1" "$2/veynor-install.sh"' _ "$f" "$HERE"; done
 
 check "with no other desktop, the login screen starts Xfce (only then)" bash -c 'grep -A3 "^if \[ -z \"\$OTHER\" \]" "$1" | grep -q "user-session=xfce"' _ "$HERE/veynor-install.sh"
+
+check "the file Settings runs as admin is installed for root only, and the old copy goes" bash -c 'grep -q "sudo install -o root -g root -m 755 .*veynor-password-policy\" /usr/local/lib/veynor/" "$1" && grep -q "rm -f \"\$LIN/veynor-password-policy\"" "$1"' _ "$HERE/veynor-install.sh"
 
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"

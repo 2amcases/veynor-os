@@ -48,6 +48,7 @@ case "${1:-}" in
       sudo apparmor_parser -R /etc/apparmor.d/veynor-workspace 2>/dev/null || true
       sudo rm -f /etc/apparmor.d/veynor-workspace
     fi
+    sudo rm -f /usr/local/lib/veynor/veynor-password-policy
     # Background reminders, and the on-device AI (about 0.9 GB) if it was set up.
     [ -x "$LIN/veynor-alerts" ] && "$LIN/veynor-alerts" clear || true
     rm -f "$CFG/autostart/veynor-alerts.desktop"
@@ -197,9 +198,13 @@ exec /usr/local/lib/veynor/veynor-workspace "$@"'
   chmod 755 "$HOME/.local/bin/veynor-workspace"
   printf '%s\n' "$WRAP" > "$REL/veynor-workspace"   # install-launchers.py copies this one
 fi
-for f in veynor-dock veynor-fullscreen veynor-password-policy veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
+for f in veynor-dock veynor-fullscreen veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
   install -m 755 "$FILES/$f" "$LIN/$f"
 done
+# Settings runs this one as admin, so it lives where only an admin can change it (not in your home folder).
+sudo install -d -o root -g root -m 755 /usr/local/lib/veynor
+sudo install -o root -g root -m 755 "$FILES/veynor-password-policy" /usr/local/lib/veynor/veynor-password-policy
+rm -f "$LIN/veynor-password-policy"
 ln -sfn "$LIN/veynor-selftest" "$HOME/.local/bin/veynor-selftest"
 ln -sfn "$LIN/veynor-make-default" "$HOME/.local/bin/veynor-make-default"
 # The way back, short enough to type on a text console (Ctrl+Alt+F3) if the screen ever breaks.
