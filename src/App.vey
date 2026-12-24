@@ -47,7 +47,8 @@ void checkShopStatus()
 startDriverChecks()
 startHomeCloud()
 startEcosystem()
-startSoftwareUpdates()
+# On Linux the installer updates Veynor. The web updater there only caches local files, which is not an update.
+if not hasLinuxDesktop { startSoftwareUpdates() }
 startReleaseChecks()
 const SmartSearch = lazy(() => import('./shell/SmartSearch'))
 export default fn App() {

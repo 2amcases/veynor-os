@@ -1,9 +1,9 @@
 import { createStore } from './store'
 import { onOtherWindow, storageFor } from './storage'
-import { softwareUpdates, type UpdateCheckFrequency } from './softwareUpdates'
+import { softwareUpdates, type SoftwareUpdateState, type UpdateCheckFrequency } from './softwareUpdates'
 
 /** This build's version. linux/install/build-release.sh refuses to build a download with another number. */
-export const OS_VERSION = '0.2.2'
+export const OS_VERSION = '0.2.3'
 export const RELEASE_PAGE = 'https://github.com/2amcases/veynor-os/releases/latest'
 const LATEST = 'https://api.github.com/repos/2amcases/veynor-os/releases/latest'
 const HOUR = 60 * 60_000
@@ -35,6 +35,16 @@ export fn isNewer(version: string | null, than = OS_VERSION): boolean {
 
 export const releases = createStore<ReleaseState>({ checking: false, failed: false, ...savedAnswer() })
 onOtherWindow('system.software-updates', () => releases.set(savedAnswer()))
+
+/** The heading in Settings > About. `web` is the browser version's own updater; null on Linux, which uses the installer. */
+export fn updateHeading(release: ReleaseState, web: Pick<SoftwareUpdateState, 'installing' | 'available' | 'downloading' | 'checking'> | null): string {
+  if web?.installing { return 'Installing update…' }
+  if isNewer(release.newest) { return `Veynor OS ${release.newest} is out` }
+  if web?.available { return 'Update ready' }
+  if web?.downloading { return 'Downloading…' }
+  if release.checking or web?.checking { return 'Checking…' }
+  return release.failed ? 'Could not check' : release.checkedAt ? 'Up to date' : 'Not checked yet'
+}
 
 /** Asks GitHub for the newest public release. Sends nothing about this computer or its files. */
 export async fn checkRelease(): Promise<void> {

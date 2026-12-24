@@ -18,7 +18,7 @@ import { cancelPremium, FREE_CORE_PROMISE, PREMIUM_BENEFITS, premiumConfig, prem
 import { isNightChatEndpoint } from '../kernel/nightBackend'
 import { musicReactive, startMusicReactive, stopMusicReactive } from '../kernel/musicReactive'
 import { musicVisual, setMusicVisual } from '../kernel/musicVisual'
-import { checkRelease, isNewer, OS_VERSION, RELEASE_PAGE, releases } from '../kernel/releaseCheck'
+import { checkRelease, isNewer, OS_VERSION, RELEASE_PAGE, releases, updateHeading } from '../kernel/releaseCheck'
 import { checkSoftwareUpdate, installSoftwareUpdate, setSoftwareAutoCheck, setSoftwareCheckFrequency, softwareUpdates, type UpdateCheckFrequency } from '../kernel/softwareUpdates'
 import { Section } from './ui'
 import { devLink, setDeveloperMode, statusText } from '../kernel/devLink'
@@ -98,18 +98,18 @@ export fn SoftwareUpdatesSection() {
     if state.autoCheck { check() }
   }, [])
   const newer = isNewer(release.newest)
-  const checking = release.checking or state.checking
-  const status = state.installing ? 'Installing update…' : newer ? `Veynor OS ${release.newest} is out` : state.available ? 'Update ready' : state.downloading ? 'Downloading…' : checking ? 'Checking…' : release.failed ? 'Could not check' : release.checkedAt ? 'Up to date' : 'Not checked yet'
+  const checking = release.checking or (not hasLinuxDesktop and state.checking)
+  const status = updateHeading(release, hasLinuxDesktop ? null : state)
   const line = newer ? `You have ${OS_VERSION}.` : release.failed ? 'GitHub did not answer. Try again when you are online.' : release.checkedAt ? `You have ${OS_VERSION}, the newest version on GitHub.` : `You have ${OS_VERSION}.`
   return <Section label="Software update">
     <div className="row between"><strong role="status">{status}</strong><button className="btn ghost compact" disabled={checking or state.installing} onClick={check}>{checking ? 'Checking…' : 'Check for updates'}</button></div>
     <p className="muted small">{line}</p>
-    {newer and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Get Veynor OS {release.newest}</strong><small>Close your Veynor windows, download it, unpack it and run veynor-install.sh. Your notes and settings stay. {hasLinuxDesktop and `If no browser opens, go to ${RELEASE_PAGE.replace('https://', '')}`}</small></span>{hasLinuxDesktop
+    {newer and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Get Veynor OS {release.newest}</strong><small>Close your Veynor windows, download it, unpack it and run veynor-install.sh, then log out and back in. Your notes and settings stay. {hasLinuxDesktop and `If no browser opens, go to ${RELEASE_PAGE.replace('https://', '')}`}</small></span>{hasLinuxDesktop
       ? <button className="btn" onClick={() => postDesktop('get-update')}>Open download page</button>
       : <a className="btn" href={RELEASE_PAGE} target="_blank" rel="noreferrer">Open download page</a>}</div>}
     {not hasLinuxDesktop and (state.available or state.downloading or state.installing) and <p className="muted small">{state.message}</p>}
     {release.checkedAt and <p className="muted small">Last checked {new Date(release.checkedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.</p>}
-    {state.available and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Veynor OS update</strong><small>Downloaded and ready. Save your work before installing; Veynor will restart.</small></span><button className="btn" disabled={state.installing} onClick={() => installSoftwareUpdate()}>Install and restart</button></div>}
+    {not hasLinuxDesktop and state.available and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Veynor OS update</strong><small>Downloaded and ready. Save your work before installing; Veynor will restart.</small></span><button className="btn" disabled={state.installing} onClick={() => installSoftwareUpdate()}>Install and restart</button></div>}
     <div className="toggle-row"><span>Check automatically<span className="muted">Asks GitHub for the newest version number. Nothing about you or your files is sent, but GitHub sees your internet address, like any website. Nothing installs by itself.</span></span><Switch on={state.autoCheck} label="Check for Veynor OS updates automatically" onChange={setSoftwareAutoCheck} /></div>
     <div className="row between"><span>Check frequency</span><select className="field update-frequency" aria-label="Automatic update check frequency" value={state.checkFrequency} disabled={not state.autoCheck} onChange={e => setSoftwareCheckFrequency(e.target.value as UpdateCheckFrequency)}><option value="6h">Every 6 hours</option><option value="12h">Every 12 hours</option><option value="daily">Daily</option></select></div>
     <p className="muted small">This is for Veynor OS only. Your computer or device updates its own system software.</p>

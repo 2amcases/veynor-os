@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { checkRelease, isNewer, OS_VERSION, RELEASE_PAGE, releaseCheckDue, releases, versionFrom } from '../src/kernel/releaseCheck'
+import { checkRelease, isNewer, OS_VERSION, RELEASE_PAGE, releaseCheckDue, releases, updateHeading, versionFrom } from '../src/kernel/releaseCheck'
 import { setSoftwareAutoCheck } from '../src/kernel/softwareUpdates'
 
 test('only a real version number counts as a release', () => {
@@ -60,4 +60,18 @@ test('the desktop opens the same fixed page as Settings', () => {
 test('a computer that says it is offline is still asked (Linux without NetworkManager)', () => {
   const kernel = readFileSync('src/kernel/releaseCheck.vey', 'utf8').replace(/#.*$/gm, '')
   assert.doesNotMatch(kernel, /onLine/)
+})
+
+test('the web updater shows in a browser and never in the Linux heading', () => {
+  const fine = { checking: false, failed: false, newest: OS_VERSION, checkedAt: 1 }
+  const quiet = { installing: false, available: false, downloading: false, checking: false }
+  assert.equal(updateHeading(fine, null), 'Up to date')
+  assert.equal(updateHeading(fine, quiet), 'Up to date')
+  assert.equal(updateHeading(fine, { ...quiet, downloading: true }), 'Downloading…')
+  assert.equal(updateHeading(fine, { ...quiet, available: true }), 'Update ready')
+  assert.equal(updateHeading({ ...fine, newest: '99.0.0' }, null), 'Veynor OS 99.0.0 is out')
+  assert.equal(updateHeading({ ...fine, checking: true }, null), 'Checking…')
+  assert.equal(updateHeading({ ...fine, failed: true }, null), 'Could not check')
+  const settings = readFileSync('src/apps/SettingsExtras.vey', 'utf8')
+  assert.ok(settings.includes('updateHeading(release, hasLinuxDesktop ? null : state)'))
 })
