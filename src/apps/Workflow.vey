@@ -1,0 +1,103 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { hasPermission, requestPermission } from '../kernel/system'
+import { describeAction, routines } from '../kernel/automation'
+import { makePlan, PLANNER_MODEL, routineName, runPlan, type Plan, type StepResult } from '../kernel/workflow'
+import { AppPage, Section } from './ui'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
+import { workflowAiOn } from '../kernel/assistant'
+
+# Say a goal, check the steps, run them. One window, and nothing leaves this computer.
+const IDEAS = ['help me focus on homework for 2 hours', 'work out for 45 minutes with music', 'my battery is dying', 'open notes and start a 10 minute timer']
+export default fn Workflow({ appId, tabs, goal: first }: { appId: string; tabs: ReactNode; goal: string }) {
+  const [goal, setGoal] = useState(first)
+  const [plan, setPlan] = useState<Plan | null>(null)
+  const [off, setOff] = useState<number[]>([])
+  const [phase, setPhase] = useState<'idle' | 'planning' | 'running'>('idle')
+  const [results, setResults] = useState<StepResult[] | null>(null)
+  const [note, setNote] = useState('')
+  const abort = useRef<AbortController | null>(null)
+  const start = async (text: string) => {
+    if not text.trim() {
+      return
+    }
+    abort.current?.abort()
+    const controller = new AbortController()
+    abort.current = controller
+    setGoal(text)
+    setPlan(null)
+    setResults(null)
+    setOff([])
+    setNote('')
+    setPhase('planning')
+    try {
+      const made = await makePlan(text, controller.signal)
+      if not controller.signal.aborted {
+        setPlan(made)
+        setPhase('idle')
+      }
+    } catch {
+      if abort.current == controller {
+        setPhase('idle')
+      }
+    }
+  }
+  useEffect(() => {
+    if first {
+      void start(first)
+    }
+    return () => abort.current?.abort()
+  }, [])
+  const kept = plan ? plan.steps.filter((_, i) => not off.includes(i)) : []
+  const run = async () => {
+    if not hasPermission(appId, 'system.control') and not (await requestPermission(appId, 'system.control')) {
+      setNote('Veynor needs your permission to control the system before it can run steps.')
+      return
+    }
+    setPhase('running')
+    try {
+      setResults(await runPlan(kept))
+    } catch e {
+      setNote((e as Error).message)
+    }
+    setPhase('idle')
+  }
+  const save = () => {
+    const name = routineName(plan!.goal)
+    routines.add({ name, enabled: true, trigger: { type: 'manual' }, actions: kept })
+    setNote(`Saved as "${name}" in Routines.`)
+  }
+  return (<AppPage title="Assistant" actions={<span className="assistant-mode">on this computer</span>}>
+    {tabs}
+    <form className="workflow-goal" onSubmit={e => {
+      e.preventDefault()
+      void start(goal)
+    }}>
+      <input className="field" autoFocus maxLength={300} placeholder="What do you want to get done?" aria-label="Your goal" value={goal} onChange={e => setGoal(e.target.value)} />
+      {phase == 'planning' ? <button type="button" className="btn ghost" onClick={() => {
+        abort.current?.abort()
+        setPhase('idle')
+      }}>Stop</button> : <button className="btn" type="submit" disabled={not goal.trim() or phase == 'running'}>Plan</button>}
+    </form>
+    {not plan and phase == 'idle' and <div className="chips">{IDEAS.map(i => <button key={i} className="tag-chip" onClick={() => void start(i)}>{i}</button>)}</div>}
+    {phase == 'planning' and <p className="muted" role="status">Planning on this computer… The first plan takes the longest: up to a minute on a slow computer.</p>}
+    {plan and not results and <>
+      {!!plan.steps.length and <Section label="Check the steps">
+        <div className="list">{plan.steps.map((s, i) => <label className="list-row workflow-step" key={i}><input type="checkbox" checked={not off.includes(i)} disabled={phase == 'running'} onChange={() => setOff(off.includes(i) ? off.filter(x => x != i) : [...off, i])} /><span>{describeAction(s)}</span></label>)}</div>
+        <div className="row gap"><button className="btn" disabled={not kept.length or phase == 'running'} onClick={() => void run()}>{phase == 'running' ? 'Running…' : `Run ${kept.length} step${kept.length == 1 ? '' : 's'}`}</button><button className="btn ghost" disabled={not kept.length} onClick={save}>Save as routine</button></div>
+        <p className="muted small">{plan.usedModel ? 'A small AI on this computer suggested some of these, so check them. ' : ''}Nothing runs until you press Run.</p>
+      </Section>}
+      {plan.problem ? <p className="small" role="status">{plan.problem} I couldn't plan: “{plan.unclear.join('”, “')}”. {not hasLinuxDesktop and workflowAiOn() and <>To plan goals like that, install Ollama (ollama.com), then run <code>ollama pull {PLANNER_MODEL}</code> once (1.3 GB). </>}Clear instructions like “open notes and start a 10 minute timer” work without it.</p>
+        : !!plan.unclear.length and <p className="small" role="status">I don't have steps for: “{plan.unclear.join('”, “')}”. Try saying what to open, time, or remember.</p>}
+    </>}
+    {results and <Section label="Done">
+      <div className="list" role="status">{results.map((r, i) => <div className="list-row" key={i}>{r.ok ? '✓' : '✕'} {describeAction(r.step)}{r.ok ? '' : `: ${r.error}`}</div>)}</div>
+      <div className="row gap"><button className="btn ghost" onClick={save}>Save as routine</button><button className="btn ghost" onClick={() => {
+        setPlan(null)
+        setResults(null)
+        setGoal('')
+        setNote('')
+      }}>New goal</button></div>
+    </Section>}
+    {note and <p className="small" role="status">{note}</p>}
+  </AppPage>)
+}

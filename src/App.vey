@@ -28,11 +28,13 @@ import ReactiveWallpaper, { MusicGlow } from './shell/ReactiveWallpaper'
 import { startMusicVisual } from './kernel/musicVisual'
 import { BootSplash, useBootDone } from './shell/Logo2AM'
 import { startAutomation } from './kernel/automation'
+import './kernel/playback'
 import { startAntiSpy } from './kernel/antiSpy'
 import { startDriverChecks } from './kernel/drivers'
 import { startHomeCloud } from './kernel/homeCloud'
 import { startEcosystem } from './kernel/ecosystem'
 import { softwareUpdates, startSoftwareUpdates } from './kernel/softwareUpdates'
+import { startReleaseChecks } from './kernel/releaseCheck'
 import type { TuningProfile } from './kernel/system'
 registerApps(APPS)
 startAutomation()
@@ -46,6 +48,7 @@ startDriverChecks()
 startHomeCloud()
 startEcosystem()
 startSoftwareUpdates()
+startReleaseChecks()
 const SmartSearch = lazy(() => import('./shell/SmartSearch'))
 export default fn App() {
   const [ready, setReady] = useState(false)

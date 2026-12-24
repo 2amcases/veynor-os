@@ -174,6 +174,33 @@ for f in install-launchers.py rollback-launchers.py; do check "$f leaves the res
 echo "── windows and locking"
 check "Lock turns the camera off, and closed apps let go of their memory" "$REALPY" "$ROOT/linux/desktop/workspace/test_workspace.py"
 
+echo "── workflow AI and background reminders"
+check "background reminders: due, Focus, privacy" "$REALPY" "$ROOT/linux/ai/test_alerts.py"
+AIB="$ROOT/linux/ai/veynor-ai"; H="$T/homeai"; AI="$H/.local/share/veynor-ai"; mkdir -p "$H" "$T/aibin"
+ai() { HOME="$H" PATH="$T/aibin:$PATH" bash "$AIB" "$@"; }
+aifake() { printf '#!/bin/bash\n%s\n' "$2" > "$T/aibin/$1"; chmod +x "$T/aibin/$1"; }
+aifake curl 'exit 1'; aifake systemctl 'exit 1'
+aifake df 'echo h; echo "x x 9 99999999 1% /"'
+command -v timeout >/dev/null || aifake timeout 'shift; exec "$@"'
+says() { [[ "$(ai status)" == *"$1"* ]]; }
+check "status before setup says not installed" says '"installed": false, "model": false, "running": false'
+echo "not the real file" > "$T/fake.tgz"
+VEYNOR_AI_RUNNER="$T/fake.tgz" ai setup >/dev/null 2>&1; r=$?
+check "a file that is not the real AI runner is refused and deleted" [ $r -ne 0 -a ! -e "$AI/runner.tar.gz.part" -a ! -e "$AI/bin" ]
+mkdir -p "$AI/bin"; touch "$AI/bin/libggml-cpu-icelake.so" "$AI/bin/libggml-cpu-haswell.so"
+printf '#!/bin/bash\n[ ! -e "$(dirname "$0")/libggml-cpu-icelake.so" ] || kill -ILL $$\n' > "$AI/bin/llama-server"; chmod +x "$AI/bin/llama-server"
+VEYNOR_AI_MODEL="$T/fake.tgz" ai setup >/dev/null 2>&1; r=$?
+check "a file that is not the real model is refused and deleted" [ $r -ne 0 -a ! -e "$AI/model.gguf.part" -a ! -e "$AI/model.gguf" ]
+check "processor code that crashes is set aside, the rest stays" [ ! -e "$AI/bin/libggml-cpu-icelake.so" -a -e "$AI/unused/libggml-cpu-icelake.so" -a -e "$AI/bin/libggml-cpu-haswell.so" ]
+touch "$AI/model.gguf"
+check "status after setup says ready and off" says '"installed": true, "model": true, "running": false'
+touch "$H/keep.txt"; ai remove >/dev/null
+check "remove deletes only the AI folder" [ ! -e "$AI" -a -e "$H/keep.txt" ]
+check "the AI needs a key, listens on this computer only, stays offline and has a 2 GB limit" bash -c 'grep -q -- "--host 127.0.0.1" "$1" && grep -q -- "--api-key-file" "$1" && grep -q -- "--offline" "$1" && grep -q "MemoryMax=2G" "$1" && ! grep -q "0\.0\.0\.0" "$1"' _ "$AIB"
+for f in veynor-ai veynor-alerts; do check "$f is in the download and gets installed" bash -c 'grep -q "linux/ai/$1" "$2/build-release.sh" && grep -q "$1" "$2/veynor-install.sh"' _ "$f" "$HERE"; done
+
+check "with no other desktop, the login screen starts Xfce (only then)" bash -c 'grep -A3 "^if \[ -z \"\$OTHER\" \]" "$1" | grep -q "user-session=xfce"' _ "$HERE/veynor-install.sh"
+
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"
 fake systemctl 'case "$*" in *getty*) echo masked;; *) echo enabled;; esac'

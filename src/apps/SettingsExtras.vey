@@ -9,6 +9,7 @@ import { PROFILE_NAMES } from '../kernel/automation'
 import { useFormFactor } from '../kernel/platform'
 import { flashEinkScreen } from '../kernel/eink'
 import { assistantConfig, assistantSettings, DEFAULT_ENDPOINT } from '../kernel/assistant'
+import { hasLinuxDesktop, postDesktop } from '../shell/LinuxWorkspace'
 import { LOCAL_MODELS, localModelInfo, localStatus, stopLocalModel } from '../kernel/localLlm'
 import { requestPermission } from '../kernel/system'
 import { StatusNotice } from './ui'
@@ -17,6 +18,7 @@ import { cancelPremium, FREE_CORE_PROMISE, PREMIUM_BENEFITS, premiumConfig, prem
 import { isNightChatEndpoint } from '../kernel/nightBackend'
 import { musicReactive, startMusicReactive, stopMusicReactive } from '../kernel/musicReactive'
 import { musicVisual, setMusicVisual } from '../kernel/musicVisual'
+import { checkRelease, isNewer, OS_VERSION, RELEASE_PAGE, releases } from '../kernel/releaseCheck'
 import { checkSoftwareUpdate, installSoftwareUpdate, setSoftwareAutoCheck, setSoftwareCheckFrequency, softwareUpdates, type UpdateCheckFrequency } from '../kernel/softwareUpdates'
 import { Section } from './ui'
 import { devLink, setDeveloperMode, statusText } from '../kernel/devLink'
@@ -86,18 +88,31 @@ export fn MusicReactiveSection() {
 
 export fn SoftwareUpdatesSection() {
   const state = softwareUpdates.use(s => s)
+  const release = releases.use(s => s)
+  # The Linux desktop is updated with the installer from GitHub, so only the release check applies there.
+  const check = () => {
+    void checkRelease()
+    if not hasLinuxDesktop and navigator.onLine { void checkSoftwareUpdate() }
+  }
   useEffect(() => {
-    if not state.lastChecked and not state.checking { void checkSoftwareUpdate() }
+    if state.autoCheck { check() }
   }, [])
-  const status = state.installing ? 'Installing update…' : state.available ? 'Update ready' : state.downloading ? 'Downloading…' : state.checking ? 'Checking…' : state.lastChecked ? 'Up to date' : 'Not checked yet'
+  const newer = isNewer(release.newest)
+  const checking = release.checking or state.checking
+  const status = state.installing ? 'Installing update…' : newer ? `Veynor OS ${release.newest} is out` : state.available ? 'Update ready' : state.downloading ? 'Downloading…' : checking ? 'Checking…' : release.failed ? 'Could not check' : release.checkedAt ? 'Up to date' : 'Not checked yet'
+  const line = newer ? `You have ${OS_VERSION}.` : release.failed ? 'GitHub did not answer. Try again when you are online.' : release.checkedAt ? `You have ${OS_VERSION}, the newest version on GitHub.` : `You have ${OS_VERSION}.`
   return <Section label="Software update">
-    <div className="row between"><strong>{status}</strong><button className="btn ghost compact" disabled={state.checking or state.installing or not navigator.onLine} onClick={() => void checkSoftwareUpdate()}>{state.checking ? 'Checking…' : 'Check for updates'}</button></div>
-    <p className="muted small">{state.message}</p>
-    {state.lastChecked and <p className="muted small">Last checked {new Date(state.lastChecked).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.</p>}
+    <div className="row between"><strong role="status">{status}</strong><button className="btn ghost compact" disabled={checking or state.installing} onClick={check}>{checking ? 'Checking…' : 'Check for updates'}</button></div>
+    <p className="muted small">{line}</p>
+    {newer and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Get Veynor OS {release.newest}</strong><small>Close your Veynor windows, download it, unpack it and run veynor-install.sh. Your notes and settings stay. {hasLinuxDesktop and `If no browser opens, go to ${RELEASE_PAGE.replace('https://', '')}`}</small></span>{hasLinuxDesktop
+      ? <button className="btn" onClick={() => postDesktop('get-update')}>Open download page</button>
+      : <a className="btn" href={RELEASE_PAGE} target="_blank" rel="noreferrer">Open download page</a>}</div>}
+    {not hasLinuxDesktop and (state.available or state.downloading or state.installing) and <p className="muted small">{state.message}</p>}
+    {release.checkedAt and <p className="muted small">Last checked {new Date(release.checkedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.</p>}
     {state.available and <div className="update-ready-card"><span className="update-ready-mark">↓</span><span><strong>Veynor OS update</strong><small>Downloaded and ready. Save your work before installing; Veynor will restart.</small></span><button className="btn" disabled={state.installing} onClick={() => installSoftwareUpdate()}>Install and restart</button></div>}
-    <div className="toggle-row"><span>Check automatically<span className="muted">Check every 6 hours, every 12 hours, or daily. Updates wait for your approval.</span></span><Switch on={state.autoCheck} label="Check for Veynor OS updates automatically" onChange={setSoftwareAutoCheck} /></div>
+    <div className="toggle-row"><span>Check automatically<span className="muted">Asks GitHub for the newest version number. Nothing about you or your files is sent, but GitHub sees your internet address, like any website. Nothing installs by itself.</span></span><Switch on={state.autoCheck} label="Check for Veynor OS updates automatically" onChange={setSoftwareAutoCheck} /></div>
     <div className="row between"><span>Check frequency</span><select className="field update-frequency" aria-label="Automatic update check frequency" value={state.checkFrequency} disabled={not state.autoCheck} onChange={e => setSoftwareCheckFrequency(e.target.value as UpdateCheckFrequency)}><option value="6h">Every 6 hours</option><option value="12h">Every 12 hours</option><option value="daily">Daily</option></select></div>
-    <p className="muted small">This updates Veynor’s web OS. Your browser or device still manages firmware and Android system updates.</p>
+    <p className="muted small">This is for Veynor OS only. Your computer or device updates its own system software.</p>
   </Section>
 }
 
@@ -457,6 +472,41 @@ export fn EcosystemSection() {
 }
 
 # ── #76 Assistant ───────────────────────────────────────────────────────────
+interface AiState { available: boolean; installed: boolean; model: boolean; running: boolean; megabytes: number }
+# The small planner behind Assistant → Workflows. On the Linux desktop Veynor can set it up and remove it.
+fn WorkflowAi() {
+  const on = assistantConfig.use(c => c.workflow)
+  const [ai, setAi] = useState<AiState | null>(null)
+  const [sure, setSure] = useState(false)
+  useEffect(() => {
+    if not hasLinuxDesktop {
+      return
+    }
+    const heard = (e: Event) => setAi((e as CustomEvent<AiState>).detail)
+    window.addEventListener('veynor-ai', heard)
+    postDesktop('ai-status')
+    const timer = setInterval(() => postDesktop('ai-status'), 15_000)
+    return () => {
+      window.removeEventListener('veynor-ai', heard)
+      clearInterval(timer)
+    }
+  }, [])
+  const ready = !!ai?.installed and !!ai.model
+  return <>
+    <div className="toggle-row">
+      <span>Workflow AI<span className="muted">Plans goals that Veynor's own rules can't read. It runs on this computer, uses about 1 GB of memory while it thinks, then none.</span></span>
+      <Switch on={on} label="Workflow AI" onChange={v => assistantSettings.set({ workflow: v })} />
+    </div>
+    {hasLinuxDesktop and on and ai?.available and <div className="vpn-form">
+      <p className="muted small" role="status">{ready ? `Ready${ai.megabytes ? ` · ${(ai.megabytes / 1024).toFixed(1)} GB on disk` : ''}${ai.running ? ' · running' : ' · off until you ask for a plan'}.` : 'Not set up yet. Setup is a free 0.8 GB download, once.'}</p>
+      {not ready and <button className="btn" onClick={() => postDesktop('ai-setup')}>Set up workflow AI</button>}
+      {ready and ai.megabytes > 0 and (sure ? <div className="row gap-sm"><button className="btn danger" onClick={() => {
+        setSure(false)
+        postDesktop('ai-remove')
+      }}>Delete it</button><button className="btn ghost" onClick={() => setSure(false)}>Keep it</button></div> : <button className="btn ghost" onClick={() => setSure(true)}>Delete the AI and its model</button>)}
+    </div>}
+  </>
+}
 export fn AssistantSection() {
   const config = assistantConfig.use(c => c)
   const model = localStatus.use(s => s)
@@ -474,6 +524,7 @@ export fn AssistantSection() {
   }
   return (<Section label="Assistant">
     <p className="muted small">{isNightChatEndpoint(config.endpoint) ? 'Uses the existing Night Inc AI service. Local commands stay on this device; online answers use the backend’s existing AI limits.' : 'Using a custom assistant server.'}</p>
+    <WorkflowAi />
     <div className="toggle-row">
       <span>AI on this device<span className="muted">Free and private: a small model runs here, with no internet after the first download. It is a small model, so it keeps answers short and can be wrong. Local commands still come first.</span></span>
       <Switch on={config.local} label="AI on this device" onChange={on => {

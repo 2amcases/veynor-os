@@ -6,17 +6,17 @@ export const SETTINGS_CATEGORIES = [
   { id: 'storage', name: 'Storage', icon: 'files', detail: 'Space & cleanup' },
   { id: 'connected', name: 'Connected services', icon: 'browser', detail: 'Bluetooth, assistant & sync' },
   { id: 'membership', name: 'Veynor Plus', icon: 'star', detail: 'Membership & billing' },
-  { id: 'about', name: 'About', icon: 'settings', detail: 'Device information' },
+  { id: 'about', name: 'About', icon: 'settings', detail: 'Version, updates & device' },
 ] as const
 export type SettingsCategory = typeof SETTINGS_CATEGORIES[number]['id']
 const GROUPS: Record<string, SettingsCategory> = {
   'Appearance': 'appearance', 'Accent color': 'appearance', 'App appearance': 'appearance', 'App icon style': 'appearance', 'Wallpaper': 'appearance', 'Music-reactive wallpaper': 'appearance', 'Music wallpaper': 'appearance', 'Home layout': 'appearance', 'Home folders': 'appearance',
   'App volume': 'apps', 'Startup apps': 'apps', 'Keyboard': 'apps',
   'Passcode': 'security', 'Emergency SOS': 'security', 'Auto-lock': 'security', 'Privacy · analytics': 'security', 'Privacy · app permissions': 'security',
-  'Performance': 'performance', 'Performance limits': 'performance', 'Bottleneck check': 'performance', 'Refresh rate': 'performance', 'E-ink display': 'performance', 'Software update': 'performance', 'Driver updates': 'performance',
+  'Performance': 'performance', 'Performance limits': 'performance', 'Bottleneck check': 'performance', 'Refresh rate': 'performance', 'E-ink display': 'performance', 'Driver updates': 'performance',
   'Storage': 'storage',
   'Bluetooth': 'connected', 'Wi-Fi & Bluetooth': 'connected', 'Assistant': 'connected', 'Home cloud sync': 'connected', 'Computer sync': 'connected', 'Ecosystem': 'connected',
   'Veynor Plus': 'membership', 'Membership & billing': 'membership',
-  'About this device': 'about',
+  'About this device': 'about', 'Software update': 'about',
 }
 export const settingsCategoryFor = (label: string): SettingsCategory => GROUPS[label] ?? 'appearance'

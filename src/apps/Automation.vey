@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { getRegisteredApps, type AppProps, type Perf, type TuningProfile, type WallpaperId } from '../kernel/system'
-import { automation, describeAction, describeTrigger, routines, runRoutine, TEMPLATES, type Action, type Routine, type Trigger } from '../kernel/automation'
+import { automation, describeAction, describeTrigger, hasText, needsText, routines, runRoutine, TEMPLATES, type Action, type Routine, type Trigger } from '../kernel/automation'
+import { WORKOUT_KINDS, type WorkoutKind } from '../kernel/fitness'
 import { WALLPAPERS } from '../shell/wallpapers'
 import { AppPage, Section } from './ui'
 import { Icon } from '../shell/icons'
+const TEXT_HINT: Record<string, string> = { remind: 'call mom tomorrow at 9', note: 'Note', task: 'finish math homework tomorrow at 4', finishTask: 'Name of the task', journal: 'Journal entry', web: 'Website or search', place: 'Place or address' }
 const DAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
 const blankAction = (type: Action['type']): Action => {
   switch type {
@@ -19,7 +21,20 @@ const blankAction = (type: Action['type']): Action => {
       return { type, id: 'midnight' }
     case 'timer':
       return { type, minutes: 25 }
+    case 'focus':
+      return { type, minutes: 60 }
+    case 'playback':
+      return { type, what: 'pause' }
+    case 'workout':
+      return { type, kind: 'Walk', minutes: 30 }
     case 'toast':
+    case 'remind':
+    case 'note':
+    case 'task':
+    case 'finishTask':
+    case 'journal':
+    case 'web':
+    case 'place':
     case 'speak':
       return { type, text: '' }
     default:
@@ -84,7 +99,7 @@ fn Editor({ routine, onDone }: { routine: Routine; onDone: () => void }) {
   const t = r.trigger
   const setTrigger = (trigger: Trigger) => setR({ ...r, trigger })
   const setAction = (i: number, a: Action) => setR({ ...r, actions: r.actions.map((x, j) => j == i ? a : x) })
-  const valid = r.name.trim() and r.actions.length and r.actions.every(a => (a.type != 'toast' and a.type != 'speak') or a.text.trim())
+  const valid = r.name.trim() and r.actions.length and not r.actions.some(needsText)
   const save = () => {
     if not valid {
       return
@@ -125,7 +140,10 @@ fn Editor({ routine, onDone }: { routine: Routine; onDone: () => void }) {
         {a.type == 'profile' and <select className="field" value={a.profile} onChange={e => setAction(i, { ...a, profile: e.target.value as TuningProfile })}><option value="battery">Battery saver</option><option value="balanced">Balanced</option><option value="performance">Performance</option></select>}
         {a.type == 'wallpaper' and <select className="field" value={a.id} onChange={e => setAction(i, { ...a, id: e.target.value as WallpaperId })}>{Object.keys(WALLPAPERS).map(w => <option key={w} value={w}>{w}</option>)}</select>}
         {a.type == 'timer' and <input className="field" type="number" min={1} max={600} value={a.minutes} onChange={e => setAction(i, { ...a, minutes: Math.max(1, Math.min(600, Number(e.target.value) or 1)) })} />}
-        {(a.type == 'toast' or a.type == 'speak') and <input className="field" placeholder="Message" maxLength={120} value={a.text} onChange={e => setAction(i, { ...a, text: e.target.value })} />}
+        {a.type == 'focus' and <label className="small">Minutes (0 = until turned off) <input className="field" type="number" min={0} max={1440} value={a.minutes} onChange={e => setAction(i, { ...a, minutes: Math.max(0, Math.min(1440, Number(e.target.value) or 0)) })} /></label>}
+        {a.type == 'playback' and <select className="field" value={a.what} onChange={e => setAction(i, { ...a, what: e.target.value as 'play' | 'pause' | 'next' })}><option value="play">Play</option><option value="pause">Pause</option><option value="next">Next song</option></select>}
+        {a.type == 'workout' and <div className="row gap-sm"><select className="field" value={a.kind} onChange={e => setAction(i, { ...a, kind: e.target.value as WorkoutKind })}>{WORKOUT_KINDS.map(k => <option key={k} value={k}>{k}</option>)}</select><input className="field" type="number" aria-label="Minutes" min={1} max={1440} value={a.minutes} onChange={e => setAction(i, { ...a, minutes: Math.max(1, Math.min(1440, Math.round(Number(e.target.value)) or 1)) })} /></div>}
+        {hasText(a) and <input className="field" placeholder={TEXT_HINT[a.type] ?? 'Message'} maxLength={120} value={a.text} onChange={e => setAction(i, { ...a, text: e.target.value })} />}
       </div>))}
       <select className="field" value="" onChange={e => {
         if e.target.value {
@@ -135,6 +153,17 @@ fn Editor({ routine, onDone }: { routine: Routine; onDone: () => void }) {
         <option value="">+ Add action…</option>
         <option value="openApp">Open an app</option>
         <option value="closeAll">Close all apps</option>
+        <option value="closeOthers">Close other apps</option>
+        <option value="focus">Turn Focus on</option>
+        <option value="remind">Add a reminder</option>
+        <option value="note">Save a note</option>
+        <option value="task">Add a task</option>
+        <option value="finishTask">Mark a task done</option>
+        <option value="workout">Log a workout</option>
+        <option value="journal">Write in the journal</option>
+        <option value="playback">Play, pause or skip</option>
+        <option value="web">Open a website or search</option>
+        <option value="place">Find a place on the map</option>
         <option value="perf">Change a setting</option>
         <option value="eink">E-ink mode</option>
         <option value="profile">Performance profile</option>

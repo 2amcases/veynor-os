@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Linux desktop: what is sent so reminders and timers ring with every window closed, and the Workflow AI switch.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const { reminderAlerts, clockAlerts, startDesktopAlerts } = await import('../src/kernel/desktopAlerts.vey')
+const { reminders } = await import('../src/kernel/reminders.vey')
+const { clock } = await import('../src/kernel/clock.vey')
+const { turnFocusOn, turnFocusOff } = await import('../src/kernel/focus.vey')
+const { assistantSettings } = await import('../src/kernel/assistant.vey')
+const { makePlan, setPlannerStarter } = await import('../src/kernel/workflow.vey')
+const vault = await import('../src/kernel/vault.vey')
+after(async () => {
+  await vault.closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+beforeEach(() => turnFocusOff())
+const posts: { source: string; items: { title: string }[] }[] = []
+
+test('reminders are not sent while locked, so a locked window cannot cancel them', async () => {
+  startDesktopAlerts(m => { posts.push(JSON.parse(m.slice(7))) })
+  assert.deepEqual(posts.map(p => p.source), ['clock'])
+  await vault.createVault('1234')
+  await vault.openVault('1234')
+  reminders.add({ title: 'Call mom', at: 2_000_000_000_000 })
+  assert.deepEqual(posts.at(-1), { source: 'reminders', items: [{ id: posts.at(-1)!.items[0]['id' as 'title'], at: 2_000_000_000, title: 'Call mom' }], quiet: 0 })
+  const count = posts.length
+  await vault.closeVault()
+  assert.equal(posts.length, count)
+  await vault.openVault('1234')
+})
+
+test('Focus holds reminders until it ends', () => {
+  turnFocusOn({ minutes: 30 })
+  const until = reminderAlerts().quiet
+  assert.ok(until > Date.now() / 1000 + 1700 and until < Date.now() / 1000 + 1900)
+  turnFocusOn({})
+  assert.equal(reminderAlerts().quiet, -1)
+})
+
+test('a running timer is sent, a stopped one is taken back', () => {
+  clock.startTimer(60_000)
+  assert.deepEqual(clockAlerts().items.map(i => i.title), ['Timer finished'])
+  clock.resetTimer()
+  assert.deepEqual(posts.at(-1), { source: 'clock', items: [], quiet: 0 })
+})
+
+test('the Workflow AI switch and a missing setup are explained, and nothing is sent', async () => {
+  const real = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => { calls++; throw new TypeError('no') }) as typeof fetch
+  const signal = new AbortController().signal
+  assistantSettings.set({ workflow: false })
+  assert.match((await makePlan('get ready for school', signal)).problem, /turned off/)
+  assistantSettings.set({ workflow: true })
+  setPlannerStarter(async () => null)
+  assert.match((await makePlan('get ready for school', signal)).problem, /not set up/)
+  setPlannerStarter(async () => ({ url: 'http://example.com', key: 'k' }))
+  assert.match((await makePlan('get ready for school', signal)).problem, /not running/)
+  setPlannerStarter(null)
+  assert.equal(calls, 0)
+  globalThis.fetch = real
+})

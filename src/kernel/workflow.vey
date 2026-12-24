@@ -1,0 +1,315 @@
+import { automation, hasText, needsText, perform, type Action } from './automation'
+import { evaluate } from '../apps/calculatorMath'
+import type { WorkoutKind } from './fitness'
+import { workflowAiOn } from './assistant'
+import { getRegisteredApps, system, type WallpaperId } from './system'
+
+# Workflows: say a goal, check the steps, press Run. All of it happens on this computer.
+#
+# 1. Veynor's own rules read the clear parts ("start a 10 minute timer"). Instant, no AI.
+# 2. Only what is left goes to a small language model on this machine: llama.cpp on the Linux
+#    desktop (see linux/ai/veynor-ai), Ollama elsewhere. It leaves memory 30 seconds later.
+# 3. The model can only pick from the fixed list below, and a step is kept only when the
+#    person's own words ask for that kind of thing. Nothing runs until they press Run.
+export type Step = Action
+export const PLANNER_MODEL = 'llama3.2:1b'
+# Fixed on purpose: a goal must never be sent to another computer.
+export const PLANNER_URL = 'http://127.0.0.1:11434/api/chat'
+export const MAX_STEPS = 8
+const MAX_GOAL = 300
+const WALLPAPER_IDS: WallpaperId[] = ['aurora', 'ember', 'tide', 'midnight']
+
+# ── Finding apps ──
+const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+const NICKNAMES: Record<string, string> = { todolist: 'todo', todos: 'todo', tasks: 'todo', tasklist: 'todo', timer: 'clock', alarm: 'clock', songs: 'music', map: 'maps', note: 'notes', web: 'browser', internet: 'browser', texts: 'messages', workout: 'fitness', pictures: 'photos' }
+export fn findAppId(said: string): string | null {
+  const q = plain(said.replace(/^\s*(?:the|my|up)\s+/i, '').replace(/\s+app$/i, ''))
+  if not q {
+    return null
+  }
+  const apps = getRegisteredApps()
+  const hit = (name: string) => apps.find(a => plain(a.id) == name or plain(a.name) == name)?.id ?? null
+  return hit(q) ?? (NICKNAMES[q] ? hit(NICKNAMES[q]) : null)
+}
+
+# ── Part 1: exact rules, no AI ──
+const NUMBER_WORDS: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, ten: 10, fifteen: 15, twenty: 20, thirty: 30, sixty: 60 }
+/** "45 minutes", "2 hours", "half an hour" → minutes. */
+export fn minutesIn(text: string): number | null {
+  if /\bhalf an hour\b/i.test(text) {
+    return 30
+  }
+  const m = text.match(/\b(\d+(?:\.\d+)?|a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|sixty)[\s-]*(minutes?|mins?|hours?|hrs?)\b/i)
+  if not m {
+    return null
+  }
+  const amount = NUMBER_WORDS[m[1].toLowerCase()] ?? Number(m[1])
+  const minutes = Math.round(/^h/i.test(m[2]) ? amount * 60 : amount)
+  return minutes >= 1 and minutes <= 1440 ? minutes : null
+}
+const TIMER_MAX = 600   # the longest timer Clock and Routines allow
+
+# Splits only where a new instruction starts, so "remind me to buy milk and eggs" stays whole.
+const VERBS = [
+  'open', 'launch', 'start', 'set', 'turn', 'switch', 'close', 'quit', 'remind me', 'lock', 'focus', 'add', 'change', 'show me', 'help me', 'log', 'google',
+  'write (?:down|in)', 'note(?: down)?', 'save (?:a )?note', 'take a note', 'make a (?:note|timer|task)', 'create a', 'journal', 'search', 'look up', 'directions to', 'navigate to',
+  'find .+ on (?:the |my )?maps?', '(?:finish|complete) (?:the )?task', 'check off', 'mark', 'pause', 'play', 'resume', 'skip', 'calculate', 'get (?:me )?ready', 'dim', 'wind down', 'work out', 'study',
+].join('|')
+export fn splitGoal(goal: string): string[] {
+  return goal.trim().slice(0, MAX_GOAL)
+    .split(new RegExp(`(?:\\s*[,;.]\\s*(?:and\\s+)?(?:then\\s+)?|\\s+and\\s+then\\s+|\\s+and\\s+|\\s+then\\s+)(?=(?:please\\s+)?(?:${VERBS})\\b)`, 'i'))
+    .map(p => p.trim().replace(/^please\s+/i, '').replace(/[.!]+$/, '').trim()).filter(Boolean)
+}
+const workoutKind = (t: string): WorkoutKind | null =>
+  /\bwalk/i.test(t) ? 'Walk' : /\b(?:run|ran|jog)/i.test(t) ? 'Run' : /\b(?:cycl|bike|biking|ride)/i.test(t) ? 'Cycle'
+    : /\b(?:strength|weights?|lift|gym|push-?ups)/i.test(t) ? 'Strength' : /\b(?:stretch|yoga)/i.test(t) ? 'Stretch' : /\bwork-?\s?out\b|\bexercise\b/i.test(t) ? 'Other' : null
+/** One clear instruction → one step, or null if it needs thinking about. */
+export fn exactStep(part: string): Step | null {
+  const t = part.trim()
+  let m: RegExpMatchArray | null
+  if (m = t.match(/^(?:remind me|set a reminder|add a reminder)\s+(?:to\s+|about\s+|that\s+)?(.+)$/i)) {
+    return { type: 'remind', text: m[1] }
+  }
+  if (m = t.match(/^(?:journal|write in (?:my |the )?journal|add a journal entry)(?:\s+that|\s+saying|\s*:)?\s+(.+)$/i)) {
+    return { type: 'journal', text: m[1] }
+  }
+  if (m = t.match(/^(?:add|make|create)\s+(?:a\s+)?(?:new\s+)?(?:task|to-?do)(?:\s+to|\s+called|\s*:)?\s+(.+)$/i)) or (m = t.match(/^add\s+(.+?)\s+to\s+(?:my\s+|the\s+)?(?:to-?\s?do(?:\s+list)?|tasks?(?:\s+list)?|planner)$/i)) {
+    return { type: 'task', text: m[1] }
+  }
+  if (m = t.match(/^(?:finish|complete)\s+(?:the\s+)?task\s+(.+)$/i)) or (m = t.match(/^check off\s+(.+)$/i)) or (m = t.match(/^mark\s+(?:the\s+task\s+)?(.+?)\s+(?:as\s+)?(?:done|finished|complete)$/i)) {
+    return { type: 'finishTask', text: m[1].replace(/^["“]|["”]$/g, '') }
+  }
+  if /^log\b/i.test(t) {
+    const minutes = minutesIn(t)
+    const kind = workoutKind(t)
+    return minutes and kind ? { type: 'workout', kind, minutes } : null
+  }
+  if (m = t.match(/^(?:directions to|navigate to)\s+(.+)$/i)) or (m = t.match(/^(?:find|show me|search for|look up)\s+(.+?)\s+on\s+(?:the\s+|my\s+)?maps?$/i)) {
+    return { type: 'place', text: m[1] }
+  }
+  if (m = t.match(/^(?:google|look up|search(?:\s+(?:the\s+)?(?:web|internet|online))?(?:\s+for)?)\s+(.+)$/i)) or (m = t.match(/^(?:open|go to)\s+((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?:\/\S*)?)$/i)) {
+    return { type: 'web', text: m[1] }
+  }
+  if (m = t.match(/^(?:write down|note down|note|save a note|take a note|add a note|make a note)(?:\s+that|\s+saying|\s+to|\s*:)?\s+(.+)$/i)) {
+    return { type: 'note', text: m[1] }
+  }
+  if /^(?:close|quit)\s+(?:everything(?: else)?|all(?: apps)?|(?:the\s+)?other apps|(?:the\s+)?others)$/i.test(t) {
+    return { type: 'closeOthers' }
+  }
+  if /^lock(?:\s+(?:the|my)?\s*(?:screen|computer|device|laptop|pc))?$/i.test(t) {
+    return { type: 'lock' }
+  }
+  if /^(?:i'?m|i am)\s+(?:leaving|going away|stepping away)\b/i.test(t) {
+    return { type: 'lock' }
+  }
+  if /^(?:(?:my |the )?battery(?:'s|\s+is)\s+(?:dying|low|almost (?:dead|empty|out))|save (?:my |the )?battery)$/i.test(t) {
+    return { type: 'perf', key: 'lowPower', on: true }
+  }
+  if (m = t.match(/^(?:(play|resume|unpause)|(pause|stop)|(skip|next))(?:\s+(?:the\s+|my\s+|this\s+)?(?:music|song|songs|track|podcast|audiobook|playing))?$/i)) {
+    return { type: 'playback', what: m[1] ? 'play' : m[2] ? 'pause' : 'next' }
+  }
+  # Sums are worked out right here and shown when the plan runs.
+  if (m = t.match(/^(?:what(?:'s|\s+is)\s+|calculate\s+|work out\s+)([\d\s.+\-*\/x×÷()]+)\??$/i)) and /\d\s*[+\-*\/x×÷]\s*[\d(]/i.test(m[1]) {
+    const answer = evaluate(m[1].replace(/[x×]/gi, '*').replace(/÷/g, '/').replace(/\s/g, ''))
+    return answer == 'Error' ? null : { type: 'toast', text: `${m[1].trim()} = ${answer}` }
+  }
+  # A question is a web search, not a job for a small model that would make something up.
+  if /^(?:what|who|when|where|why|how)(?:'s|\s+(?:is|are|was|were|do|does|did|to|many|much|long|far|old))\b/i.test(t) {
+    return { type: 'web', text: t.replace(/\?+$/, '') }
+  }
+  if /\btimer\b/i.test(t) and /^(?:start|set|add|make)\b/i.test(t) {
+    const minutes = minutesIn(t)
+    return minutes and minutes <= TIMER_MAX ? { type: 'timer', minutes } : null
+  }
+  if /^(?:turn on\s+|start\s+)?(?:focus|do not disturb)(?:\s+mode)?(?:\s+on)?(?:\s+for\s+.+)?$/i.test(t) {
+    return / for /i.test(t) and not minutesIn(t) ? null : { type: 'focus', minutes: minutesIn(t) ?? 0 }
+  }
+  if (m = t.match(/^(?:turn|switch)\s+(on|off)\s+low power(?: mode)?$/i)) or (m = t.match(/^(?:turn\s+)?low power(?: mode)?\s+(on|off)$/i)) {
+    return { type: 'perf', key: 'lowPower', on: m[1].toLowerCase() == 'on' }
+  }
+  if (m = t.match(/^(?:set|change|use|make)\s+(?:the\s+|my\s+)?(?:wallpaper|background)\s+(?:to\s+)?(\w+)$/i)) {
+    const id = m[1].toLowerCase() as WallpaperId
+    return WALLPAPER_IDS.includes(id) ? { type: 'wallpaper', id } : null
+  }
+  if (m = t.match(/^(?:open(?: up)?|launch|show(?: me)?|start)\s+(.+)$/i)) {
+    const appId = findAppId(m[1])
+    return appId ? { type: 'openApp', appId } : null
+  }
+  return null
+}
+
+# ── Part 2: the model's suggestions, checked against the person's own words ──
+type Kind = 'open' | 'close others' | 'focus' | 'timer' | 'low power'
+const MODEL_STEPS = 3
+# A small model likes to add steps nobody asked for. These words are the only way each kind gets in.
+# Anything that writes, searches or locks is missing on purpose: only the exact rules above may do that.
+const ASKED: Record<Exclude<Kind, 'open'>, RegExp> = {
+  'close others': /\b(?:clos|quit|clear|clean|tidy|distract|focus|study|studying|homework|bed|sleep|wind)/i,
+  focus: /\b(?:focus|study|studying|homework|school|class|work|working|workout|exam|test|quiet|silence|distract|bed|sleep|wind|meeting|read|reading|concentrate)\b/i,
+  timer: /\b(?:timer|minutes?|mins?|hours?|hrs?)\b/i,
+  'low power': /\b(?:battery|power|charge|charger|unplugged|dying)\b/i,
+}
+/** Turns the model's raw answer into real steps and throws away everything invalid or not asked for. */
+export fn checkModelSteps(raw: unknown, goal: string): Step[] {
+  const list = raw and typeof raw == 'object' ? (raw as { steps?: unknown }).steps : null
+  if not Array.isArray(list) {
+    return []
+  }
+  # The model never picks a number. Times come from the person's own words.
+  const said = minutesIn(goal)
+  const out: Step[] = []
+  for item in list.slice(0, MODEL_STEPS) {
+    if typeof item != 'string' {
+      continue
+    }
+    const appId = item.startsWith('open ') ? findAppId(item.slice(5)) : null
+    if appId {
+      out.push({ type: 'openApp', appId })
+    } elif item == 'close others' and ASKED[item].test(goal) {
+      out.push({ type: 'closeOthers' })
+    } elif item == 'focus' and ASKED[item].test(goal) {
+      out.push({ type: 'focus', minutes: said ?? 0 })
+    } elif item == 'timer' and ASKED[item].test(goal) and said and said <= TIMER_MAX {
+      out.push({ type: 'timer', minutes: said })
+    } elif item == 'low power' and ASKED[item].test(goal) {
+      out.push({ type: 'perf', key: 'lowPower', on: not /\b(?:off|charged|plugged in)\b/i.test(goal) })
+    }
+  }
+  return out
+}
+/** One of each, closing first (so nothing just opened gets closed) and locking last. */
+export fn tidySteps(steps: Step[]): Step[] {
+  const seen = new Set<string>()
+  const unique = steps.filter(s => {
+    const key = s.type == 'openApp' ? `open:${s.appId}` : hasText(s) ? `${s.type}:${s.text}` : s.type == 'workout' ? `workout:${s.kind}` : s.type
+    if seen.has(key) {
+      return false
+    }
+    seen.add(key)
+    return true
+  })
+  const rank = (s: Step) => s.type == 'closeOthers' ? 0 : s.type == 'lock' ? 2 : 1
+  return unique.map((s, i) => ({ s, i })).sort((a, b) => rank(a.s) - rank(b.s) or a.i - b.i).map(x => x.s).slice(0, MAX_STEPS)
+}
+
+# Short on purpose: an older PC reads only a few words of this a second.
+const PLAN_APPS: Record<string, string> = { notes: '', todo: 'tasks', reminders: '', calculator: 'numbers', clock: '', music: 'songs', podcasts: 'shows', maps: 'places', news: '', fitness: 'exercise', journal: 'feelings', photos: '', translate: 'languages', wallet: 'money', messages: 'texting', browser: 'websites' }
+const PROMPT = `Pick the computer steps this goal needs. As few as possible.
+Apps: ${Object.entries(PLAN_APPS).map(([id, use]) => use ? `${id} ${use}` : id).join(', ')}
+study math for an hour: {"steps":["focus","timer","open notes"]}
+save battery: {"steps":["low power"]}
+plan a trip: {"steps":["open maps","open notes"]}
+add up my bills: {"steps":["open calculator"]}
+tell mom I am late: {"steps":["open messages"]}
+say thanks in french: {"steps":["open translate"]}`
+const SCHEMA = { type: 'object', required: ['steps'], properties: { steps: { type: 'array', minItems: 1, maxItems: MODEL_STEPS, items: { type: 'string', enum: [...Object.keys(PLAN_APPS).map(id => `open ${id}`), 'close others', 'focus', 'timer', 'low power'] } } } }
+
+export class PlannerMissing extends Error {}
+# On the Linux desktop the runner is off until someone asks for a plan. The shell sets how to start it.
+export interface PlannerServer { url: string; key: string }
+let startPlanner: (() => Promise<PlannerServer | null>) | null = null
+export fn setPlannerStarter(start: (() => Promise<PlannerServer | null>) | null) {
+  startPlanner = start
+}
+async fn askModel(goal: string, signal: AbortSignal): Promise<Step[]> {
+  if not workflowAiOn() {
+    throw new PlannerMissing('Workflow AI is turned off in Settings → Connected services.')
+  }
+  const server = startPlanner ? await startPlanner() : null
+  if startPlanner and not server {
+    throw new PlannerMissing('Workflow AI is not set up on this computer. You can add it in Settings → Connected services.')
+  }
+  # The desktop names its own runner. Anything but this computer is refused.
+  if server and not server.url.startsWith('http://127.0.0.1:') {
+    throw new PlannerMissing('The on-device planner is not running.')
+  }
+  const messages = [{ role: 'system', content: PROMPT }, { role: 'user', content: goal }]
+  let res: Response
+  try {
+    res = await fetch(server ? `${server.url}/v1/chat/completions` : PLANNER_URL, {
+      method: 'POST',
+      signal,
+      headers: { 'content-type': 'application/json', ...(server ? { authorization: `Bearer ${server.key}` } : {}) },
+      body: JSON.stringify(server ? {
+        messages, temperature: 0, max_tokens: 60, response_format: { type: 'json_schema', json_schema: { name: 'plan', strict: true, schema: SCHEMA } },
+      } : {
+        model: PLANNER_MODEL, stream: false, format: SCHEMA, keep_alive: '30s',
+        options: { num_ctx: 512, num_predict: 60, temperature: 0 },
+        messages,
+      }),
+    })
+  } catch (e) {
+    if signal.aborted {
+      throw e
+    }
+    throw new PlannerMissing('The on-device planner is not running.')
+  }
+  if res.status == 404 {
+    throw new PlannerMissing('The planning model is not on this computer yet.')
+  }
+  if not res.ok {
+    throw new Error(`The on-device planner answered ${res.status}.`)
+  }
+  const body = await res.json() as { message?: { content?: unknown }; choices?: { message?: { content?: unknown } }[] }
+  try {
+    return checkModelSteps(JSON.parse(String((server ? body.choices?.[0]?.message : body.message)?.content ?? '')), goal)
+  } catch {
+    return []
+  }
+}
+
+export interface Plan { goal: string; steps: Step[]; usedModel: boolean; unclear: string[]; problem: string }
+/** Makes a plan. Runs nothing. */
+export async fn makePlan(goal: string, signal: AbortSignal): Promise<Plan> {
+  const steps: Step[] = []
+  const unclear: string[] = []
+  for part in splitGoal(goal) {
+    const step = exactStep(part)
+    if step {
+      steps.push(step)
+    } else {
+      unclear.push(part)
+    }
+  }
+  const plan = { goal: goal.trim(), steps: tidySteps(steps), usedModel: false, unclear, problem: '' }
+  if not unclear.length {
+    return plan
+  }
+  try {
+    const more = await askModel(unclear.join(' and '), signal)
+    return { ...plan, steps: tidySteps([...steps, ...more]), usedModel: true, unclear: more.length ? [] : unclear }
+  } catch (e) {
+    if signal.aborted {
+      throw e
+    }
+    return { ...plan, problem: (e as Error).message }
+  }
+}
+
+export interface StepResult { step: Step; ok: boolean; error: string }
+/** Runs the steps the person kept, in order. A step that fails does not stop the rest. */
+export async fn runPlan(steps: Step[]): Promise<StepResult[]> {
+  if system.get().locked {
+    throw new Error('Unlock Veynor first.')
+  }
+  const results: StepResult[] = []
+  for step in tidySteps(steps.filter(s => not needsText(s))) {
+    try {
+      await perform(step)
+      results.push({ step, ok: true, error: '' })
+    } catch (e) {
+      results.push({ step, ok: false, error: (e as Error).message })
+    }
+  }
+  return results
+}
+/** A name nobody else has, so "run Homework" always means one routine. */
+export fn routineName(goal: string): string {
+  const base = (goal.trim().charAt(0).toUpperCase() + goal.trim().slice(1)).slice(0, 36).trim() or 'My workflow'
+  const names = new Set(automation.get().routines.map(r => r.name.toLowerCase()))
+  let name = base
+  for (let n = 2; names.has(name.toLowerCase()); n++) {
+    name = `${base} ${n}`
+  }
+  return name
+}

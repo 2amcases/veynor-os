@@ -1,5 +1,5 @@
 import { createStore } from './store'
-import { storageFor } from './storage'
+import { onOtherWindow, storageFor } from './storage'
 import { cleanNumber, platform, type Sms } from './platform'
 
 # Focus (roadmap #244: customizable DND messages). Turn Focus on, say what you are doing in your own words
@@ -108,6 +108,7 @@ const read = (): FocusState => {
 }
 
 export const focus = createStore<FocusState>(read())
+onOtherWindow('system.focus', () => focus.set(read()))
 
 const write = (patch: Partial<FocusState>) => {
   const next = { ...focus.get(), ...patch }

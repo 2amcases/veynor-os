@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
+import { checkRelease, isNewer, OS_VERSION, RELEASE_PAGE, releaseCheckDue, releases, versionFrom } from '../src/kernel/releaseCheck'
+import { setSoftwareAutoCheck } from '../src/kernel/softwareUpdates'
+
+test('only a real version number counts as a release', () => {
+  assert.equal(versionFrom('v0.2.3'), '0.2.3')
+  assert.equal(versionFrom('1.0.0'), '1.0.0')
+  for bad in ['v0.2', 'v0.2.3-beta', '<b>1.2.3</b>', '', null, 3, { tag: 'v9.9.9' }] {
+    assert.equal(versionFrom(bad), null)
+  }
+})
+
+test('newer is compared as numbers, not text', () => {
+  assert.equal(isNewer('0.2.10', '0.2.9'), true)
+  assert.equal(isNewer('0.10.0', '0.9.9'), true)
+  assert.equal(isNewer('1.0.0', '0.9.9'), true)
+  assert.equal(isNewer('0.2.2', '0.2.2'), false)
+  assert.equal(isNewer('0.1.9', '0.2.0'), false)
+  assert.equal(isNewer(null), false)
+})
+
+async fn withReply(reply: () => Promise<Response>, run: () => Promise<void>) {
+  const real = globalThis.fetch
+  globalThis.fetch = reply as typeof fetch
+  try {
+    await run()
+  } finally {
+    globalThis.fetch = real
+  }
+}
+
+test('a check stores the newest version, and a failed one keeps it', async () => {
+  await withReply(async () => Response.json({ tag_name: 'v99.0.0' }), checkRelease)
+  assert.equal(releases.get().newest, '99.0.0')
+  assert.equal(releases.get().failed, false)
+  assert.equal(isNewer(releases.get().newest), true)
+  const broken: (() => Promise<Response>)[] = [async () => new Response('', { status: 403 }), async () => Response.json(null), async () => Response.json({ tag_name: 'soon' }), async () => { throw new Error('offline') }]
+  for reply in broken {
+    await withReply(reply, checkRelease)
+    assert.equal(releases.get().failed, true)
+    assert.equal(releases.get().checking, false)
+    assert.equal(releases.get().newest, '99.0.0')
+  }
+})
+
+test('nothing is asked automatically when automatic checks are off', () => {
+  setSoftwareAutoCheck(false)
+  assert.equal(releaseCheckDue(Date.now() + 1e12), false)
+  setSoftwareAutoCheck(true)
+  assert.equal(releaseCheckDue(Date.now() + 1e12), true)
+})
+
+test('the desktop opens the same fixed page as Settings', () => {
+  assert.match(OS_VERSION, /^\d+\.\d+\.\d+$/)
+  assert.ok(readFileSync('linux/desktop/workspace/veynor-workspace', 'utf8').includes(`UPDATE_PAGE = '${RELEASE_PAGE}'`))
+})
+
+test('a computer that says it is offline is still asked (Linux without NetworkManager)', () => {
+  const kernel = readFileSync('src/kernel/releaseCheck.vey', 'utf8').replace(/#.*$/gm, '')
+  assert.doesNotMatch(kernel, /onLine/)
+})

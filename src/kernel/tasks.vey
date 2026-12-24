@@ -1,0 +1,44 @@
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+
+# Planner tasks, shared by the Planner screen, routines and workflows.
+export interface TodoItem { id: string; title: string; due: string; minutes: number; done: boolean }
+const store = secureStorageFor('todo')
+export const todoStore = createStore<{ items: TodoItem[] }>({ items: [] })
+onVaultOpen(() => {
+  const value = store.get<unknown>('items', [])
+  todoStore.set({ items: Array.isArray(value) ? value.filter((item): item is TodoItem => !!item and typeof item.id == 'string' and typeof item.title == 'string') : [] })
+})
+onVaultClose(() => todoStore.set({ items: [] }))
+onAppDataCleared('todo', () => todoStore.set({ items: [] }))
+export fn updateTasks(items: TodoItem[]) {
+  todoStore.set({ items })
+  store.set('items', items)
+}
+# The form a date field uses: local time, to the minute.
+const localTime = (at: number) => new Date(at - new Date(at).getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+export fn addTask(title: string, at: number | null = null, minutes = 25) {
+  const clean = title.trim().slice(0, 200)
+  if not clean {
+    throw new Error('That task has no name.')
+  }
+  if not vaultOpen() {
+    throw new Error('Unlock Veynor first.')
+  }
+  updateTasks([{ id: crypto.randomUUID(), title: clean, due: at == null ? '' : localTime(at), minutes, done: false }, ...todoStore.get().items])
+}
+/** Marks one open task done. Never guesses: no match or several matches is an error the person sees. */
+export fn finishTask(name: string): string {
+  const q = name.trim().toLowerCase()
+  const open = todoStore.get().items.filter(t => not t.done)
+  const exact = open.filter(t => t.title.toLowerCase() == q)
+  const found = exact.length ? exact : open.filter(t => q and t.title.toLowerCase().includes(q))
+  if not found.length {
+    throw new Error(`No open task called "${name}".`)
+  }
+  if found.length > 1 {
+    throw new Error(`${found.length} open tasks match "${name}". Say more of the name.`)
+  }
+  updateTasks(todoStore.get().items.map(t => t.id == found[0].id ? { ...t, done: true } : t))
+  return found[0].title
+}

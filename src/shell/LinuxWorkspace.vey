@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react'
 import { adoptDeviceKey, DEFAULT_PASSCODE, restorePasscodeVault, unlockWithDeviceKey } from '../kernel/security'
-import { commands, getApp, getAppOwner, setAppRouter, system } from '../kernel/system'
+import { commands, getApp, getAppOwner, setAppRouter, setCloseOthersRouter, system } from '../kernel/system'
 import { linuxOpenMessage, parseLinuxTool } from '../kernel/linuxDesktop'
 import { deliverPose } from '../kernel/gestureSdk'
 import { setNativeApps, type NativeApp } from '../kernel/linuxApps'
 import { AppHost } from './Chrome'
+import { flushVault } from '../kernel/vault'
+import { setPlannerStarter, type PlannerServer } from '../kernel/workflow'
+import { startDesktopAlerts } from '../kernel/desktopAlerts'
 
 # On the Linux desktop each Veynor tool is its own native window. XFCE owns the
 # menu, dock, tray and window controls, so this shell draws no home screen,
@@ -28,6 +31,27 @@ export fn postDesktop(message: string) {
 if hasLinuxDesktop {
   const list = (window as Window & { __veynorNativeApps?: NativeApp[] }).__veynorNativeApps
   setNativeApps(Array.isArray(list) ? list.slice(0, 400) : [], id => bridge?.postMessage('native:' + id))
+}
+
+if hasLinuxDesktop {
+  startDesktopAlerts(postDesktop)
+  # The desktop hides a closing window, asks for this, and closes it once the last words are stored.
+  ;(window as Window & { __veynorFlush?: () => void }).__veynorFlush = () => { void flushVault().finally(() => postDesktop('flushed')) }
+  # Ask the desktop to start the on-device AI and wait until it says how that went.
+  setPlannerStarter(() => new Promise(resolve => {
+    const done = (server: PlannerServer | null) => {
+      clearTimeout(timer)
+      window.removeEventListener('veynor-ai', heard)
+      resolve(server)
+    }
+    const heard = (e: Event) => {
+      const s = (e as CustomEvent<{ url?: unknown; key?: unknown }>).detail
+      done(typeof s?.url == 'string' and typeof s.key == 'string' and s.key ? { url: s.url, key: s.key } : null)
+    }
+    const timer = setTimeout(() => done(null), 60_000)
+    window.addEventListener('veynor-ai', heard)
+    postDesktop('ai-start')
+  }))
 }
 
 const deviceKey = hasLinuxDesktop ? (window as Window & { __veynorDeviceKey?: string }).__veynorDeviceKey : undefined
@@ -103,9 +127,10 @@ export fn LinuxToolShell() {
       bridge?.postMessage(linuxOpenMessage(appId, target))
       return true
     })
+    setCloseOthersRouter(() => postDesktop('close-others'))
     if tool == 'launcher' { commands.toggleSearch(true) }
     elif app { commands.openApp(tool, current?.target) }
-    return () => setAppRouter(null)
+    return () => { setAppRouter(null); setCloseOthersRouter(null) }
   }, [])
   useEffect(() => {
     document.title = tool == 'launcher' ? 'Smart Search' : tool == 'gesture-lab' ? 'Gesture Control' : app?.name ?? 'Veynor'

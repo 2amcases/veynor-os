@@ -79,6 +79,12 @@ webcam_ok() {
   ls /dev/video* && "$HOME/.local/share/veynor-hand/venv/bin/python" -c "import mediapipe, cv2"
 }
 
+alerts_ok() { [ -x "$LIN/veynor-alerts" ] && command -v gdbus && command -v systemd-run; }
+ai_ok() {
+  [ ! -d "$HOME/.local/share/veynor-ai" ] && return 0   # not set up: nothing to test
+  tm 10 "$LIN/veynor-ai" status | grep -q '"installed": true, "model": true'
+}
+
 [ "$QUIET" = yes ] || echo "Veynor self-test (MUST checks decide; WARN means a feature will not work)"
 [ "$QUIET" = yes ] || echo "── Veynor itself"
 must "Veynor files are installed"                        files_ok
@@ -103,6 +109,8 @@ nice "Sound system answers"                              sound_ok
 must "Local connections work (gestures use them)"        loopback_ok
 nice "Gesture link key and settings are in place"        link_ok
 nice "Webcam tracking ready (if you set it up)"          webcam_ok
+nice "Reminders can ring with every window closed"      alerts_ok
+nice "Workflow AI ready (if you set it up)"             ai_ok
 nice "At least 1 GB free in your home folder"            space_ok
 
 mkdir -p "$LIN"

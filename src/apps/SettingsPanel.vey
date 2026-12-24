@@ -18,6 +18,7 @@ import { SettingsLayout, SettingsGroup } from './SettingsLayout'
 import { BluetoothSection } from './BluetoothSettings'
 import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
+import { OS_VERSION } from '../kernel/releaseCheck'
 import { AssistantSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
 export default fn Settings({ target }: AppProps) {
   const wallpaper = system.use(s => s.wallpaper)
@@ -324,14 +325,12 @@ export default fn Settings({ target }: AppProps) {
     </SettingsGroup>
     <SettingsGroup category="membership"><PremiumSection /></SettingsGroup>
     <SettingsGroup category="performance">
-    <SoftwareUpdatesSection />
-    </SettingsGroup>
-    <SettingsGroup category="performance">
     <DriversSection />
     </SettingsGroup>
     <SettingsGroup category="about">
+    <SoftwareUpdatesSection />
     <Section label="About this device">
-      <div className="kv"><span>System</span><span>Veynor OS 0.1</span></div>
+      <div className="kv"><span>System</span><span>Veynor OS {OS_VERSION}</span></div>
       <div className="kv"><span>Platform</span><span>{platform().name}</span></div>
       <div className="kv"><span>Layout</span><span>{ff}</span></div>
       <div className="kv"><span>Battery</span><span>{battery ? `${Math.round(battery.level * 100)}%${battery.charging ? ' · charging' : ''}` : 'Not reported'}</span></div>

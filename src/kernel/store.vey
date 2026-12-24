@@ -19,7 +19,8 @@ export fn createStore<T>(initial: T) {
       }
     },
     use<S>(select: (s: T) => S): S {
-      return useSyncExternalStore(this.subscribe, () => select(state))
+      const read = () => select(state)
+      return useSyncExternalStore(this.subscribe, read, read)
     },
   }
 }

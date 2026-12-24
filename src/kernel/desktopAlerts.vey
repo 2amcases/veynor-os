@@ -1,0 +1,55 @@
+import { clockState } from './clock'
+import { focus, isSilenced } from './focus'
+import { remindersStore } from './reminders'
+import { onVaultOpen, vaultOpen } from './vault'
+
+# Linux desktop: reminders, timers and alarms live inside Veynor's windows, so with every window
+# closed nothing could ring. Each change is sent to the desktop, which wakes up when one is due.
+export interface AlertList { source: 'reminders' | 'clock'; items: { id: string; at: number; title: string }[]; quiet: number }
+/** Open reminders with a time. `quiet`: when Focus ends in seconds, -1 for "until turned off", 0 for not on. */
+export fn reminderAlerts(now = Date.now()): AlertList {
+  const quiet = isSilenced('reminder', now, focus.get(), 'reminders')
+  const until = focus.get().until
+  return {
+    source: 'reminders',
+    items: remindersStore.get().items.filter(r => not r.done and r.at != null and r.notified == null).map(r => ({ id: r.id, at: (r.at ?? 0) / 1000, title: r.title })),
+    quiet: not quiet ? 0 : until ? until / 1000 : -1,
+  }
+}
+export fn clockAlerts(): AlertList {
+  const s = clockState.get()
+  return {
+    source: 'clock',
+    items: [
+      ...s.alarms.filter(a => a.enabled).map(a => ({ id: a.id, at: a.at / 1000, title: `Alarm · ${a.time}` })),
+      ...(s.deadline ? [{ id: 'timer', at: s.deadline / 1000, title: 'Timer finished' }] : []),
+    ],
+    quiet: 0,
+  }
+}
+let started = false
+export fn startDesktopAlerts(post: (message: string) => void) {
+  if started {
+    return
+  }
+  started = true
+  const last = new Map<string, string>()
+  const send = (list: AlertList) => {
+    const text = JSON.stringify(list)
+    if last.get(list.source) != text {
+      last.set(list.source, text)
+      post('alerts:' + text)
+    }
+  }
+  # While locked the reminder list looks empty; sending that would cancel real ones.
+  const sendReminders = () => {
+    if vaultOpen() {
+      send(reminderAlerts())
+    }
+  }
+  remindersStore.subscribe(sendReminders)
+  focus.subscribe(sendReminders)
+  clockState.subscribe(() => send(clockAlerts()))
+  onVaultOpen(() => queueMicrotask(sendReminders))
+  send(clockAlerts())
+}

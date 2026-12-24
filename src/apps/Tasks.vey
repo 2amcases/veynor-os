@@ -1,18 +1,8 @@
 import { useMemo, useState } from 'react'
-import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
-import { createStore } from '../kernel/store'
+import { todoStore, updateTasks as update, type TodoItem } from '../kernel/tasks'
 import { clock } from '../kernel/clock'
 import { commands, type AppProps } from '../kernel/system'
 import { AppPage, Section } from './ui'
-interface TodoItem { id: string; title: string; due: string; minutes: number; done: boolean }
-const store = secureStorageFor('todo')
-const todoStore = createStore<{ items: TodoItem[] }>({ items: [] })
-onVaultOpen(() => {
-  const value = store.get<unknown>('items', [])
-  todoStore.set({ items: Array.isArray(value) ? value.filter((item): item is TodoItem => !!item and typeof item.id == 'string' and typeof item.title == 'string') : [] })
-})
-onVaultClose(() => todoStore.set({ items: [] }))
-onAppDataCleared('todo', () => todoStore.set({ items: [] }))
 const icsDate = (value: string) => value ? new Date(value).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '') : ''
 const makeCalendar = (items: TodoItem[]) => `BEGIN:VCALENDAR
 VERSION:2.0
@@ -31,10 +21,6 @@ export default fn Todo({ target }: AppProps) {
   const [due, setDue] = useState('')
   const [minutes, setMinutes] = useState('25')
   const pending = useMemo(() => [...items].filter(item => not item.done).sort((a, b) => (a.due or '9999').localeCompare(b.due or '9999')), [items])
-  const update = (next: TodoItem[]) => {
-    todoStore.set({ items: next })
-    store.set('items', next)
-  }
   const add = () => {
     if not title.trim() {
       return

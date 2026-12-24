@@ -12,6 +12,7 @@ trap 'rm -rf "$WORK"' EXIT
 STAGE="$WORK/veynor-os-$VER"
 F="$STAGE/files"
 mkdir -p "$F" "$OUT"
+grep -qF "export const OS_VERSION = '$VER'" "$ROOT/src/kernel/releaseCheck.vey" || { echo "set OS_VERSION in src/kernel/releaseCheck.vey to $VER first, or Settings will offer the wrong updates"; exit 1; }
 
 echo "1/5 tests"
 (cd "$ROOT" && npm run check >/dev/null)
@@ -33,7 +34,7 @@ echo "4/5 desktop pieces"
 D="$ROOT/linux/desktop/workspace"
 cp "$D/serve.py" "$D/veynor-workspace" "$D/install-launchers.py" "$D/rollback-launchers.py" \
    "$D/veynor-dock" "$D/veynor-fullscreen" "$F/"
-cp "$ROOT/linux/desktop/password/veynor-password-policy" "$F/"
+cp "$ROOT/linux/desktop/password/veynor-password-policy" "$ROOT/linux/ai/veynor-ai" "$ROOT/linux/ai/veynor-alerts" "$F/"
 cp "$ROOT/linux/handtrack/mac/tracker.py" "$ROOT/linux/handtrack/veynor-hand-local" "$F/"
 I="$ROOT/linux/install"
 cp "$I/veynor-first-login" "$I/veynor-selftest" "$I/veynor-make-default" "$ROOT/public/icon.svg" "$F/"

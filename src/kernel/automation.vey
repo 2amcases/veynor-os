@@ -4,6 +4,12 @@ import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '.
 import { platform } from './platform'
 import { clock } from './clock'
 import { speak } from './speech'
+import { turnFocusOn } from './focus'
+import { describeWhen, parseReminder, reminders } from './reminders'
+import { addTask, finishTask } from './tasks'
+import { fitness, localDay, type WorkoutKind } from './fitness'
+import { vaultOpen } from './vault'
+import { playback, type Playback } from './playback'
 
 # Routines: "when this happens, do these things". Every action goes through
 # the same command bus the shell and the Assistant use, so a routine can do
@@ -19,6 +25,17 @@ export type Trigger =
 export type Action =
   | { type: 'openApp'; appId: string }
   | { type: 'closeAll' }
+  | { type: 'closeOthers' }
+  | { type: 'focus'; minutes: number }               // 0 = until turned off
+  | { type: 'remind'; text: string }                 // "call mom tomorrow at 9"
+  | { type: 'note'; text: string }
+  | { type: 'task'; text: string }                   // "finish math homework tomorrow at 4"
+  | { type: 'finishTask'; text: string }
+  | { type: 'workout'; kind: WorkoutKind; minutes: number }
+  | { type: 'journal'; text: string }
+  | { type: 'playback'; what: Playback }
+  | { type: 'web'; text: string }                    // a website or a search
+  | { type: 'place'; text: string }                  // a place to find in Maps
   | { type: 'perf'; key: keyof Perf; on: boolean }
   | { type: 'eink'; on: boolean }
   | { type: 'profile'; profile: TuningProfile }
@@ -90,6 +107,32 @@ export fn describeAction(a: Action): string {
       return `Open ${getApp(a.appId)?.name ?? a.appId}`
     case 'closeAll':
       return 'Close all apps'
+    case 'closeOthers':
+      return 'Close other apps'
+    case 'focus':
+      return a.minutes ? `Turn Focus on for ${a.minutes} minutes` : 'Turn Focus on'
+    case 'remind': {
+      const r = parseReminder(a.text)
+      return `Remind me: ${r.title or a.text}${r.at == null ? '' : ` (${describeWhen(r)})`}`
+    }
+    case 'note':
+      return `Save a note: "${a.text}"`
+    case 'task': {
+      const r = parseReminder(a.text)
+      return `Add a task: ${r.title or a.text}${r.at == null ? '' : ` (${describeWhen({ ...r, repeat: 'none' })})`}`
+    }
+    case 'finishTask':
+      return `Mark the task "${a.text}" done`
+    case 'workout':
+      return `Log a workout: ${a.kind}, ${a.minutes} minutes`
+    case 'journal':
+      return `Write in the journal: "${a.text}"`
+    case 'playback':
+      return { play: 'Play what is loaded in the player', pause: 'Pause what is playing', next: 'Skip to the next song' }[a.what]
+    case 'web':
+      return `Open in Browser: ${a.text}`
+    case 'place':
+      return `Find on the map: ${a.text}`
     case 'perf':
       return `Turn ${{ lowPower: 'Low Power', reduceMotion: 'Reduce Motion', reduceTransparency: 'Reduce Transparency' }[a.key]} ${a.on ? 'on' : 'off'}`
     case 'eink':
@@ -108,13 +151,58 @@ export fn describeAction(a: Action): string {
       return 'Lock the device'
   }
 }
-fn perform(a: Action) {
+export type TextAction = Extract<Action, { text: string }>
+const TEXT_TYPES: string[] = ['toast', 'speak', 'remind', 'note', 'task', 'finishTask', 'journal', 'web', 'place']
+export const hasText = (a: Action): a is TextAction => TEXT_TYPES.includes(a.type)
+# Text a routine needs before it can be saved.
+export const needsText = (a: Action): boolean => hasText(a) and not a.text.trim()
+/** Does one step. A note is saved by the Notes code, which loads only when it is needed. */
+export fn perform(a: Action): void | Promise<void> {
   switch a.type {
     case 'openApp':
       commands.openApp(a.appId)
       break
     case 'closeAll':
       commands.closeAll()
+      break
+    case 'closeOthers':
+      commands.closeOthers()
+      break
+    case 'focus':
+      turnFocusOn({ minutes: a.minutes or null })
+      break
+    case 'remind':
+      if not reminders.add(parseReminder(a.text)) {
+        throw new Error('That reminder has no text.')
+      }
+      break
+    case 'note':
+      return import('../apps/NoteEditor').then(m => { m.addNote(a.text) })
+    case 'task': {
+      const r = parseReminder(a.text)
+      addTask(r.title, r.at)
+      break
+    }
+    case 'finishTask':
+      finishTask(a.text)
+      break
+    case 'workout':
+      if not fitness.add({ kind: a.kind, minutes: a.minutes, date: localDay(), note: '' }) {
+        throw new Error('That workout could not be saved.')
+      }
+      break
+    case 'journal':
+      if not vaultOpen() {
+        throw new Error('Unlock Veynor first.')
+      }
+      return import('../apps/JournalEntries').then(m => { m.addJournalEntry(a.text) })
+    case 'playback':
+      return playback(a.what)
+    case 'web':
+      commands.openApp('browser', { id: a.text })
+      break
+    case 'place':
+      commands.openApp('maps', { id: a.text })
       break
     case 'perf':
       commands.setPerf({ [a.key]: a.on })
@@ -153,7 +241,15 @@ export fn runRoutine(id: string, why = 'Run by hand'): string {
     return 'Unlock Veynor to run routines.'
   }
   const ordered = [...r.actions.filter(a => a.type != 'lock'), ...r.actions.filter(a => a.type == 'lock')]
-  ordered.forEach(perform)
+  ordered.forEach(a => {
+    # One step that fails must not stop the others.
+    const failed = (e: unknown) => commands.toast(`${r.name}: ${(e as Error).message}`)
+    try {
+      perform(a)?.catch(failed)
+    } catch e {
+      failed(e)
+    }
+  })
   const result = `${r.name}: ${r.actions.length ? r.actions.map(describeAction).join(', ') : 'nothing to do'}.`
   const now = Date.now()
   save({

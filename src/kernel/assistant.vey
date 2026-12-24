@@ -13,16 +13,18 @@ import { DEFAULT_LOCAL_MODEL, isLocalModel } from './localLlm'
 # The model can act on the OS by putting a line
 # starting with "/run " in its reply; the client executes it through the same
 # offline brain, so the model can never do more than a typed command could.
-export interface AssistantConfig { online: boolean; endpoint: string; voice: boolean; local: boolean; localModel: string }
+export interface AssistantConfig { online: boolean; endpoint: string; voice: boolean; local: boolean; localModel: string; workflow: boolean }
 const prefs = storageFor('system.prefs')
 const secrets = secureStorageFor('system.assistant')
 export const DEFAULT_ENDPOINT = NIGHT_CHAT_ENDPOINT
 const read = (): AssistantConfig => {
   const raw = prefs.get<Partial<AssistantConfig> | null>('assistant', null)
   const c = raw and typeof raw == 'object' ? raw : {}
-  return { online: c.online == true, endpoint: typeof c.endpoint == 'string' and c.endpoint and c.endpoint != LEGACY_NIGHT_CHAT_ENDPOINT ? c.endpoint : DEFAULT_ENDPOINT, voice: c.voice == true, local: c.local == true, localModel: isLocalModel(c.localModel) ? c.localModel : DEFAULT_LOCAL_MODEL }
+  return { online: c.online == true, endpoint: typeof c.endpoint == 'string' and c.endpoint and c.endpoint != LEGACY_NIGHT_CHAT_ENDPOINT ? c.endpoint : DEFAULT_ENDPOINT, voice: c.voice == true, local: c.local == true, localModel: isLocalModel(c.localModel) ? c.localModel : DEFAULT_LOCAL_MODEL, workflow: c.workflow != false }
 }
 export const assistantConfig = createStore<AssistantConfig>(read())
+/** Read from storage each time: Settings can be another window. */
+export const workflowAiOn = (): boolean => read().workflow
 export const assistantSettings = {
   set(patch: Partial<AssistantConfig>) {
     if patch.localModel != undefined and not isLocalModel(patch.localModel) {

@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+
+# Several Veynor windows open at once (the Linux desktop) must not undo each other's saves.
+const values = new Map<string, string>()
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => { values.set(key, String(value)) },
+  removeItem: (key: string) => values.delete(key),
+  clear: () => values.clear(),
+} })
+let onStorage: (e: { key: string }) => void = () => {}
+;(globalThis as { window?: unknown }).window = { addEventListener: (_: string, l: typeof onStorage) => { onStorage = l } }
+const vault = await import('../src/kernel/vault.vey')
+
+# Two Veynor windows share storage but each holds its own copy. `other` plays the second window: it writes a real encrypted blob.
+const settle = () => new Promise(r => setTimeout(r, 60))
+async fn otherWindowWrites(appId: string, record: Record<string, unknown>) {
+  const mine = values.get(`veynor-vault:data:${appId}`)
+  const before = store(appId).get('items', [])
+  store(appId).set('items', record.items)
+  await settle()
+  const theirs = values.get(`veynor-vault:data:${appId}`)!
+  store(appId).set('items', before)
+  await settle()
+  if mine { values.set(`veynor-vault:data:${appId}`, mine) }
+  values.set(`veynor-vault:data:${appId}`, theirs)
+  onStorage({ key: `veynor-vault:data:${appId}` })
+  await settle()
+}
+const store = (appId: string) => vault.secureStorageFor(appId)
+after(() => vault.closeVault())
+
+test('a save in another window shows up here, so the next save here keeps it', async () => {
+  await vault.createVault('1234')
+  await vault.openVault('1234')
+  let shown: string[] = []
+  let otherApp = 0
+  vault.onVaultOpen(() => { shown = store('reminders').get<string[]>('items', []) })
+  vault.onVaultOpen(() => { store('wallet').get('items', []); otherApp++ })
+  const runs = otherApp
+  store('reminders').set('items', ['mine'])
+  await settle()
+  await otherWindowWrites('reminders', { items: ['mine', 'theirs'] })
+  assert.deepEqual(shown, ['mine', 'theirs'])
+  assert.deepEqual(store('reminders').get('items', []), ['mine', 'theirs'])
+  assert.equal(otherApp, runs)   // apps that do not use reminders are left alone
+})
+
+test('a save made here while reading is kept', async () => {
+  onStorage({ key: 'veynor-vault:data:reminders' })
+  store('reminders').set('items', ['newest'])
+  await settle()
+  assert.deepEqual(store('reminders').get('items', []), ['newest'])
+})
+
+test('unlocking keeps alarms, timers and playlists on disk', async () => {
+  values.set('veynor:clock:schedule', '{"alarms":[1]}')
+  values.set('veynor:music.library:playlists', '["a"]')
+  values.set('veynor:todo:items', '["old plain task"]')
+  await vault.openVault('1234')
+  assert.equal(values.get('veynor:clock:schedule'), '{"alarms":[1]}')
+  assert.equal(values.get('veynor:music.library:playlists'), '["a"]')
+  assert.equal(values.has('veynor:todo:items'), false)
+  assert.deepEqual(store('todo').get('items', []), ['old plain task'])
+})
+
+test('closing a window waits for the last words to be stored', async () => {
+  const off = vault.onBeforeVaultClose(() => store('notes').set('items', ['last words']))
+  await vault.flushVault()
+  off()
+  const stored = values.get('veynor-vault:data:notes')!
+  await vault.closeVault()
+  assert.equal(values.get('veynor-vault:data:notes'), stored)
+  await vault.openVault('1234')
+  assert.deepEqual(store('notes').get('items', []), ['last words'])
+})

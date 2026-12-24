@@ -22,6 +22,18 @@ Veynor installs NEXT TO your current desktop. It never erases your disk or files
      veynor-make-default
    It refuses until step 4 passed and you have logged into Veynor at least once.
 
+WORKFLOW AI (optional, free)
+  Assistant > Workflows turns a goal into steps you check before they run. Clear requests work
+  without AI. For the rest, the installer or Settings > Connected services can add a small model. It runs
+  only on this computer. Setup is a free 0.8 GB download. While it thinks it uses about 1 GB of
+  memory (never more than 2 GB), then none.
+  Add it:  bash veynor-install.sh --ai      Remove it:  ~/.local/share/veynor-linux/veynor-ai remove
+
+UPDATES
+  Settings > About tells you when a newer version is on GitHub. It asks GitHub only for the
+  newest version number, and you can turn that off there. Nothing installs by itself: close your
+  Veynor windows, download the new version, unpack it and run  bash veynor-install.sh  again.
+
 THE WAY BACK
   • Back to your old login desktop:   veynor-make-default --undo
   • Screen broken? Press Ctrl+Alt+F3, log in with your username and password, type:

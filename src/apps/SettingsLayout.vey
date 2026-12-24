@@ -1,3 +1,4 @@
+import { isNewer, releases } from '../kernel/releaseCheck'
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AppTarget } from '../kernel/system'
 import { Icon } from '../shell/icons'
@@ -30,6 +31,7 @@ export fn SettingsLayout({ children, target, initialCompact = false }: { childre
     setDetail(true)
   }
   const current = SETTINGS_CATEGORIES.find(item => item.id == active)!
+  const updateOut = releases.use(s => isNewer(s.newest))
   const showList = not compact or not detail
   const showContent = not compact or detail
   return <CategoryContext.Provider value={active}><div ref={root} className={`settings-layout${compact ? ' compact' : ''}`}>
@@ -37,10 +39,11 @@ export fn SettingsLayout({ children, target, initialCompact = false }: { childre
       setSelection({ category: item.id, target })
       setDetail(true)
     }}>
-      <span className="settings-category-icon"><Icon name={item.icon} size={19} /></span><span className="settings-category-copy"><span>{item.name}</span>{compact and <small>{item.detail}</small>}</span><Icon name="chevron" size={13} />
+      <span className="settings-category-icon"><Icon name={item.icon} size={19} /></span><span className="settings-category-copy"><span>{item.name}</span>{compact and <small>{item.detail}</small>}</span>{item.id == 'about' and updateOut and <span className="settings-update-dot" role="img" aria-label="Update available" />}<Icon name="chevron" size={13} />
     </button>)}</nav>}
     <div className="settings-content" hidden={not showContent}>
       {compact and <button className="settings-back" onClick={() => setDetail(false)}><Icon name="back" size={16} weight={2} />Settings</button>}
+      {updateOut and active != 'about' and <button className="settings-update" onClick={() => setSelection({ category: 'about', target })}><span className="settings-update-dot" aria-hidden="true" /><span>Veynor OS {releases.get().newest} is out</span><span className="muted">See how to update</span><Icon name="chevron" size={13} /></button>}
       <header className="settings-category-heading"><h2>{current.name}</h2><p>{current.detail}</p></header>{children}
     </div>
   </div></CategoryContext.Provider>

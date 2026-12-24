@@ -31,6 +31,11 @@ journalStore.subscribe(() => {
 })
 const prompts = ['What felt meaningful today?', 'What are you carrying that you can put down?', 'What is one small win from today?', 'What do you want tomorrow-you to remember?']
 const saveEntry = (entry: JournalEntry) => journalStore.set(state => ({ entries: [{ ...entry, updated: Date.now() }, ...state.entries.filter(item => item.id != entry.id)] }))
+/** Used by routines and workflows. */
+export fn addJournalEntry(body: string) {
+  const now = Date.now()
+  saveEntry({ id: crypto.randomUUID(), title: '', body, mood: '😐', created: now, updated: now })
+}
 export default fn Journal({ target, windowId }: AppProps) {
   const entries = journalStore.use(state => state.entries)
   const [editing, setEditing] = useState<JournalEntry | null>(() => target ? journalStore.get().entries.find(entry => entry.id == target.id) ?? null : null)

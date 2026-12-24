@@ -4,6 +4,7 @@ import 'leaflet/dist/leaflet.css'
 import { createStore } from '../kernel/store'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
 import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
+import { useAppNavigation } from '../kernel/navigation'
 import { Icon } from '../shell/icons'
 
 # Maps on OpenStreetMap: free, no account, no API key. Search uses Nominatim
@@ -57,7 +58,7 @@ fn describeStep(s: { maneuver: { type: string; modifier?: string }; name: string
       return `${s.maneuver.type[0].toUpperCase()}${s.maneuver.type.slice(1)} ${dir}${road}`.trim()
   }
 }
-export default fn Maps({ appId }: AppProps) {
+export default fn Maps({ appId, target, windowId }: AppProps) {
   const el = useRef<HTMLDivElement>(null)
   const map = useRef<L.Map | null>(null)
   const layers = useRef<L.LayerGroup | null>(null)
@@ -114,8 +115,8 @@ export default fn Maps({ appId }: AppProps) {
     }
   }, [results, selected, me, route])
   const online = async () => hasPermission(appId, 'network') or (await requestPermission(appId, 'network'))
-  const search = async () => {
-    if not query.trim() or not (await online()) {
+  const search = async (text = query) => {
+    if not text.trim() or not (await online()) {
       return
     }
     setStatus('Searching…')
@@ -158,6 +159,9 @@ export default fn Maps({ appId }: AppProps) {
       resolve(null)
     }, { enableHighAccuracy: true, timeout: 15_000 }))
   }
+  # A workflow or routine can open Maps on a place.
+  useEffect(() => { if target?.id { setQuery(target.id); void search(target.id) } }, [])
+  useAppNavigation(windowId, ({ id }) => { if id { setQuery(id); void search(id) } })
   const directions = async (to: Place, how = mode) => {
     if not (await online()) {
       return

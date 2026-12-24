@@ -7,6 +7,7 @@ import gc
 import importlib.machinery
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 import weakref
@@ -74,6 +75,12 @@ class Object:
 
     def add(self, child):
         self.child = child
+
+    def get_child(self):
+        return self.child
+
+    def reload(self):
+        self.reloads = self.__dict__.get('reloads', 0) + 1
 
     def destroy(self):
         # GTK drops the handlers of destroyed widgets itself, but not those of other objects.
@@ -177,6 +184,115 @@ class CloseTest(unittest.TestCase):
                                             page().kw['user_content_manager'].handlers.values()))
         finally:
             gc.enable()
+
+
+class EngineTest(unittest.TestCase):
+    def setUp(self):
+        self.module = load()
+        self.timers = []
+        self.module.GLib.timeout_add = lambda _ms, run: self.timers.append(run)
+        self.app = self.module.Workspace()
+        self.app.context, self.app.device_key, self.app.native = object(), 'key', []
+
+    def page(self, tool):
+        self.app.open_tool(tool)
+        return self.app.windows[tool].child
+
+    def test_everyday_apps_share_one_engine(self):
+        notes = self.page('notes')
+        self.assertIs(notes.kw['web_context'], self.app.context)
+        for tool in ('calculator', 'settings', 'maps'):
+            page = self.page(tool)
+            self.assertIs(page.kw['related_view'], notes)
+            self.assertNotIn('web_context', page.kw)
+
+    def test_drawing_mode_is_chosen_before_the_page_exists(self):
+        # Set afterwards, a window that shares an engine stays blank.
+        webkit = self.module.WebKit2
+        for gpu, expected in ((True, 0), (False, 1)):
+            webkit.Settings.reset_mock()
+            self.app.gpu = gpu
+            page = self.page('maps' if gpu else 'music')
+            self.assertIs(page.kw['settings'], webkit.Settings.return_value)
+            self.assertEqual(webkit.Settings.return_value.set_hardware_acceleration_policy.call_count, expected)
+
+    def test_websites_ai_and_camera_never_share(self):
+        self.page('notes')
+        for tool in ('browser', 'app-shop', 'assistant', 'second-brain', 'subtitles', 'camera', 'gesture-lab'):
+            self.assertNotIn('related_view', self.page(tool).kw)
+
+    def test_nobody_joins_the_engine_of_a_website(self):
+        self.page('browser')
+        self.assertNotIn('related_view', self.page('notes').kw)
+
+    def test_sharing_goes_on_after_the_first_window_closes(self):
+        self.page('notes')
+        maps = self.page('maps')
+        self.app.windows['notes'].destroy()
+        self.assertIs(self.page('calculator').kw['related_view'], maps)
+
+    def test_close_others_keeps_the_window_that_asked(self):
+        for tool in ('notes', 'maps', 'assistant'):
+            page = self.page(tool)
+        page.get_uri = lambda: self.module.URL
+        message = types.SimpleNamespace(is_string=lambda: True, to_string=lambda: 'close-others')
+        self.app.on_message('assistant', page, types.SimpleNamespace(get_js_value=lambda: message))
+        for run in self.timers:
+            run()
+        self.assertEqual(list(self.app.windows), ['assistant'])
+
+    def test_only_settings_opens_the_update_page_and_only_that_page(self):
+        opened = self.module.Gio.AppInfo.launch_default_for_uri
+        opened.reset_mock()
+        for tool, text in (('notes', 'get-update'), ('settings', 'get-update:https://example.com')):
+            self.say(tool, text)
+        opened.assert_not_called()
+        self.say('settings', 'get-update')
+        opened.assert_called_once_with('https://github.com/2amcases/veynor-os/releases/latest', None)
+
+    def say(self, tool, text):
+        page = self.page(tool)
+        page.get_uri = lambda: self.module.URL
+        message = types.SimpleNamespace(is_string=lambda: True, to_string=lambda: text)
+        self.app.on_message(tool, page, types.SimpleNamespace(get_js_value=lambda: message))
+
+    def test_a_closing_window_waits_until_its_page_has_saved(self):
+        self.page('notes')
+        window = self.app.windows['notes']
+        self.app.close_window('notes')
+        self.assertIn('notes', self.app.windows)          # hidden, still saving
+        self.app.finish_closing('notes', window)           # the page answered
+        self.assertNotIn('notes', self.app.windows)
+        self.page('notes')
+        again = self.app.windows['notes']
+        for run in self.timers:
+            run()                                          # the old window's time limit leaves the new one alone
+        self.assertIs(self.app.windows['notes'], again)
+
+    def test_opening_an_app_that_is_still_closing_keeps_it(self):
+        self.page('notes')
+        window = self.app.windows['notes']
+        self.app.close_window('notes')
+        self.app.open_tool('notes')
+        self.app.finish_closing('notes', window)
+        self.assertIs(self.app.windows['notes'], window)
+
+    def test_a_stopped_engine_restarts_once_and_never_loops(self):
+        page = self.page('notes')
+        self.app.on_engine_stopped('notes', page)
+        self.app.on_engine_stopped('notes', page)
+        self.assertEqual(page.reloads, 1)
+
+    def test_only_a_real_graphics_driver_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            drm = Path(folder)
+            self.assertFalse(self.module.has_gpu(drm))
+            for number, driver, expected in ((128, 'virtio-pci', False), (129, 'i915', True)):
+                (drm / driver).mkdir()
+                node = drm / f'renderD{number}' / 'device'
+                node.mkdir(parents=True)
+                (node / 'driver').symlink_to(drm / driver)
+                self.assertEqual(self.module.has_gpu(drm), expected)
 
 
 if __name__ == '__main__':

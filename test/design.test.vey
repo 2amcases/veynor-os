@@ -6,6 +6,7 @@ import { AppPage, StatusNotice, titleCollapsed } from '../src/apps/ui'
 import { SETTINGS_CATEGORIES, settingsCategoryFor } from '../src/apps/settingsNavigation'
 import { buildSearchCatalog, SEARCH_SETTINGS } from '../src/kernel/searchCatalog'
 import { contrastRatio } from '../src/kernel/theme'
+import { releases } from '../src/kernel/releaseCheck'
 
 test('search destinations select their settings category before rendering hidden groups', () => {
   const catalog = buildSearchCatalog({ unlocked: true, apps: [{ id: 'settings', name: 'Settings', icon: '' }] })
@@ -69,4 +70,18 @@ test('the large app title collapses only after real scrolling', () => {
   assert.equal(titleCollapsed(8), false)
   assert.equal(titleCollapsed(9), true)
   assert.match(renderToStaticMarkup(<AppPage title="Notes"><p>Body</p></AppPage>), /<header class="app-header"><div><h1>Notes<\/h1>/)
+})
+
+test('a newer version shows on every Settings page, and never when up to date', () => {
+  const page = (id: string) => renderToStaticMarkup(<SettingsLayout target={{ id }}><SettingsGroup category="storage"><span>Storage form</span></SettingsGroup></SettingsLayout>)
+  assert.doesNotMatch(page('Storage'), /is out|Update available/)
+  releases.set({ newest: '99.0.0' })
+  try {
+    assert.match(page('Storage'), /Veynor OS 99\.0\.0 is out/)
+    assert.match(page('Software update'), /<h2>About<\/h2>/)
+    assert.doesNotMatch(page('Software update'), /See how to update/)
+    assert.match(page('Software update'), /Update available/)
+  } finally {
+    releases.set({ newest: null })
+  }
 })

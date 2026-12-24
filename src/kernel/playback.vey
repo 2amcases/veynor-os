@@ -1,0 +1,58 @@
+import { media, player } from './media'
+
+# Play, pause and next from a workflow or routine. On the Linux desktop the song plays in another
+# Veynor window (its own page), so ask the other windows when nothing is loaded in this one.
+export type Playback = 'play' | 'pause' | 'next'
+interface Message { ask?: Playback; did?: true; id: string }
+const channel = typeof BroadcastChannel == 'undefined' ? null : new BroadcastChannel('veynor-playback')
+# Node keeps running while a channel is open; browsers have no unref.
+;(channel as { unref?: () => void } | null)?.unref?.()
+
+async fn here(what: Playback): Promise<boolean> {
+  const { track } = player.get()
+  if not track {
+    return false
+  }
+  if what == 'next' {
+    if track.appId == 'music' {
+      (await import('./music')).musicControls.next()
+    } else {
+      media.skip(30)
+    }
+  } else {
+    media.toggle(what == 'play')
+  }
+  return true
+}
+const waiting = new Map<string, () => void>()
+channel?.addEventListener('message', e => {
+  const m = (e as MessageEvent<Message>).data
+  if m?.did {
+    waiting.get(m.id)?.()
+  } elif m?.ask {
+    void here(m.ask).then(ok => {
+      if ok {
+        channel.postMessage({ did: true, id: m.id })
+      }
+    })
+  }
+})
+export async fn playback(what: Playback): Promise<void> {
+  if await here(what) {
+    return
+  }
+  const id = crypto.randomUUID()
+  const answered = channel ? await new Promise<boolean>(resolve => {
+    const done = (ok: boolean) => {
+      clearTimeout(timer)
+      waiting.delete(id)
+      resolve(ok)
+    }
+    const timer = setTimeout(() => done(false), 1000)
+    waiting.set(id, () => done(true))
+    channel.postMessage({ ask: what, id })
+  }) : false
+  if not answered {
+    throw new Error('Nothing is loaded to play. Open Music, Podcasts or Audiobooks and pick something first.')
+  }
+}

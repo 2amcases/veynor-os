@@ -33,6 +33,16 @@ export default fn SmartSearch() {
   const results = useMemo(() => searchDocuments(catalog, deferredQuery, filter), [catalog, deferredQuery, filter])
   const active = Math.min(selected, results.length - 1)
   const close = () => commands.toggleSearch(false)
+  # Three words or more can be a goal. This opens the plan to check; it never runs anything.
+  const goal = query.trim()
+  const canPlan = goal.split(/\s+/).length >= 3
+  const plan = () => {
+    if system.get().locked {
+      return
+    }
+    close()
+    commands.openApp('assistant', { id: `plan:${goal}` })
+  }
   const open = (result: SearchResult) => {
     if system.get().locked {
       return
@@ -97,9 +107,16 @@ export default fn SmartSearch() {
         if event.nativeEvent.isComposing {
           return
         }
-        if event.key == 'ArrowDown' or event.key == 'ArrowUp' {
+        if event.key == 'Escape' {
+          # A search field uses Esc to clear itself first, so the window never closed.
+          event.preventDefault()
+          close()
+        } elif event.key == 'ArrowDown' or event.key == 'ArrowUp' {
           event.preventDefault()
           setSelected(Math.max(0, Math.min(results.length - 1, active + (event.key == 'ArrowDown' ? 1 : -1))))
+        } elif event.key == 'Enter' and canPlan and not results.length {
+          event.preventDefault()
+          plan()
         } elif event.key == 'Enter' and results[active] {
           event.preventDefault()
           open(results[active])
@@ -116,7 +133,8 @@ export default fn SmartSearch() {
       <span className="search-result-copy"><strong>{result.title}</strong><span>{result.subtitle}</span>{result.preview and <span className="search-preview">{result.preview}</span>}</span>
       <span className="search-result-arrow" aria-hidden="true"><Icon name="arrow-up-right" size={16} /></span>
     </button>)}</div>
-    {not results.length and <div className="search-empty"><span aria-hidden="true"><Icon name="search" size={40} weight={1.5} /></span><strong>{query.trim() ? 'Nothing found yet' : `No ${SEARCH_FILTERS.find(item => item.id == filter)?.label.toLowerCase()} yet`}</strong><p>Try a shorter word or a different category.{filter == 'files' and ' Import files in Files to search their names.'}</p></div>}
+    {canPlan and <button className="search-result search-plan" onClick={plan}><span className="search-result-icon" aria-hidden="true"><Icon name="assistant" size={20} /></span><span className="search-result-copy"><strong>Plan it: {goal}</strong><span>See the steps first. Nothing runs until you say so.</span></span></button>}
+    {not results.length and not canPlan and <div className="search-empty"><span aria-hidden="true"><Icon name="search" size={40} weight={1.5} /></span><strong>{query.trim() ? 'Nothing found yet' : `No ${SEARCH_FILTERS.find(item => item.id == filter)?.label.toLowerCase()} yet`}</strong><p>Try a shorter word or a different category.{filter == 'files' and ' Import files in Files to search their names.'}</p></div>}
     <footer className="search-footer"><span>↑ ↓ to select · Enter to open · Esc to close</span><kbd>⌘ / Ctrl K</kbd></footer>
   </div></dialog>
 }

@@ -46,6 +46,9 @@ RESTORED = DATA / 'passcode-restored'
 ORIGIN = '127.0.0.1:47653'
 URL = 'http://' + ORIGIN + '/'
 ICON = Path.home() / '.local' / 'share' / 'veynor-linux' / 'mark.png'
+AI = Path.home() / '.local' / 'share' / 'veynor-linux' / 'veynor-ai'          # optional on-device AI for workflows
+AI_KEY = Path.home() / '.local' / 'share' / 'veynor-ai' / 'key'
+ALERTS = Path.home() / '.local' / 'share' / 'veynor-linux' / 'veynor-alerts'  # reminders with every window closed
 TOOL_ID = re.compile(r'^[a-z0-9-]{1,40}$')
 ALIASES = {'search': 'launcher', 'workspace': 'launcher'}
 GESTURE_COMMANDS = {'gesture-on', 'gesture-off', 'gesture-pause', 'gesture-toggle'}
@@ -53,12 +56,18 @@ GESTURE_COMMANDS = {'gesture-on', 'gesture-off', 'gesture-pause', 'gesture-toggl
 HAND_SOCKET = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'veynor-hand.sock'
 HUD = 'gesture-hud'
 HUD_SIZE = (340, 46)
+# These keep a browser engine of their own: they show other people's websites, run an AI model or
+# use the camera. Every other app shares one engine, which saves about 90 MB or more per window.
+OWN_ENGINE = {'browser', 'app-shop', 'assistant', 'second-brain', 'subtitles', 'live-translate', 'camera', 'gesture-lab', HUD}
+# Virtual screens. WebKit's graphics layers are drawn by the processor there, and cost about 80 MB per window.
+VIRTUAL_GPUS = {'virtio-pci', 'virtio_gpu', 'bochs-drm', 'qxl', 'cirrus', 'simple-framebuffer'}
 WINDOW_IDENTITIES = {
     'launcher': ('Smart Search', 'VeynorSmartSearch', 'system-search'),
     'notes': ('Notes', 'VeynorNotes', 'accessories-text-editor'),
     'gesture-lab': ('Gesture Control', 'VeynorGestureControl', 'input-mouse'),
 }
 SIZES = {'launcher': (760, 560), 'settings': (980, 680), 'notes': (980, 680)}
+UPDATE_PAGE = 'https://github.com/2amcases/veynor-os/releases/latest'
 LINUX_TOOLS = {
     'files': ('veynor-native-files.desktop', 'thunar.desktop'),
     'terminal': ('veynor-native-terminal.desktop', 'xfce4-terminal.desktop'),
@@ -122,6 +131,13 @@ def tool_url(tool, target=None):
     return URL + '#' + urllib.parse.urlencode(query)
 
 
+def has_gpu(drm=Path('/sys/class/drm')):
+    # True if any graphics card has a real driver (not a virtual machine's screen).
+    drivers = {os.path.basename(os.path.realpath(node / 'device' / 'driver'))
+               for node in drm.glob('renderD*') if (node / 'device' / 'driver').exists()}
+    return bool(drivers - VIRTUAL_GPUS)
+
+
 class Tray:
     """Tray icon while desktop gestures are on or paused: shows the camera state, pauses in one click."""
     def __init__(self, app):
@@ -176,6 +192,10 @@ class Workspace(Gtk.Application):
         super().__init__(application_id='org.veynor.Workspace',
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.windows = {}
+        self.ai_started = False
+        self.alerts_lock = threading.Lock()
+        self.engine_crashes = {}
+        self.gpu = True
         self.context = None
         self.server = None
         self.lock = None
@@ -227,6 +247,7 @@ class Workspace(Gtk.Application):
         self.expected_entry = match[1] if match else None
         self.device_key = device_key()
         self.native = native_apps()
+        self.gpu = has_gpu()
         GLib.timeout_add_seconds(5, self.keep_hand_link)
         self.watch_screen_lock()
 
@@ -234,6 +255,7 @@ class Workspace(Gtk.Application):
         self.gesture_mode = 'off'
         self.close_hud()
         self.local_tracker_stop()
+        self.ai_stop()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -272,6 +294,8 @@ class Workspace(Gtk.Application):
                 view = existing.get_child()
                 view.load_uri(tool_url(tool, target))
                 view.reload()  # a fragment change alone does not reload the page
+            existing.closing = False   # opened again while it was still saving: keep it
+            existing.show()
             existing.present()
             return
         ucm = WebKit2.UserContentManager()
@@ -286,11 +310,17 @@ class Workspace(Gtk.Application):
             ucm.connect('script-message-received::veynorImport',
                         lambda *_: IMPORT.exists() and IMPORT.rename(DATA / 'import.done.json'))
             ucm.register_script_message_handler('veynorImport')
-        view = WebKit2.WebView(web_context=self.context, user_content_manager=ucm)
+        shared = None if tool in OWN_ENGINE else next(
+            (w.get_child() for t, w in self.windows.items() if t not in OWN_ENGINE), None)
+        engine = {'related_view': shared} if shared else {'web_context': self.context}
+        settings = WebKit2.Settings()
+        if not self.gpu:
+            # Before the page exists: set later, a window that shares an engine stays blank.
+            settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+        view = WebKit2.WebView(user_content_manager=ucm, settings=settings, **engine)
         bridge = ucm.connect('script-message-received::veynorDesktop',
                              lambda _m, result: self.on_message(tool, view, result))
         ucm.register_script_message_handler('veynorDesktop')
-        settings = view.get_settings()
         settings.set_enable_developer_extras(False)
         settings.set_enable_media_stream(True)
         settings.set_enable_webrtc(False)
@@ -298,6 +328,8 @@ class Workspace(Gtk.Application):
         view.connect('permission-request', self.on_permission)
         view.connect('decide-policy', self.on_policy)
         view.connect('load-changed', self.on_load)
+        if tool != HUD:
+            view.connect('web-process-terminated', lambda v, _reason: self.on_engine_stopped(tool, v))
 
         identity = WINDOW_IDENTITIES.get(tool)
         title, window_class, icon = identity or ('Veynor', 'veynor-workspace', None)
@@ -322,13 +354,43 @@ class Workspace(Gtk.Application):
             ucm.disconnect(bridge)
             self.tool_closed(tool)
         win.connect('destroy', closed)
+        win.connect('delete-event', lambda *_: self.close_window(tool) or True)
         self.windows[tool] = win
         view.load_uri(tool_url(tool, target))
         win.show_all()
         win.present()
 
+    def close_window(self, tool):
+        # Encrypting takes a moment, so a window closed right after typing lost its last words.
+        # Hide it at once, let the page store everything, then close it for real.
+        win = self.windows.get(tool)
+        if win is None or getattr(win, 'closing', False) is True:
+            return
+        if tool == HUD:
+            win.destroy()
+            return
+        win.closing = True
+        win.hide()
+        win.get_child().evaluate_javascript('window.__veynorFlush && window.__veynorFlush()', -1, None, None, None, None, None)
+        GLib.timeout_add(1500, lambda: self.finish_closing(tool, win) or False)   # a page that never answers
+
+    def finish_closing(self, tool, win):
+        if win is not None and self.windows.get(tool) is win and getattr(win, 'closing', False) is True:
+            win.destroy()
+
+    def on_engine_stopped(self, tool, view):
+        # Apps that share an engine all stop together, so each one opens its page again.
+        # An app that stops twice within a minute stays stopped, so it cannot loop.
+        now = time.monotonic()
+        last = self.engine_crashes.get(tool)
+        self.engine_crashes[tool] = now
+        if last is None or now - last > 60:
+            view.reload()
+
     def tool_closed(self, tool):
         self.windows.pop(tool, None)
+        if tool == 'assistant':
+            self.ai_stop()
         if tool == 'gesture-lab':
             if self.gesture_mode == 'on':
                 self.gesture_command('gesture-pause')
@@ -397,9 +459,29 @@ class Workspace(Gtk.Application):
             RESTORED.touch(mode=0o600)
             GLib.timeout_add(1500, lambda: self.quit() or False)
         elif message == 'close':
-            win = self.windows.get(tool)
-            if win is not None:
-                win.destroy()
+            self.close_window(tool)
+        elif message == 'flushed':
+            self.finish_closing(tool, self.windows.get(tool))
+        elif message == 'ai-start' and tool == 'assistant':
+            self.ai_started = True
+            self.ai_run('start', tool)
+        elif message in ('ai-status', 'ai-remove', 'ai-setup') and tool == 'settings':
+            if message == 'ai-setup':
+                self.ai_setup()
+            else:
+                self.ai_run(message[3:], tool)
+        elif message.startswith('alerts:') and len(message) < 200_000:
+            self.save_alerts(message[len('alerts:'):])
+        elif message == 'close-others':
+            # A workflow step or "close others": every app window but the one asking.
+            for name in [n for n in self.windows if n not in (tool, HUD)]:
+                self.close_window(name)
+        elif message == 'get-update' and tool == 'settings':
+            # Settings found a newer release. One fixed address, never one from the page.
+            try:
+                Gio.AppInfo.launch_default_for_uri(UPDATE_PAGE, None)
+            except GLib.Error as error:
+                print(f'Veynor could not open the download page: {error.message}', file=sys.stderr)
         elif message.startswith('native:'):
             # Only apps from the host's own list, never an arbitrary id from the page.
             app_id = message[7:]
@@ -538,6 +620,57 @@ class Workspace(Gtk.Application):
                 return False
             GLib.idle_add(deliver)
         threading.Thread(target=work, daemon=True).start()
+
+    # ── On-device AI for workflows (optional; see veynor-ai) ──
+    def ai_run(self, action, tool):
+        """Run one fixed veynor-ai action, then tell the window that asked how things stand."""
+        def work():
+            code = run_cmd([str(AI), action], 60)[0] if AI.exists() and action != 'status' else 0
+            _, out, _ = run_cmd([str(AI), 'status'], 15) if AI.exists() else (1, '', '')
+            try:
+                state = json.loads(out)
+            except ValueError:
+                state = {'installed': False, 'model': False, 'running': False, 'megabytes': 0}
+            state.update(available=AI.exists(), ok=code == 0)
+            if action == 'start' and code == 0:
+                # Only the Assistant gets the runner's address and key, and only after it started.
+                try:
+                    state.update(url='http://127.0.0.1:47654', key=AI_KEY.read_text().strip())
+                except OSError:
+                    pass
+            def deliver():
+                win = self.windows.get(tool)
+                if win is not None:
+                    win.get_child().evaluate_javascript(
+                        f"window.dispatchEvent(new CustomEvent('veynor-ai', {{detail: {json.dumps(state)}}}))", -1, None, None, None, None, None)
+                return False
+            GLib.idle_add(deliver)
+        threading.Thread(target=work, daemon=True).start()
+
+    def ai_setup(self):
+        # A terminal shows the download and can be stopped with Ctrl+C.
+        try:
+            Gio.Subprocess.new(['xfce4-terminal', '--title=Veynor AI setup', '--hold', '-x', str(AI), 'setup'], Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            print(f'Veynor could not open the AI setup: {error.message}', file=sys.stderr)
+
+    def ai_stop(self):
+        # Nobody can ask for a plan once the Assistant is closed, so give the memory back.
+        if self.ai_started:
+            self.ai_started = False
+            try:
+                Gio.Subprocess.new([str(AI), 'stop'], Gio.SubprocessFlags.NONE)
+            except GLib.Error:
+                pass
+
+    def save_alerts(self, raw):
+        # Reminders and timers for veynor-alerts, which checks every field again.
+        if not ALERTS.exists():
+            return
+        def work():
+            with self.alerts_lock:
+                run_cmd([str(ALERTS), 'save'], 30, stdin=raw)
+        threading.Thread(target=work, daemon=False).start()
 
     # ── Desktop gestures ──
     def gesture_command(self, command, notice=''):

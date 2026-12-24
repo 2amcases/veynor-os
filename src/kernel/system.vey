@@ -249,6 +249,11 @@ let appRouter: ((appId: string, target?: AppTarget) => boolean) | null = null
 export fn setAppRouter(router: ((appId: string, target?: AppTarget) => boolean) | null) {
   appRouter = router
 }
+# On that desktop the other windows are outside this page, so the host closes them.
+let closeOthersRouter: (() => void) | null = null
+export fn setCloseOthersRouter(router: (() => void) | null) {
+  closeOthersRouter = router
+}
 export const commands = {
   openApp(appId: string, target?: AppTarget): boolean {
     if not getApp(appId) {
@@ -324,6 +329,7 @@ export const commands = {
     announceClosed(closed)
   },
   closeOthers(keepId?: string | null) {
+    closeOthersRouter?.()
     const { windows, focused } = system.get()
     const keep = keepId ?? focused
     const victims = windows.filter(w => w.id != keep)

@@ -1,0 +1,94 @@
+#!/bin/bash
+# Veynor's on-device AI for workflows: optional, and everything stays on this computer.
+#   veynor-ai setup    download the AI runner (llama.cpp) and the small planning model (Llama 3.2 1B)
+#   veynor-ai status   one line of JSON for Settings
+#   veynor-ai start    start the runner (Veynor does this when you ask for a plan)
+#   veynor-ai stop     stop it, so it uses no memory
+#   veynor-ai remove   delete the runner and the model
+# No admin rights needed. All of it lives in ~/.local/share/veynor-ai.
+set -uo pipefail
+D="$HOME/.local/share/veynor-ai"
+RUNNER_URL=https://github.com/ggml-org/llama.cpp/releases/download/b13683/llama-b13683-bin-ubuntu-x64.tar.gz
+RUNNER_SHA=1281913e3e54566a8bb2f2bea9303f9554cabe8139c88d84626abd00757f29c3
+MODEL_URL=https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf
+MODEL_SHA=6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83
+PORT=47654
+UNIT=veynor-ai
+stop_with() { printf '\nVeynor AI: %s\n' "$*" >&2; exit 1; }
+yes_no() { if "$@"; then echo true; else echo false; fi; }
+installed() { [ -x "$D/bin/llama-server" ]; }
+has_model() { [ -f "$D/model.gguf" ]; }
+running() { systemctl --user is-active --quiet "$UNIT" 2>/dev/null; }
+ready() { curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; }
+
+# The runner has faster code for newer processors and picks one itself. Some virtual machines promise
+# AVX-512 but crash on it ("illegal instruction"), so try it once and set that code aside if it does.
+runs() { ( LD_LIBRARY_PATH="$D/bin" timeout 30 "$D/bin/llama-server" --list-devices ) >/dev/null 2>&1; }
+fit_processor() {
+  runs && return 0
+  mkdir -p "$D/unused"
+  for v in cannonlake cascadelake cooperlake icelake sapphirerapids skylakex zen4; do
+    [ ! -f "$D/bin/libggml-cpu-$v.so" ] || mv "$D/bin/libggml-cpu-$v.so" "$D/unused/"
+  done
+  runs
+}
+# fetch <address> <fingerprint> <file> <local copy or empty>: resumes, and keeps only the real file.
+fetch() {
+  if [ -n "$4" ]; then cp "$4" "$3.part" || stop_with "that file could not be read."
+  else curl -fL --proto '=https' -C - --progress-bar -o "$3.part" "$1" || stop_with "the download stopped. Run this again to carry on."; fi
+  if ! echo "$2  $3.part" | sha256sum -c --quiet - 2>/dev/null; then
+    rm -f "$3.part"; stop_with "the download is damaged or not the real file, so it was deleted. Try again."
+  fi
+  mv "$3.part" "$3"
+}
+setup() {
+  [ "$(uname -m)" = x86_64 ] || stop_with "this needs a 64-bit Intel or AMD PC."
+  mkdir -p "$D" && chmod 700 "$D"
+  if ! has_model; then
+    [ "$(df -Pk "$D" | awk 'NR==2 {print $4}')" -gt 2097152 ] || stop_with "setup needs 2 GB free (it keeps about 0.9 GB)."
+  fi
+  if ! installed; then
+    echo "1/2 Downloading the AI runner (25 MB)"
+    fetch "$RUNNER_URL" "$RUNNER_SHA" "$D/runner.tar.gz" "${VEYNOR_AI_RUNNER:-}"
+    rm -rf "$D/new" && mkdir "$D/new"
+    tar xzf "$D/runner.tar.gz" -C "$D/new" --strip-components=1 --no-same-owner && [ -x "$D/new/llama-server" ] ||
+      { rm -rf "$D/new" "$D/runner.tar.gz"; stop_with "the download could not be unpacked."; }
+    # Keep the server, its libraries and the licence; the other tools are not used.
+    find "$D/new" -maxdepth 1 ! -type d ! -name llama-server ! -name '*.so*' ! -name LICENSE -delete
+    rm -rf "$D/bin" "$D/runner.tar.gz"; mv "$D/new" "$D/bin"
+  fi
+  fit_processor || stop_with "the AI runner does not work on this computer. Remove it with: veynor-ai remove"
+  if ! has_model; then
+    echo "2/2 Downloading the planning model (0.8 GB). If it stops, run this again and it carries on."
+    fetch "$MODEL_URL" "$MODEL_SHA" "$D/model.gguf" "${VEYNOR_AI_MODEL:-}"
+  fi
+  [ -s "$D/key" ] || (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$D/key")
+  start || { stop; stop_with "the AI did not start."; }
+  stop
+  echo "Ready. Open Assistant, choose Workflows, and type a goal. Remove it any time in Settings, Connected services."
+}
+start() {
+  running && ready && return 0
+  installed && has_model && [ -s "$D/key" ] || return 1
+  systemctl --user stop "$UNIT" 2>/dev/null; systemctl --user reset-failed "$UNIT" 2>/dev/null
+  # Only this computer can reach it, only with the key, it never goes online, and it can use 2 GB at most.
+  systemd-run --user --quiet --collect --unit="$UNIT" -p MemoryMax=2G -p MemorySwapMax=0 -p Nice=5 \
+    -E LD_LIBRARY_PATH="$D/bin" "$D/bin/llama-server" --offline --model "$D/model.gguf" --host 127.0.0.1 --port "$PORT" \
+    --api-key-file "$D/key" --ctx-size 768 --parallel 1 --cache-ram 0 --no-webui --sleep-idle-seconds 30 || return 1
+  for _ in $(seq 1 80); do ready && return 0; running || return 1; sleep 0.5; done
+  return 1
+}
+stop() { systemctl --user stop "$UNIT" 2>/dev/null; return 0; }
+status() {
+  local kb; kb=$(du -sk "$D" 2>/dev/null | cut -f1)
+  printf '{"installed": %s, "model": %s, "running": %s, "megabytes": %d}\n' \
+    "$(yes_no installed)" "$(yes_no has_model)" "$(yes_no running)" "$(( ${kb:-0} / 1024 ))"
+}
+case "${1:-}" in
+  setup) setup ;;
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  remove) stop; rm -rf "${D:?}"; echo "The AI runner and model were removed." ;;
+  *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

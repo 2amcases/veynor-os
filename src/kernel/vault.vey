@@ -69,17 +69,72 @@ export async fn openVault(passcode: string): Promise<boolean> {
     }
   }
   migratePlaintext()
-  openListeners.forEach(l => l())
+  openListeners.forEach(tell)
   return true
 }
 
+# Veynor windows on the Linux desktop are separate pages that share this storage. Each keeps
+# its own decrypted copy, so without this the last window to save would undo what another
+# window had just saved. When another window writes an app's data, read it again here and run
+# only the listeners that use that app.
+const readers = new Map<string, Set<() => void>>()
+let reading: (() => void) | null = null
+fn tell(l: () => void) {
+  const before = reading
+  reading = l
+  try {
+    l()
+  } finally {
+    reading = before
+  }
+}
+const changes = new Map<string, number>()   # counts saves made in this window
+export fn syncFromOtherWindow(appId: string): Promise<void> {
+  const seen = changes.get(appId)
+  const next = (writes.get(appId) ?? Promise.resolve()).then(async () => {
+    const key = dataKey
+    if not key or appId.startsWith('system.') {
+      return
+    }
+    const raw = localStorage.getItem(BLOB(appId))
+    if not raw {
+      cache.delete(appId)
+      clearListeners.get(appId)?.forEach(l => l())
+      return
+    }
+    try {
+      const { iv, ct } = JSON.parse(raw) as { iv: string; ct: string }
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, key, unb64(ct))
+      # Something was saved here while reading: that save is newer, so keep it.
+      if dataKey != key or changes.get(appId) != seen {
+        return
+      }
+      cache.set(appId, JSON.parse(dec.decode(plain)))
+    } catch {
+      return
+    }
+    [...(readers.get(appId) ?? [])].filter(l => openListeners.has(l)).forEach(tell)
+  })
+  writes.set(appId, next)
+  return next
+}
+if typeof window != 'undefined' and typeof window.addEventListener == 'function' {
+  window.addEventListener('storage', e => {
+    if e.key?.startsWith('veynor-vault:data:') {
+      void syncFromOtherWindow(e.key.slice('veynor-vault:data:'.length))
+    }
+  })
+}
+
 # Data written by v0.1 was plain text. Move every non-system app's keys into
-# the vault once, then delete the plain copies.
+# the vault once, then delete the plain copies. Clock and Music still keep theirs in plain
+# storage and read it back at startup, so moving it lost alarms, timers and playlists.
+const PLAIN_APPS = ['clock', 'music.library']
 fn migratePlaintext() {
   const moves: [string, string, string][] = []
   for (let i = 0; i < localStorage.length; i++) {
     const m = localStorage.key(i)!.match(/^veynor:([^:]+):(.+)$/)
-    if m and not m[1].startsWith('system.') {
+    if m and not m[1].startsWith('system.') and not PLAIN_APPS.includes(m[1]) {
       moves.push([m[0], m[1], m[2]])
     }
   }
@@ -101,8 +156,8 @@ export fn onBeforeVaultClose(l: () => void) {
   }
 }
 
-/** Wait for pending encrypted writes, then drop the key and all decrypted data. */
-export async fn closeVault() {
+/** Saves unsaved typing and waits until it is encrypted and stored. For locking, and for a window about to close. */
+export async fn flushVault() {
   // A screen that fails to save must never stop the vault from locking.
   beforeCloseListeners.forEach(l => {
     try {
@@ -112,6 +167,10 @@ export async fn closeVault() {
     }
   })
   await Promise.all(writes.values())
+}
+/** Wait for pending encrypted writes, then drop the key and all decrypted data. */
+export async fn closeVault() {
+  await flushVault()
   dataKey = null
   cache.clear()
   closeListeners.forEach(l => l())
@@ -128,7 +187,7 @@ export async fn rewrapVault(newPasscode: string) {
 export fn onVaultOpen(l: () => void) {
   openListeners.add(l)
   if dataKey {
-    l()
+    tell(l)
   }
   return () => openListeners.delete(l)
 }
@@ -182,7 +241,7 @@ export fn importVaultData(data: VaultExport): boolean {
     cache.set(appId, structuredClone(record))
     persist(appId)
   }
-  openListeners.forEach(l => l())
+  openListeners.forEach(tell)
   return true
 }
 fn persist(appId: string) {
@@ -190,6 +249,7 @@ fn persist(appId: string) {
   if not key {
     return
   }
+  changes.set(appId, (changes.get(appId) ?? 0) + 1)
   const snapshot = JSON.stringify(cache.get(appId) ?? {})
   const prev = writes.get(appId) ?? Promise.resolve()
   const next = prev.then(async () => {
@@ -213,6 +273,12 @@ export fn secureStorageFor(appId: string): AppStorage {
   }
   return {
     get<T>(key: string, fallback: T): T {
+      if reading {
+        if not readers.has(appId) {
+          readers.set(appId, new Set())
+        }
+        readers.get(appId)!.add(reading)
+      }
       if not dataKey {
         return fallback
       }

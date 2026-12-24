@@ -20,6 +20,16 @@ export interface AppStorage {
   set<T>(key: string, value: T): void;
   remove(key: string): void;
 }
+/** Runs when another Veynor window (a separate page on the Linux desktop) changes this app's plain storage. */
+export fn onOtherWindow(appId: string, l: () => void) {
+  if typeof window != 'undefined' and typeof window.addEventListener == 'function' {
+    window.addEventListener('storage', e => {
+      if e.key?.startsWith(`${ROOT}${appId}:`) {
+        l()
+      }
+    })
+  }
+}
 export fn storageFor(appId: string): AppStorage {
   const prefix = `${ROOT}${appId}:`
   return {

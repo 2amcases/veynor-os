@@ -6,6 +6,7 @@ import { onlineHistory } from '../kernel/assistantSecondBrain'
 import { answerFromBrain, beginQuestion, chat, clearChat, patchLast, persist, push } from '../kernel/assistantChat'
 import { canListen, listen, speak, stopSpeaking } from '../kernel/speech'
 import { interpret } from './assistantBrain'
+import Workflow from './Workflow'
 import { AppPage } from './ui'
 import { Icon } from '../shell/icons'
 
@@ -15,7 +16,19 @@ import { Icon } from '../shell/icons'
 const SUGGESTIONS = ['open notes', 'remind me to stretch in 20 minutes', 'close others', 'what\'s open', 'bottleneck check', 'lock']
 const clock = () => performance.now()
 const ms = (t: number) => t < 1 ? '<1 ms' : t < 1000 ? `${Math.round(t)} ms` : `${(t / 1000).toFixed(1)} s`
-export default fn Assistant({ appId }: AppProps) {
+export default fn Assistant(props: AppProps) {
+  # Smart Search opens this with "plan:<goal>". It only writes the plan; Run is still the person's press.
+  const planFor = props.target?.id.startsWith('plan:') ? props.target.id.slice(5) : ''
+  const [tab, setTab] = useState<'chat' | 'workflow'>(planFor ? 'workflow' : 'chat')
+  useEffect(() => {
+    if planFor {
+      setTab('workflow')
+    }
+  }, [planFor])
+  const tabs = <div className="segmented" role="tablist" aria-label="Assistant sections">{([['chat', 'Chat'], ['workflow', 'Workflows']] as const).map(([id, label]) => <button key={id} role="tab" aria-selected={tab == id} className={tab == id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>)}</div>
+  return tab == 'workflow' ? <Workflow key={planFor} appId={props.appId} tabs={tabs} goal={planFor} /> : <Chat {...props} tabs={tabs} />
+}
+fn Chat({ appId, tabs }: AppProps & { tabs: React.ReactNode }) {
   const msgs = chat.use(s => s.msgs)
   const online = assistantConfig.use(c => c.online)
   const voice = assistantConfig.use(c => c.voice)
@@ -231,6 +244,7 @@ export default fn Assistant({ appId }: AppProps) {
     <span className={`assistant-mode ${online ? 'online' : ''}`} title={online ? 'Local first, online for the rest' : 'Local only'}>{localOn and online ? 'on device + online' : localOn ? 'on device' : online ? 'local + online' : 'local'}</span>
     <button className="btn ghost" onClick={clearChat}>Clear</button>
   </>}>
+    {tabs}
     <div className="chat">
       {msgs.length == 0 and <p className="muted empty">Ask for anything Veynor can do. Local answers are instant{online ? '; other answers come from your selected backend.' : '. Turn on online answers in Settings → Assistant for everything else.'}</p>}
       {!!chips.length and <div className="chips">{chips.map(c => <button key={c} className="tag-chip" onClick={() => void send(c)}>{c}</button>)}</div>}

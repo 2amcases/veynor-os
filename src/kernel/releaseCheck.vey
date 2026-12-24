@@ -1,0 +1,80 @@
+import { createStore } from './store'
+import { onOtherWindow, storageFor } from './storage'
+import { softwareUpdates, type UpdateCheckFrequency } from './softwareUpdates'
+
+/** This build's version. linux/install/build-release.sh refuses to build a download with another number. */
+export const OS_VERSION = '0.2.2'
+export const RELEASE_PAGE = 'https://github.com/2amcases/veynor-os/releases/latest'
+const LATEST = 'https://api.github.com/repos/2amcases/veynor-os/releases/latest'
+const HOUR = 60 * 60_000
+const EVERY: Record<UpdateCheckFrequency, number> = { '6h': 6 * HOUR, '12h': 12 * HOUR, daily: 24 * HOUR }
+
+export interface ReleaseState { checking: boolean; newest: string | null; checkedAt: number | null; failed: boolean }
+
+# Every Linux app window is its own page, so the last answer is shared: one check covers them all.
+const prefs = storageFor('system.software-updates')
+fn savedAnswer(): Pick<ReleaseState, 'newest' | 'checkedAt'> {
+  const at = prefs.get<unknown>('releaseCheckedAt', null)
+  return { newest: versionFrom(prefs.get<unknown>('newestRelease', null)), checkedAt: typeof at == 'number' and Number.isFinite(at) ? at : null }
+}
+
+/** 'v0.2.3' or '0.2.3' becomes '0.2.3'; anything else (a draft name, broken data) is null. */
+export fn versionFrom(tag: unknown): string | null {
+  const m = typeof tag == 'string' ? tag.match(/^v?(\d{1,4}\.\d{1,4}\.\d{1,4})$/) : null
+  return m ? m[1] : null
+}
+export fn isNewer(version: string | null, than = OS_VERSION): boolean {
+  if not version {
+    return false
+  }
+  const a = version.split('.').map(Number)
+  const b = than.split('.').map(Number)
+  const i = a.findIndex((n, k) => n != b[k])
+  return i >= 0 and a[i] > b[i]
+}
+
+export const releases = createStore<ReleaseState>({ checking: false, failed: false, ...savedAnswer() })
+onOtherWindow('system.software-updates', () => releases.set(savedAnswer()))
+
+/** Asks GitHub for the newest public release. Sends nothing about this computer or its files. */
+export async fn checkRelease(): Promise<void> {
+  if releases.get().checking {
+    return
+  }
+  releases.set({ checking: true })
+  try {
+    const reply = await fetch(LATEST, { headers: { Accept: 'application/vnd.github+json' }, credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(15_000) })
+    const newest = reply.ok ? versionFrom((await reply.json() as { tag_name?: unknown } | null)?.tag_name) : null
+    if not newest {
+      throw new Error('no version in the reply')
+    }
+    const checkedAt = Date.now()
+    prefs.set('newestRelease', newest)
+    prefs.set('releaseCheckedAt', checkedAt)
+    releases.set({ checking: false, failed: false, newest, checkedAt })
+  } catch {
+    # Keep the last good answer: a failed check must not hide an update already found.
+    releases.set({ checking: false, failed: true })
+  }
+}
+
+export fn releaseCheckDue(now = Date.now()): boolean {
+  const { autoCheck, checkFrequency } = softwareUpdates.get()
+  const at = savedAnswer().checkedAt
+  return autoCheck and (at == null or at > now or now - at >= EVERY[checkFrequency])
+}
+
+let started = false
+export fn startReleaseChecks() {
+  if started or typeof window == 'undefined' {
+    return
+  }
+  started = true
+  # Not asking navigator.onLine: on Linux it says "offline" whenever NetworkManager does not run the
+  # connection, even with working internet. A failed check is harmless and tries again.
+  const check = () => {
+    if releaseCheckDue() { void checkRelease() }
+  }
+  setTimeout(check, 12_000)
+  setInterval(check, HOUR / 2)
+}

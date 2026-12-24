@@ -3,6 +3,7 @@
 #
 #   bash veynor-install.sh              install or update (asks before changing anything)
 #   bash veynor-install.sh --webcam     also set up webcam hand tracking without asking
+#   bash veynor-install.sh --ai         also set up the on-device AI for workflows without asking
 #   bash veynor-install.sh --check      only run the safety checks; change nothing
 #   bash veynor-install.sh --uninstall  put the computer's desktop back (your files stay)
 #
@@ -25,6 +26,7 @@ CFG="$HOME/.config"
 TS=$(date +%Y%m%d-%H%M%S)
 BK="$HOME/veynor-backups/install-$TS"
 WEBCAM=ask
+AI=ask
 CHECK_ONLY=no
 OSR=${VEYNOR_OS_RELEASE:-/etc/os-release}
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -34,6 +36,7 @@ ask() { local a; read -r -p "$1 [y/N] " a </dev/tty || a=n; [[ "$a" =~ ^[Yy] ]];
 case "${1:-}" in
   '') ;;
   --webcam) WEBCAM=yes ;;
+  --ai) AI=yes ;;
   --check) CHECK_ONLY=yes ;;
   --uninstall)
     say "Removing Veynor from this desktop (your files, notes and settings stay)."
@@ -45,6 +48,10 @@ case "${1:-}" in
       sudo apparmor_parser -R /etc/apparmor.d/veynor-workspace 2>/dev/null || true
       sudo rm -f /etc/apparmor.d/veynor-workspace
     fi
+    # Background reminders, and the on-device AI (about 0.9 GB) if it was set up.
+    [ -x "$LIN/veynor-alerts" ] && "$LIN/veynor-alerts" clear || true
+    rm -f "$CFG/autostart/veynor-alerts.desktop"
+    if [ -d "$HOME/.local/share/veynor-ai" ] && [ -x "$LIN/veynor-ai" ]; then bash "$LIN/veynor-ai" remove || true; fi
     export VEYNOR_PANEL_RESTART=no   # several panel changes, one restart at the end
     [ -x "$LIN/veynor-dock" ] && sh "$LIN/veynor-dock" --undo || true
     [ -x "$LIN/veynor-fullscreen" ] && sh "$LIN/veynor-fullscreen" --undo || true
@@ -53,7 +60,7 @@ case "${1:-}" in
     if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null; then xfce4-panel -r || true; fi
     echo "Done. Debian/Ubuntu packages (Xfce, NetworkManager, BlueZ...) were left installed."
     exit 0 ;;
-  *) echo "Usage: bash veynor-install.sh [--webcam | --check | --uninstall]"; exit 2 ;;
+  *) echo "Usage: bash veynor-install.sh [--webcam | --ai | --check | --uninstall]"; exit 2 ;;
 esac
 
 # ── 1. Checks: nothing changes until these pass ──
@@ -110,12 +117,22 @@ if [ "$WEBCAM" = ask ]; then
   ask "Set up webcam hand tracking?" && WEBCAM=yes || WEBCAM=no
 fi
 
+if [ "$AI" = ask ] && [ -f "$HOME/.local/share/veynor-ai/model.gguf" ]; then
+  AI=no   # an update keeps the one you already have
+elif [ "$AI" = ask ]; then
+  echo
+  echo "Workflow AI turns a goal into steps you check before they run. It is free and works only on"
+  echo "this computer. It is a 0.8 GB download, and you can add or delete it later"
+  echo "in Settings. The model is Llama 3.2 by Meta, under Meta's own licence."
+  ask "Set up workflow AI?" && AI=yes || AI=no
+fi
+
 # ── 2. Packages (sudo asks for your password here) ──
 say "Installing packages (enter your password if asked)"
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update
 NEED=(xfce4 xfce4-terminal thunar xfce4-appfinder xfce4-notifyd network-manager bluez lxpolkit
       python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 librsvg2-bin curl xdg-utils
-      flatpak gnome-software)
+      flatpak gnome-software libglib2.0-bin libgomp1)
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "${NEED[@]}" || die "the packages could not be installed (see the messages above)."
 # Nice to have: each may be missing on older releases, so one failure does not stop the install.
 for p in xfce4-docklike-plugin xfce4-pulseaudio-plugin pavucontrol gnome-software-plugin-flatpak \
@@ -125,6 +142,12 @@ done
 [ "$ID" = debian ] && { sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y firefox-esr >/dev/null 2>&1 || true; }
 if ! systemctl list-unit-files display-manager.service 2>/dev/null | grep -q display-manager; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y lightdm lightdm-gtk-greeter || die "no login screen could be installed."
+fi
+# With no other desktop (Ubuntu Server, say), LightDM still looks for its usual default ("ubuntu"),
+# finds nothing and refuses every login. Xfce is the only desktop there is, so make it the default.
+if [ -z "$OTHER" ] && [ -d /etc/lightdm ]; then
+  sudo install -d -m 755 /etc/lightdm/lightdm.conf.d
+  printf '# Veynor: Xfce is the only desktop on this computer.\n[Seat:*]\nuser-session=xfce\n' | sudo tee /etc/lightdm/lightdm.conf.d/60-veynor-session.conf >/dev/null
 fi
 # Wi-Fi in Settings goes through NetworkManager: make sure it manages the Wi-Fi adapter.
 sudo systemctl enable --now NetworkManager >/dev/null 2>&1 || true
@@ -174,7 +197,7 @@ exec /usr/local/lib/veynor/veynor-workspace "$@"'
   chmod 755 "$HOME/.local/bin/veynor-workspace"
   printf '%s\n' "$WRAP" > "$REL/veynor-workspace"   # install-launchers.py copies this one
 fi
-for f in veynor-dock veynor-fullscreen veynor-password-policy veynor-hand-local veynor-first-login veynor-selftest veynor-make-default; do
+for f in veynor-dock veynor-fullscreen veynor-password-policy veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
   install -m 755 "$FILES/$f" "$LIN/$f"
 done
 ln -sfn "$LIN/veynor-selftest" "$HOME/.local/bin/veynor-selftest"
@@ -226,6 +249,16 @@ OnlyShowIn=XFCE;
 NoDisplay=true
 EOF
 
+# Reminders and timers with every window closed: look once at login for what came due meanwhile.
+cat > "$CFG/autostart/veynor-alerts.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Veynor reminders
+Exec=$LIN/veynor-alerts next
+OnlyShowIn=XFCE;
+NoDisplay=true
+EOF
+
 # ── 4. Webcam hand tracking (optional) ──
 if [ "$WEBCAM" = yes ]; then
   say "Setting up webcam hand tracking"
@@ -247,6 +280,12 @@ if [ "$WEBCAM" = yes ]; then
   else
     echo "Webcam tracking could not be set up (the rest of Veynor is fine). Try later: bash veynor-install.sh --webcam"
   fi
+fi
+
+# ── 5. Workflow AI (optional) ──
+if [ "$AI" = yes ]; then
+  say "Setting up workflow AI"
+  bash "$LIN/veynor-ai" setup || echo "Workflow AI could not be set up (the rest of Veynor is fine). Try later in Settings, Connected services."
 fi
 
 say "Checking the install"

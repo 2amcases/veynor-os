@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Workflows: what the exact rules read, what the model may add, and that nothing leaves this computer.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>([['veynor:system.prefs:analytics', 'false']])
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => values.set(key, String(value)),
+  removeItem: (key: string) => values.delete(key),
+} })
+const W = await import('../src/kernel/workflow.vey')
+const { registerApps, commands } = await import('../src/kernel/system.vey')
+const { APPS } = await import('../src/apps/registry.vey')
+const { focus, isFocusOn, turnFocusOff } = await import('../src/kernel/focus.vey')
+const vault = await import('../src/kernel/vault.vey')
+const { remindersStore } = await import('../src/kernel/reminders.vey')
+const { pagesStore } = await import('../src/kernel/pagesStore.vey')
+registerApps(APPS)
+const realFetch = globalThis.fetch
+let sent: { url: string; body: string }[] = []
+const answer = (steps: unknown, status = 200) => {
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    sent.push({ url: String(url), body: String(init.body) })
+    return new Response(JSON.stringify({ message: { content: JSON.stringify({ steps }) } }), { status })
+  }) as typeof fetch
+}
+const go = new AbortController().signal
+beforeEach(() => { sent = []; answer([]) })
+after(async () => {
+  globalThis.fetch = realFetch
+  await vault.closeVault()
+  hooks.deregister()
+  if previousStorage {
+    Object.defineProperty(globalThis, 'localStorage', previousStorage)
+  } else {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+
+test('clear instructions become steps with no AI', async () => {
+  const plan = await W.makePlan('remind me to buy milk and eggs tomorrow at 9, open my to do list and start a 10 minute timer', go)
+  assert.deepEqual(plan.steps, [{ type: 'remind', text: 'buy milk and eggs tomorrow at 9' }, { type: 'openApp', appId: 'todo' }, { type: 'timer', minutes: 10 }])
+  assert.equal(sent.length, 0)
+  assert.equal(plan.usedModel, false)
+})
+
+test('a new thing to do is not glued onto a reminder', () => {
+  assert.deepEqual(W.splitGoal('remind me to pack my bag at 7am and wind down for bed'), ['remind me to pack my bag at 7am', 'wind down for bed'])
+  assert.deepEqual(W.splitGoal('remind me to buy milk and eggs'), ['remind me to buy milk and eggs'])
+})
+
+test('only the unclear part reaches the model, and only on this computer', async () => {
+  answer(['focus', 'open notes'])
+  const plan = await W.makePlan('remind me to call grandma sunday at 3 and help me focus on homework for 2 hours', go)
+  assert.equal(sent.length, 1)
+  assert.equal(new URL(sent[0].url).hostname, '127.0.0.1')
+  assert.ok(not sent[0].body.includes('grandma'))
+  assert.deepEqual(plan.steps, [{ type: 'remind', text: 'call grandma sunday at 3' }, { type: 'focus', minutes: 120 }, { type: 'openApp', appId: 'notes' }])
+})
+
+test('the Linux desktop runner is asked with its key, in its own format', async () => {
+  let auth = ''
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    sent.push({ url: String(url), body: String(init.body) })
+    auth = new Headers(init.headers).get('authorization') ?? ''
+    return new Response(JSON.stringify({ choices: [{ message: { content: '{"steps":["open maps"]}' } }] }))
+  }) as typeof fetch
+  W.setPlannerStarter(async () => ({ url: 'http://127.0.0.1:47654', key: 'secret' }))
+  const plan = await W.makePlan('plan a trip', go)
+  W.setPlannerStarter(null)
+  assert.deepEqual(plan.steps, [{ type: 'openApp', appId: 'maps' }])
+  assert.equal(sent[0].url, 'http://127.0.0.1:47654/v1/chat/completions')
+  assert.equal(auth, 'Bearer secret')
+})
+
+test('steps the model made up are thrown away', () => {
+  const junk = ['close others', 'focus', 'timer', 'low power', 'open france']
+  for one in junk {
+    assert.deepEqual(W.checkModelSteps({ steps: [one] }, 'tell me about france'), [], one)
+  }
+  assert.deepEqual(W.checkModelSteps({ steps: ['lock', 'remind x', 'rm -rf /'] }, 'focus and lock and note'), [])
+  assert.deepEqual(W.checkModelSteps({ steps: [null, 7, { do: 'open' }] }, 'focus'), [])
+  assert.equal(W.checkModelSteps({ steps: ['open notes', 'open maps', 'open news', 'open music'] }, 'x').length, 3)
+  for bad in [null, 'text', {}, { steps: 'no' }] {
+    assert.deepEqual(W.checkModelSteps(bad, 'anything'), [])
+  }
+})
+
+test('times come from your words, and low power knows on from off', () => {
+  assert.deepEqual(W.checkModelSteps({ steps: ['timer'] }, 'work out for 45 minutes'), [{ type: 'timer', minutes: 45 }])
+  assert.deepEqual(W.checkModelSteps({ steps: ['timer'] }, 'set a timer'), [])
+  assert.deepEqual(W.checkModelSteps({ steps: ['low power'] }, 'my battery is dying'), [{ type: 'perf', key: 'lowPower', on: true }])
+  assert.deepEqual(W.checkModelSteps({ steps: ['low power'] }, 'my battery is charged now'), [{ type: 'perf', key: 'lowPower', on: false }])
+})
+
+test('closing comes first, locking comes last, nothing twice', () => {
+  const steps = W.tidySteps([{ type: 'lock' }, { type: 'openApp', appId: 'notes' }, { type: 'openApp', appId: 'notes' }, { type: 'closeOthers' }])
+  assert.deepEqual(steps.map(s => s.type), ['closeOthers', 'openApp', 'lock'])
+})
+
+test('without the model, the clear steps still work and it says what is missing', async () => {
+  answer([], 404)
+  const missing = await W.makePlan('open notes and get ready for school', go)
+  assert.deepEqual(missing.steps, [{ type: 'openApp', appId: 'notes' }])
+  assert.match(missing.problem, /not on this computer/)
+  assert.deepEqual(missing.unclear, ['get ready for school'])
+  globalThis.fetch = (async () => { throw new TypeError('refused') }) as typeof fetch
+  assert.match((await W.makePlan('get ready for school', go)).problem, /not running/)
+})
+
+test('times people say', () => {
+  for [text, expected] in [['for 2 hours', 120], ['half an hour', 30], ['a 10-minute timer', 10], ['an hour', 60], ['tomorrow', null], ['99999 minutes', null]] as [string, number | null][] {
+    assert.equal(W.minutesIn(text), expected, text)
+  }
+})
+
+test('running does each step, and one failure does not stop the rest', async () => {
+  await vault.createVault('1234')
+  await vault.openVault('1234')
+  await assert.rejects(W.runPlan([{ type: 'focus', minutes: 30 }]), /Unlock/)
+  commands.unlock()
+  turnFocusOff()
+  const results = await W.runPlan([{ type: 'remind', text: 'tomorrow' }, { type: 'remind', text: 'pack my bag tomorrow at 7am' }, { type: 'note', text: 'printer needs filament' }, { type: 'focus', minutes: 30 }])
+  assert.deepEqual(results.map(r => r.ok), [false, true, true, true])
+  assert.equal(remindersStore.get().items[0].title, 'Pack my bag')
+  assert.equal(pagesStore.get().pages[0].title, 'printer needs filament')
+  assert.ok(isFocusOn() and focus.get().until)
+})
+
+test('steps for tasks, workouts, the journal, the web and maps', () => {
+  const cases: [string, unknown][] = [
+    ['add a task to finish math homework tomorrow at 4', { type: 'task', text: 'finish math homework tomorrow at 4' }],
+    ['add buy filament to my to do list', { type: 'task', text: 'buy filament' }],
+    ['mark buy filament as done', { type: 'finishTask', text: 'buy filament' }],
+    ['log a 30 minute walk', { type: 'workout', kind: 'Walk', minutes: 30 }],
+    ['log a workout', null],
+    ['write in my journal that today was good', { type: 'journal', text: 'today was good' }],
+    ['open example.com', { type: 'web', text: 'example.com' }],
+    ['search for 3d printer nozzles', { type: 'web', text: '3d printer nozzles' }],
+    ['find Central Park on the map', { type: 'place', text: 'Central Park' }],
+    ['what is the capital of france?', { type: 'web', text: 'what is the capital of france' }],
+    ['pause the music', { type: 'playback', what: 'pause' }],
+    ['play', { type: 'playback', what: 'play' }],
+    ['next song', { type: 'playback', what: 'next' }],
+    ['what is 12 x 7?', { type: 'toast', text: '12 x 7 = 84' }],
+    ['calculate 5 / 0', null],
+    ['my battery is dying', { type: 'perf', key: 'lowPower', on: true }],
+    ["I'm leaving my desk", { type: 'lock' }],
+    ['open notes', { type: 'openApp', appId: 'notes' }],
+  ]
+  for [text, step] in cases {
+    assert.deepEqual(W.exactStep(text), step, text)
+  }
+  assert.deepEqual(W.splitGoal('remind me to buy milk and make dinner'), ['remind me to buy milk and make dinner'])
+  assert.deepEqual(W.splitGoal('log a 30 minute run and add a task to stretch'), ['log a 30 minute run', 'add a task to stretch'])
+})
+
+test('pause works in the window that has the song, and says so when none does', async () => {
+  const { player } = await import('../src/kernel/media.vey')
+  const pause = () => W.runPlan([{ type: 'playback', what: 'pause' }]).then(r => r[0])
+  assert.match((await pause()).error, /Nothing is loaded/)
+  # A second window that has a song: it hears the request and answers.
+  const other = new BroadcastChannel('veynor-playback')
+  const heard: string[] = []
+  other.onmessage = e => { const m = (e as MessageEvent).data; if m.ask { heard.push(m.ask); other.postMessage({ did: true, id: m.id }) } }
+  assert.ok((await pause()).ok)
+  other.close()
+  assert.deepEqual(heard, ['pause'])
+  player.set({ track: { id: 'x', appId: 'podcasts', title: 'T', subtitle: '', src: '' } })
+  assert.ok((await pause()).ok)
+  player.set({ track: null })
+})
+
+test('tasks: added with a time, finished only when it is clear which one', async () => {
+  const { todoStore } = await import('../src/kernel/tasks.vey')
+  const { fitnessStore } = await import('../src/kernel/fitness.vey')
+  const { journalStore } = await import('../src/apps/JournalEntries.vey')
+  const text = (t: string) => W.runPlan([W.exactStep(t)!]).then(r => r[0])
+  assert.ok((await text('add a task to finish math homework tomorrow at 4pm')).ok)
+  assert.match(todoStore.get().items[0].due, /T16:00$/)
+  assert.ok((await text('add a task to finish art homework')).ok)
+  assert.match((await text('mark homework as done')).error, /2 open tasks match/)
+  assert.match((await text('mark laundry as done')).error, /No open task/)
+  assert.ok((await text('mark art homework as done')).ok)
+  assert.deepEqual(todoStore.get().items.map(t => t.done), [true, false])
+  assert.ok((await text('log a 20 minute run')).ok)
+  assert.equal(fitnessStore.get().workouts[0].kind, 'Run')
+  assert.ok((await text('journal shipped workflows')).ok)
+  assert.equal(journalStore.get().entries[0].body, 'shipped workflows')
+})
