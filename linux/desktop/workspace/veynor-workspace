@@ -88,7 +88,7 @@ def import_script(items):
             "for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);"
             "if(/^veynor(-vault)?:/.test(k))return;}"
             "var d=%s;for(var k in d)localStorage.setItem(k,d[k]);"
-            "window.webkit.messageHandlers.veynorImport.postMessage(Object.keys(d).length);"
+            "window.webkit.messageHandlers.veynorImport.postMessage(window.__veynorBridge+' '+Object.keys(d).length);"
             "}catch(e){}})();") % (json.dumps(ORIGIN), json.dumps(items))
 
 
@@ -105,6 +105,20 @@ def device_key():
 def device_key_script(key):
     return ("(function(){if(location.host!==%s)return;"
             "Object.defineProperty(window,'__veynorDeviceKey',{value:%s});})();") % (json.dumps(ORIGIN), json.dumps(key))
+
+
+def bridge_script(token):
+    # WebKit lets every frame in a window message the desktop, also the locked frame an App Shop app runs in.
+    # Only the top page gets this token, and on_message ignores anything without it.
+    return ("(function(){if(location.host!==%s)return;"
+            "Object.defineProperty(window,'__veynorBridge',{value:%s});})();") % (json.dumps(ORIGIN), json.dumps(token))
+
+
+def signed(result, token):
+    """The command in a message from the top page, or None when it came from anywhere else."""
+    value = result.get_js_value()
+    given, _, command = (value.to_string() if value.is_string() else '').partition(' ')
+    return command if command and secrets.compare_digest(given.encode(), token.encode()) else None
 
 
 def native_apps():
@@ -299,6 +313,9 @@ class Workspace(Gtk.Application):
             existing.present()
             return
         ucm = WebKit2.UserContentManager()
+        token = secrets.token_hex(16)
+        ucm.add_script(WebKit2.UserScript(bridge_script(token), WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                                          WebKit2.UserScriptInjectionTime.START, None, None))
         ucm.add_script(WebKit2.UserScript(device_key_script(self.device_key), WebKit2.UserContentInjectedFrames.TOP_FRAME,
                                           WebKit2.UserScriptInjectionTime.START, None, None))
         ucm.add_script(WebKit2.UserScript(native_apps_script(self.native), WebKit2.UserContentInjectedFrames.TOP_FRAME,
@@ -308,7 +325,7 @@ class Workspace(Gtk.Application):
             ucm.add_script(WebKit2.UserScript(import_script(items), WebKit2.UserContentInjectedFrames.TOP_FRAME,
                                               WebKit2.UserScriptInjectionTime.START, None, None))
             ucm.connect('script-message-received::veynorImport',
-                        lambda *_: IMPORT.exists() and IMPORT.rename(DATA / 'import.done.json'))
+                        lambda _m, result: signed(result, token) and IMPORT.exists() and IMPORT.rename(DATA / 'import.done.json'))
             ucm.register_script_message_handler('veynorImport')
         shared = None if tool in OWN_ENGINE else next(
             (w.get_child() for t, w in self.windows.items() if t not in OWN_ENGINE), None)
@@ -319,7 +336,7 @@ class Workspace(Gtk.Application):
             settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
         view = WebKit2.WebView(user_content_manager=ucm, settings=settings, **engine)
         bridge = ucm.connect('script-message-received::veynorDesktop',
-                             lambda _m, result: self.on_message(tool, view, result))
+                             lambda _m, result: self.on_message(tool, view, signed(result, token)))
         ucm.register_script_message_handler('veynorDesktop')
         settings.set_enable_developer_extras(False)
         settings.set_enable_media_stream(True)
@@ -399,13 +416,11 @@ class Workspace(Gtk.Application):
         elif tool == HUD and self.gesture_mode == 'on':
             self.gesture_command('gesture-pause')
 
-    def on_message(self, tool, view, result):
+    def on_message(self, tool, view, message):
         if not (view.get_uri() or '').startswith(URL):
             return
-        value = result.get_js_value()
-        if not value.is_string():
+        if message is None:   # not from the top page
             return
-        message = value.to_string()
         if tool == HUD and (view is not self.hud_view or self.gesture_mode != 'on'):
             return
         if tool == HUD and message == 'gesture:search':

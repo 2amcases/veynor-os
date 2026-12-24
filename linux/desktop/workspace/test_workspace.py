@@ -235,8 +235,7 @@ class EngineTest(unittest.TestCase):
         for tool in ('notes', 'maps', 'assistant'):
             page = self.page(tool)
         page.get_uri = lambda: self.module.URL
-        message = types.SimpleNamespace(is_string=lambda: True, to_string=lambda: 'close-others')
-        self.app.on_message('assistant', page, types.SimpleNamespace(get_js_value=lambda: message))
+        self.app.on_message('assistant', page, 'close-others')
         for run in self.timers:
             run()
         self.assertEqual(list(self.app.windows), ['assistant'])
@@ -253,8 +252,32 @@ class EngineTest(unittest.TestCase):
     def say(self, tool, text):
         page = self.page(tool)
         page.get_uri = lambda: self.module.URL
-        message = types.SimpleNamespace(is_string=lambda: True, to_string=lambda: text)
-        self.app.on_message(tool, page, types.SimpleNamespace(get_js_value=lambda: message))
+        self.app.on_message(tool, page, text)
+
+    def test_only_the_top_page_can_give_commands(self):
+        # An App Shop app runs in a locked frame, and WebKit lets frames use the same channel.
+        def said(value, text=True):
+            return types.SimpleNamespace(get_js_value=lambda: types.SimpleNamespace(is_string=lambda: text, to_string=lambda: value))
+        signed = self.module.signed
+        self.assertEqual(signed(said('abc123 close-others'), 'abc123'), 'close-others')
+        self.assertEqual(signed(said('abc123 alerts:{"a": 1}'), 'abc123'), 'alerts:{"a": 1}')
+        for value in ('close-others', 'native:firefox-esr.desktop', 'wrong close-others', 'undefined close-others', ' close-others', 'abc123', 'abc123 ', '', '\u00e9 close'):
+            self.assertIsNone(signed(said(value), 'abc123'), value)
+        self.assertIsNone(signed(said('abc123 close', text=False), 'abc123'))
+        self.page('notes')
+        self.app.on_message('notes', types.SimpleNamespace(get_uri=lambda: self.module.URL), None)
+        self.assertIn('notes', self.app.windows)
+
+    def test_every_window_gets_its_own_token_in_the_top_page_only(self):
+        with mock.patch.object(self.module.secrets, 'token_hex', side_effect=['one', 'two']), \
+                mock.patch.object(self.module, 'bridge_script', side_effect=lambda t: 'bridge ' + t):
+            self.module.WebKit2.UserScript.reset_mock()
+            self.page('notes')
+            self.page('maps')
+        calls = [c.args for c in self.module.WebKit2.UserScript.call_args_list if str(c.args[0]).startswith('bridge ')]
+        self.assertEqual([c[0] for c in calls], ['bridge one', 'bridge two'])
+        for c in calls:
+            self.assertIs(c[1], self.module.WebKit2.UserContentInjectedFrames.TOP_FRAME)
 
     def test_a_closing_window_waits_until_its_page_has_saved(self):
         self.page('notes')

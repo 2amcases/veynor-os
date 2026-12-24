@@ -13,9 +13,12 @@ import { startDesktopAlerts } from '../kernel/desktopAlerts'
 # menu, dock, tray and window controls, so this shell draws no home screen,
 # taskbar or inner windows. The host loads /#tool=<app id> per window and
 # /#tool=launcher for the dock V (Smart Search).
-const bridge = typeof window == 'undefined' ? undefined : (window as Window & { webkit?: { messageHandlers?: {
+const host = typeof window == 'undefined' ? undefined : (window as Window & { webkit?: { messageHandlers?: {
   veynorDesktop?: { postMessage(action: string): void }
 } } }).webkit?.messageHandlers?.veynorDesktop
+# The desktop gives this page a token and ignores commands without it, because App Shop apps in a frame can reach the same channel.
+const token = host ? (window as Window & { __veynorBridge?: string }).__veynorBridge : undefined
+const bridge = host and { postMessage: (action: string) => host.postMessage(token ? `${token} ${action}` : action) }
 
 export const hasLinuxDesktop = Boolean(bridge)
 

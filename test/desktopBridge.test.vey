@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
+
+test('every desktop command carries the token the top page was given', async () => {
+  const sent: string[] = []
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const fake = { __veynorBridge: 'abc123', addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout, location: { hash: '#tool=notes', hostname: '127.0.0.1' },
+    webkit: { messageHandlers: { veynorDesktop: { postMessage: (m: string) => { sent.push(m) } } } } }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: fake })
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: fake.location })
+  try {
+    const { postDesktop, hasLinuxDesktop } = await import('../src/shell/LinuxWorkspace')
+    assert.equal(hasLinuxDesktop, true)
+    postDesktop('close-others')
+    assert.ok(sent.includes('abc123 close-others'))
+    assert.ok(sent.every(m => m.startsWith('abc123 ')))
+  } finally {
+    if previous { Object.defineProperty(globalThis, 'window', previous) } else { Reflect.deleteProperty(globalThis, 'window') }
+    if previousLocation { Object.defineProperty(globalThis, 'location', previousLocation) } else { Reflect.deleteProperty(globalThis, 'location') }
+  }
+})
+
+test('only one place talks to the desktop, and both sides use the same name', () => {
+  const web = readFileSync('src/shell/LinuxWorkspace.vey', 'utf8')
+  const desktop = readFileSync('linux/desktop/workspace/veynor-workspace', 'utf8')
+  assert.equal(web.split('.postMessage(token').length - 1, 1)
+  assert.ok(web.includes('__veynorBridge') and desktop.includes("'__veynorBridge'"))
+})
