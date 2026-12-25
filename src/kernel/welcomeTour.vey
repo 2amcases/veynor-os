@@ -1,0 +1,51 @@
+import { createStore } from './store'
+import { onOtherWindow, storageFor } from './storage'
+
+# Welcome tour: a few short steps, shown once to a new user and again from Settings → About.
+const NS = 'system.welcome-tour'
+const saved = storageFor(NS)
+export interface TourStep { title: string; body: string }
+
+# Only what is really there. The installed Linux desktop has no Veynor Home screen or control panel: every app is its
+# own window, started from the dock or the Applications menu.
+export const LINUX_STEPS: TourStep[] = [
+  { title: 'Find anything', body: 'Click the V in the dock at the bottom of the screen. Type what you want, like Notes or Wallpaper, and press Enter.' },
+  { title: 'Every app is a window', body: 'Veynor apps open next to your other programs. You can also find them in the Applications menu at the top left.' },
+  { title: 'Make it yours', body: 'Click the gear in the dock for Settings: Wi-Fi, Bluetooth, colors and more. The search box at the top finds the rest.' },
+  { title: 'Keep your things safe', body: 'Settings, then Storage, can back up your settings, notes and passwords in one encrypted file. To see this tour again, open Settings, then About.' },
+]
+export const SCREEN_STEPS: TourStep[] = [
+  { title: 'Your Home screen', body: 'Your apps live here. Click or tap one to open it.' },
+  { title: 'Find anything', body: 'Press Ctrl+K, or ⌘K on a Mac, to search apps, settings and the things you wrote.' },
+  { title: 'The control panel', body: 'Click the battery icon, or pull down from the top edge on a touchscreen, for brightness, sound and Focus.' },
+  { title: 'Make it yours', body: 'Settings changes how Veynor looks and works. To see this tour again, open Settings, then About.' },
+]
+
+/** Someone who already wrote something is not new, so an update never shows them the tour. */
+fn alreadyUsed(): boolean {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) ?? ''
+      if (k.startsWith('veynor-vault:data:') and not k.startsWith('veynor-vault:data:system.')) or k.startsWith('veynor:clock:') or k.startsWith('veynor:music.library:') {
+        return true
+      }
+    }
+  } catch {
+  }
+  return false
+}
+const seen = () => saved.get<boolean>('seen', false) == true
+if not seen() and alreadyUsed() { saved.set('seen', true) }
+
+export const welcomeTour = createStore<{ open: boolean }>({ open: not seen() })
+# On Linux every app is a separate window. Closing the tour in one closes it in all of them.
+onOtherWindow(NS, () => { if seen() { welcomeTour.set({ open: false }) } })
+
+export fn openWelcomeTour() {
+  welcomeTour.set({ open: true })
+}
+/** Finish, Skip or Escape: it never opens by itself again. */
+export fn closeWelcomeTour() {
+  welcomeTour.set({ open: false })
+  saved.set('seen', true)
+}

@@ -25,5 +25,9 @@ if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ -x "$HOME/.local/bin/veyno
   date +%s > "$LIN/first-login-done"
 fi
 rm -f "$HOME/.config/autostart/veynor-first-login.desktop"
+# Nobody has opened Veynor here yet: open Settings, where the welcome tour starts by itself.
+if [ ! -d "$HOME/.local/share/universal-veynor/webkit/data" ] && [ -x "$HOME/.local/bin/veynor-workspace" ]; then
+  ("$HOME/.local/bin/veynor-workspace" settings >/dev/null 2>&1 &)
+fi
 command -v notify-send >/dev/null && notify-send "Veynor is ready" "Open Smart Search from the dock. Wi-Fi and Bluetooth are in Settings."
 exit 0

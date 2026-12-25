@@ -5,7 +5,7 @@ import { exportVaultData, replaceVaultData, vaultOpen, type VaultExport } from '
 
 # Plain storage. Not here, so never in a file: the passcode, app permissions, this device's own id, drivers, update
 # checks, developer mode and Shop apps (they are programs, so they are added again from the Shop).
-const PLAIN = ['system.prefs', 'system.home', 'system.focus', 'system.music-visual', 'system.antiTheft', 'system.antispy', 'system.sos.prefs', 'system.live-translate', 'clock', 'music.library']
+const PLAIN = ['system.prefs', 'system.home', 'system.focus', 'system.music-visual', 'system.antiTheft', 'system.antispy', 'system.welcome-tour', 'system.sos.prefs', 'system.live-translate', 'clock', 'music.library']
 # Encrypted system data that sync leaves out but a backup must have. Sign-ins and sync secrets stay out of the file.
 const PRIVATE = ['system.sos', 'system.assistant', 'system.secondbrain', 'system.keyboard']
 const SECRETS: Record<string, string[]> = { 'system.assistant': ['token'] }

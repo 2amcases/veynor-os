@@ -79,6 +79,8 @@ const current = hasLinuxDesktop ? parseLinuxTool(location.hash.slice(1)) : null
 
 # The always-on-top gesture hint window: it runs the desktop gesture engine and shows its state.
 export const isGestureHud = current?.tool == 'gesture-hud'
+/** Smart Search's own small window, or the passcode rescue page: not a place for a welcome. */
+export const isLinuxLauncher = hasLinuxDesktop and ['launcher', 'restore-passcode'].includes(current?.tool ?? 'launcher')
 
 const RESTORE = 'restore-passcode'
 

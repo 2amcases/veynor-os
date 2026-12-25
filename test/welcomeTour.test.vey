@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+const listeners: ((e: { key: string }) => void)[] = []
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() {
+    return values.size
+  },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (k: string) => values.get(k) ?? null,
+  setItem: (k: string, v: string) => values.set(k, String(v)),
+  removeItem: (k: string) => values.delete(k),
+} })
+Object.defineProperty(globalThis, 'window', { configurable: true, value: { addEventListener: (_n: string, l: (e: { key: string }) => void) => listeners.push(l) } })
+after(() => {
+  hooks.deregister()
+  delete (globalThis as { window?: unknown }).window
+})
+let n = 0
+# Every import with a new name is a new window, as on the Linux desktop.
+const openWindow = async () => await import(`../src/kernel/welcomeTour.vey?window=${n++}.vey`)
+const KEY = 'veynor:system.welcome-tour:seen'
+
+test('a new user sees it once; skipping in one window closes it in every window', async () => {
+  const a = await openWindow()
+  const b = await openWindow()
+  assert.equal(a.welcomeTour.get().open, true)
+  assert.equal(b.welcomeTour.get().open, true)
+  a.closeWelcomeTour()
+  listeners.forEach(l => l({ key: KEY }))
+  assert.equal(b.welcomeTour.get().open, false)
+  const later = await openWindow()
+  assert.equal(later.welcomeTour.get().open, false, 'never again by itself')
+  later.openWelcomeTour()
+  assert.equal(later.welcomeTour.get().open, true, 'but Settings can open it')
+})
+test('someone who already used Veynor does not get it after an update', async () => {
+  for key in ['veynor-vault:data:notes', 'veynor:clock:schedule'] {
+    values.clear()
+    values.set(key, '{}')
+    assert.equal((await openWindow()).welcomeTour.get().open, false, key)
+  }
+  values.clear()
+  values.set('veynor-vault:data:system.recent', '{}')
+  values.set('veynor:system.security:passcode', '{}')
+  assert.equal((await openWindow()).welcomeTour.get().open, true, 'what Veynor writes by itself does not count')
+})
+test('the Linux steps never mention things that only exist in the browser version', async () => {
+  const { LINUX_STEPS } = await openWindow()
+  const text = JSON.stringify(LINUX_STEPS)
+  for word in ['Home screen', 'control panel', 'battery', '⌘', 'touch'] {
+    assert.ok(not text.includes(word), word)
+  }
+})

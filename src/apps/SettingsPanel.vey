@@ -19,6 +19,7 @@ import { BluetoothSection } from './BluetoothSettings'
 import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
 import { OS_VERSION } from '../kernel/releaseCheck'
+import { openWelcomeTour } from '../kernel/welcomeTour'
 import { AssistantSection, BackupSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
 export default fn Settings({ target }: AppProps) {
   const wallpaper = system.use(s => s.wallpaper)
@@ -338,6 +339,7 @@ export default fn Settings({ target }: AppProps) {
       <div className="kv"><span>Layout</span><span>{ff}</span></div>
       <div className="kv"><span>Battery</span><span>{battery ? `${Math.round(battery.level * 100)}%${battery.charging ? ' · charging' : ''}` : 'Not reported'}</span></div>
       <div className="kv"><span>Network</span><span>{platform().online() ? 'Online' : 'Offline'}</span></div>
+      <button className="btn ghost" onClick={openWelcomeTour}>Replay welcome tour</button>
       <DeveloperRows />
     </Section>
     <Section label="Help shape Veynor">

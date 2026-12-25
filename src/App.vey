@@ -23,6 +23,7 @@ import ClockAlerts from './shell/ClockAlerts'
 import KeyboardHost from './shell/keyboard/KeyboardHost'
 import ReminderAlerts from './shell/ReminderAlerts'
 import GestureOverlay from './shell/GestureOverlay'
+import WelcomeTour from './shell/WelcomeTour'
 import { deviceShortcut, sheetControls } from './kernel/homeScreen'
 import ReactiveWallpaper, { MusicGlow } from './shell/ReactiveWallpaper'
 import { startMusicVisual } from './kernel/musicVisual'
@@ -254,6 +255,7 @@ export default fn App() {
     <Toast />
     {ready and not locked and <GestureOverlay />}
     {ready and not locked and <HandoffBanner />}
+    {ready and not locked and <WelcomeTour />}
     <ClockAlerts />
     <KeyboardHost />
     {ready and not locked and <ReminderAlerts />}

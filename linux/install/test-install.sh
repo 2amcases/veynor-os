@@ -164,11 +164,15 @@ fake11 apt-cache 'exit 0'
 fake11 notify-send 'exit 0'
 fake11 xfce4-panel 'echo "$*" >> "'"$T/restarts11"'"'
 fake11 xfconf-query 'case "$*" in *" -s "*) exit 0;; *" -l"*) printf "/panels/panel-1/x\n/panels/panel-2/x\n";; *plugin-ids) printf "Value is an array with 1 items:\n\n5\n";; *plugin-5) echo launcher;; *) exit 1;; esac'
+mkdir -p "$H/.local/bin"; printf '#!/bin/sh\necho "$*" >> "%s"\n' "$T/opened11" > "$H/.local/bin/veynor-workspace"; chmod +x "$H/.local/bin/veynor-workspace"
 HOME="$H" PATH="$P:$PATH" sh "$HERE/veynor-first-login" "$REL11"; sleep 1
+check "a new computer opens Settings once, where the welcome tour starts" [ "$(cat "$T/opened11")" = settings ]
 check "first login sets up the dock" grep -q "Dock updated" "$H"/veynor-backups/first-login-*.log
 check "first login lets apps use the whole screen" grep -q "whole screen now" "$H"/veynor-backups/first-login-*.log
 check "first login restarts the panel exactly once" [ "$(grep -c -- -r "$T/restarts11")" -eq 1 ]
 check "first login is marked done" [ -s "$LIN/first-login-done" ]
+mkdir -p "$H/.local/share/universal-veynor/webkit/data"; HOME="$H" PATH="$P:$PATH" sh "$HERE/veynor-first-login" "$REL11"; sleep 1
+check "an update of a used Veynor opens nothing" [ "$(cat "$T/opened11")" = settings ]
 for f in install-launchers.py rollback-launchers.py; do check "$f leaves the restart to first login and uninstall" grep -q VEYNOR_PANEL_RESTART "$W/$f"; done
 
 echo "── windows and locking"

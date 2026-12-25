@@ -1,0 +1,70 @@
+import { useEffect, useRef, useState } from 'react'
+import { closeWelcomeTour, LINUX_STEPS, SCREEN_STEPS, welcomeTour } from '../kernel/welcomeTour'
+import { hasLinuxDesktop, isLinuxLauncher } from './LinuxWorkspace'
+import { Icon } from './icons'
+
+# Mounted once, always, next to the other overlays in App.vey. Renders nothing until the tour is open,
+# so the <dialog> itself only exists on screen for as long as showModal() needs it (same idea as ExpandView).
+export default fn WelcomeTour() {
+  const open = welcomeTour.use(s => s.open)
+  # Smart Search on Linux is a small window that comes and goes, so the tour waits for a real app.
+  return open and not isLinuxLauncher ? <WelcomeTourDialog /> : null
+}
+const STEPS = hasLinuxDesktop ? LINUX_STEPS : SCREEN_STEPS
+
+fn WelcomeTourDialog() {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const dots = useRef<(HTMLButtonElement | null)[]>([])
+  const next = useRef<HTMLButtonElement>(null)
+  const [step, setStep] = useState(0)
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    # Next, not Skip: pressing Enter should go on, not throw the tour away.
+    next.current?.focus()
+    return () => element.close()
+  }, [])
+  const last = step == STEPS.length - 1
+  const current = STEPS[step]
+  const goTo = (i: number) => {
+    setStep(i)
+    dots.current[i]?.focus()
+  }
+  return <dialog ref={dialog} className="welcome-tour" aria-labelledby="welcome-tour-title" onCancel={event => {
+    event.preventDefault()
+    closeWelcomeTour()
+  }} onClick={event => event.stopPropagation()}>
+    <header className="welcome-tour-head">
+      <span>WELCOME TO VEYNOR OS</span>
+      <button className="expand-close" aria-label="Skip the tour" onClick={closeWelcomeTour}><Icon name="close" size={18} /></button>
+    </header>
+    <div className="welcome-tour-body" id="welcome-tour-panel" role="tabpanel" aria-labelledby={`welcome-tour-tab-${step}`}>
+      <h2 id="welcome-tour-title">{current.title}</h2>
+      <p>{current.body}</p>
+    </div>
+    <div className="welcome-tour-dots" role="tablist" aria-label="Tour step">
+      {STEPS.map((s, i) => <button key={s.title} ref={el => { dots.current[i] = el }} type="button" role="tab" id={`welcome-tour-tab-${i}`} aria-controls="welcome-tour-panel" aria-selected={i == step} tabIndex={i == step ? 0 : -1} className={`welcome-tour-dot ${i == step ? 'active' : ''}`} aria-label={`Step ${i + 1} of ${STEPS.length}: ${s.title}`} onClick={() => goTo(i)} onKeyDown={event => {
+        if event.key == 'ArrowRight' {
+          event.preventDefault()
+          goTo(Math.min(STEPS.length - 1, i + 1))
+        } elif event.key == 'ArrowLeft' {
+          event.preventDefault()
+          goTo(Math.max(0, i - 1))
+        } elif event.key == 'Home' {
+          event.preventDefault()
+          goTo(0)
+        } elif event.key == 'End' {
+          event.preventDefault()
+          goTo(STEPS.length - 1)
+        }
+      }} />)}
+    </div>
+    <footer className="welcome-tour-foot">
+      <button type="button" className="btn ghost" onClick={closeWelcomeTour}>Skip</button>
+      <span className="row gap-sm">
+        {step > 0 and <button type="button" className="btn ghost" onClick={() => setStep(s => s - 1)}>Back</button>}
+        <button ref={next} type="button" className="btn" onClick={() => last ? closeWelcomeTour() : setStep(s => s + 1)}>{last ? 'Finish' : 'Next'}</button>
+      </span>
+    </footer>
+  </dialog>
+}
