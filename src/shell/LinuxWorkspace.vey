@@ -1,3 +1,4 @@
+import { announceSavedFiles } from '../kernel/saveFile'
 import { useEffect, useState } from 'react'
 import { adoptDeviceKey, DEFAULT_PASSCODE, restorePasscodeVault, unlockWithDeviceKey } from '../kernel/security'
 import { commands, getApp, getAppOwner, setAppRouter, setCloseOthersRouter, system } from '../kernel/system'
@@ -138,6 +139,7 @@ export fn LinuxToolShell() {
   useEffect(() => {
     document.title = tool == 'launcher' ? 'Smart Search' : tool == 'gesture-lab' ? 'Gesture Control' : app?.name ?? 'Veynor'
   }, [app, tool])
+  useEffect(() => announceSavedFiles(), [])
   # App gestures: the host sends a held free pose only to the focused window, so this app is in front.
   useEffect(() => {
     const onPose = (e: Event) => {

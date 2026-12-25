@@ -1,6 +1,6 @@
 import type { SearchDocument } from './search.vey'
 import { fileKind, formatFileSize } from './fileFinder.vey'
-export const SEARCH_SETTINGS = [['Emergency SOS', 'sos emergency contact help safety number connection rescue'], ['Bluetooth', 'bluetooth ble wireless connect accessories devices battery'], ['Appearance', 'appearance light dark automatic theme'], ['Accent color', 'accent color custom colours buttons'], ['Wallpaper', 'background theme aurora ember tide midnight'], ['Music-reactive wallpaper', 'music reactive wallpaper microphone audio pulse equalizer sound visualization'], ['App appearance', 'color colour picker tint icons appearance'], ['Home layout', 'custom layout grid dense list homescreen'], ['Home folders', 'folders organize apps homescreen'], ['App volume', 'sound audio per app volume mixer'], ['Startup apps', 'startup boot launch automatic apps'], ['Keyboard', 'keyboard typing type suggestions autocorrect spelling glide swipe text shortcuts replacement learned words'], ['Passcode', 'password security unlock pin'], ['Accessibility', 'accessibility subtitles captions motion transparency eink'], ['Performance', 'battery optimize power motion transparency'], ['Refresh rate', 'display screen hz refresh auto rate'], ['E-ink display', 'eink e-ink paper kindle grayscale high contrast display reader'], ['Performance limits', 'performance limits tuning laptop pc profile battery saver balanced windows threads cpu'], ['Bottleneck check', 'bottleneck slow lag diagnose fps cpu memory check speed'], ['Software update', 'software system os over the air ota update restart install new version veynor'], ['Driver updates', 'drivers update graphics audio runtime firmware hardware'], ['Home cloud sync', 'sync cloud home server backup devices passphrase'], ['Computer sync', 'computer computers multi device work across handoff merge desktop displays usb c usb-c thunderbolt'], ['Ecosystem', 'ecosystem handoff continuity devices links bridge presence trusted origins'], ['Assistant', 'assistant ai online answers voice server endpoint streaming'], ['Veynor Plus', 'membership subscription premium billing upgrade plans square'], ['Storage', 'space disk cleanup cache files memory'], ['Auto-lock', 'timeout idle lock security'], ['Privacy · analytics', 'privacy analytics tracking telemetry'], ['Privacy · app permissions', 'privacy permissions camera microphone location'], ['About this device', 'device version platform information']] as const
+export const SEARCH_SETTINGS = [['Emergency SOS', 'sos emergency contact help safety number connection rescue'], ['Bluetooth', 'bluetooth ble wireless connect accessories devices battery'], ['Appearance', 'appearance light dark automatic theme'], ['Accent color', 'accent color custom colours buttons'], ['Wallpaper', 'background theme aurora ember tide midnight'], ['Music-reactive wallpaper', 'music reactive wallpaper microphone audio pulse equalizer sound visualization'], ['App appearance', 'color colour picker tint icons appearance'], ['Home layout', 'custom layout grid dense list homescreen'], ['Home folders', 'folders organize apps homescreen'], ['App volume', 'sound audio per app volume mixer'], ['Startup apps', 'startup boot launch automatic apps'], ['Keyboard', 'keyboard typing type suggestions autocorrect spelling glide swipe text shortcuts replacement learned words'], ['Passcode', 'password security unlock pin'], ['Accessibility', 'accessibility subtitles captions motion transparency eink'], ['Performance', 'battery optimize power motion transparency'], ['Refresh rate', 'display screen hz refresh auto rate'], ['E-ink display', 'eink e-ink paper kindle grayscale high contrast display reader'], ['Performance limits', 'performance limits tuning laptop pc profile battery saver balanced windows threads cpu'], ['Bottleneck check', 'bottleneck slow lag diagnose fps cpu memory check speed'], ['Software update', 'software system os over the air ota update restart install new version veynor'], ['Driver updates', 'drivers update graphics audio runtime firmware hardware'], ['Home cloud sync', 'sync cloud home server backup devices passphrase'], ['Computer sync', 'computer computers multi device work across handoff merge desktop displays usb c usb-c thunderbolt'], ['Ecosystem', 'ecosystem handoff continuity devices links bridge presence trusted origins'], ['Assistant', 'assistant ai online answers voice server endpoint streaming'], ['Veynor Plus', 'membership subscription premium billing upgrade plans square'], ['Storage', 'space disk cleanup cache files memory'], ['Backup & restore', 'backup restore file export import passphrase encrypted save copy everything'], ['Auto-lock', 'timeout idle lock security'], ['Privacy · analytics', 'privacy analytics tracking telemetry'], ['Privacy · app permissions', 'privacy permissions camera microphone location'], ['About this device', 'device version platform information']] as const
 const APP_KEYWORDS: Record<string, string> = {
   browser: 'web browser internet website tabs bookmarks search browse',
   phone: 'phone calls dial contacts sos emergency help safety',
@@ -55,6 +55,21 @@ const timestamp = (value: unknown) => typeof value == 'number' and Number.isFini
 
 # Rebuilt from live, unlocked storage. Nothing here writes a search index or
 # query history to disk, and malformed older records are skipped safely.
+# One search entry per settings card. Smart Search and the box inside Settings
+# both use this list, so they always find the same things.
+export fn settingsDocuments(): SearchDocument[] {
+  return SEARCH_SETTINGS.map(([label, keywords]) => ({
+    id: `setting:${label}`,
+    category: 'settings' as const,
+    title: label,
+    subtitle: 'Settings',
+    keywords,
+    icon: '⚙',
+    appId: 'settings',
+    targetId: label == 'Accessibility' ? 'Motion and display' : label == 'App appearance' ? 'App icon style' : label,
+    targetTool: label == 'Accessibility' ? 'subtitles' : undefined,
+  }))
+}
 export fn buildSearchCatalog(input: CatalogInput): SearchDocument[] {
   if not input.unlocked {
     return []
@@ -71,19 +86,7 @@ export fn buildSearchCatalog(input: CatalogInput): SearchDocument[] {
     keywords: `${app.id} ${APP_KEYWORDS[app.id] ?? ''}`,
   }))
   if available.has('settings') {
-    for [label, keywords] in SEARCH_SETTINGS {
-      documents.push({
-        id: `setting:${label}`,
-        category: 'settings',
-        title: label,
-        subtitle: 'Settings',
-        keywords,
-        icon: '⚙',
-        appId: 'settings',
-        targetId: label == 'Accessibility' ? 'Motion and display' : label == 'App appearance' ? 'App icon style' : label,
-        targetTool: label == 'Accessibility' ? 'subtitles' : undefined,
-      })
-    }
+    documents.push(...settingsDocuments())
   }
   if available.has('notes') {
     for note in records(input.notes) {

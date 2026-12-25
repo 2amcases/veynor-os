@@ -1,9 +1,14 @@
 import { isNewer, releases } from '../kernel/releaseCheck'
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { AppTarget } from '../kernel/system'
+import { commands, type AppTarget } from '../kernel/system'
 import { Icon } from '../shell/icons'
 import { SETTINGS_CATEGORIES, settingsCategoryFor, type SettingsCategory } from './settingsNavigation'
+import { searchDocuments, type SearchDocument } from '../kernel/search'
+import { settingsDocuments } from '../kernel/searchCatalog'
 const CategoryContext = createContext<SettingsCategory>('appearance')
+
+# Each result says which category it is in; Accessibility has its own tab.
+const SETTINGS_DOCS: SearchDocument[] = settingsDocuments().map(item => ({ ...item, subtitle: item.targetTool ? 'Accessibility' : SETTINGS_CATEGORIES.find(c => c.id == settingsCategoryFor(item.title))?.name ?? 'Settings' }))
 
 # Narrow windows (phones, split view) follow the iOS pattern from the phone
 # design: a list of categories, then one category with a Back button. Wider
@@ -14,6 +19,8 @@ export fn SettingsLayout({ children, target, initialCompact = false }: { childre
   const [selection, setSelection] = useState<{ category: SettingsCategory; target?: AppTarget }>({ category: settingsCategoryFor(target?.id ?? ''), target })
   const [compact, setCompact] = useState(initialCompact)
   const [detail, setDetail] = useState(!!target)
+  const [query, setQuery] = useState('')
+  const [selected, setSelected] = useState(0)
   const root = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const node = root.current
@@ -34,7 +41,41 @@ export fn SettingsLayout({ children, target, initialCompact = false }: { childre
   const updateOut = releases.use(s => isNewer(s.newest))
   const showList = not compact or not detail
   const showContent = not compact or detail
+  const trimmed = query.trim()
+  const results = trimmed ? searchDocuments(SETTINGS_DOCS, query, 'settings', 8) : []
+  const chosen = Math.min(selected, results.length - 1)
+  const pick = (result: SearchDocument) => {
+    setQuery('')
+    commands.openApp('settings', { id: result.targetId ?? result.title, tool: result.targetTool })
+  }
   return <CategoryContext.Provider value={active}><div ref={root} className={`settings-layout${compact ? ' compact' : ''}`}>
+    {showList and <div className="settings-search">
+      <input className="field" type="search" placeholder="Search settings" aria-label="Search settings" role="combobox" aria-autocomplete="list" aria-expanded={results.length > 0} aria-controls="settings-search-results" aria-activedescendant={results.length ? `settings-result-${chosen}` : undefined} autoComplete="off" spellCheck={false} maxLength={80} value={query} onChange={e => {
+        setQuery(e.target.value)
+        setSelected(0)
+      }} onKeyDown={e => {
+        if e.nativeEvent.isComposing {
+          return
+        }
+        if e.key == 'Escape' and query {
+          e.preventDefault()
+          e.stopPropagation()
+          setQuery('')
+        } elif (e.key == 'ArrowDown' or e.key == 'ArrowUp') and results.length {
+          e.preventDefault()
+          const next = Math.max(0, Math.min(results.length - 1, chosen + (e.key == 'ArrowDown' ? 1 : -1)))
+          setSelected(next)
+          document.getElementById(`settings-result-${next}`)?.scrollIntoView({ block: 'nearest' })
+        } elif e.key == 'Enter' and results[chosen] {
+          e.preventDefault()
+          pick(results[chosen])
+        }
+      }} />
+      <div className="settings-search-results" id="settings-search-results" role="listbox" aria-label="Settings search results">{results.map((result, index) => <button key={result.id} id={`settings-result-${index}`} type="button" role="option" aria-selected={index == chosen} tabIndex={-1} className={`search-result${index == chosen ? ' selected' : ''}`} onClick={() => pick(result)}>
+        <span className="search-result-copy"><strong>{result.title}</strong><span>{result.subtitle}</span></span>
+      </button>)}</div>
+      {trimmed and not results.length and <p className="muted small" role="status">No settings found. Try a shorter word.</p>}
+    </div>}
     {showList and <nav className="settings-categories" aria-label="Settings categories">{SETTINGS_CATEGORIES.map(item => <button key={item.id} aria-pressed={active == item.id} className={active == item.id ? 'selected' : ''} onClick={() => {
       setSelection({ category: item.id, target })
       setDetail(true)

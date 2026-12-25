@@ -1,0 +1,43 @@
+import { commands } from './system'
+
+# Saving a file from an app. In a browser the browser takes over. In the Linux app the desktop writes it to
+# Downloads and answers with "veynor-download", so Veynor only says "saved" when the file is really there.
+export interface SavedFile { ok: boolean; name: string }
+const onLinux = () => typeof window != 'undefined' and '__veynorBridge' in window
+export type SaveResult = { state: 'saved'; name: string } | { state: 'sent' } | { state: 'failed' }
+
+export fn saveFile(name: string, blob: Blob): Promise<SaveResult> {
+  const url = URL.createObjectURL(blob)
+  # The desktop reads the file after the click, so keep it for a minute.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  if not onLinux() {
+    a.click()
+    return Promise.resolve({ state: 'sent' })
+  }
+  return new Promise(done => {
+    const finish = (r: SaveResult) => {
+      clearTimeout(timer)
+      window.removeEventListener('veynor-download', heard)
+      done(r)
+    }
+    const heard = (e: Event) => {
+      const d = (e as CustomEvent<Partial<SavedFile>>).detail
+      finish(d?.ok and typeof d.name == 'string' ? { state: 'saved', name: d.name } : { state: 'failed' })
+    }
+    const timer = setTimeout(() => finish({ state: 'failed' }), 30_000)
+    window.addEventListener('veynor-download', heard)
+    a.click()
+  })
+}
+/** Every app's saved file gets a message, also the ones that use a plain download link. */
+export fn announceSavedFiles(): () => void {
+  const heard = (e: Event) => {
+    const d = (e as CustomEvent<Partial<SavedFile>>).detail
+    commands.toast(d?.ok and typeof d.name == 'string' ? `Saved to Downloads: ${d.name}` : 'The file could not be saved. Check that there is free space.')
+  }
+  window.addEventListener('veynor-download', heard)
+  return () => window.removeEventListener('veynor-download', heard)
+}

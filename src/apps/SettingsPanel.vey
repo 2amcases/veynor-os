@@ -19,7 +19,7 @@ import { BluetoothSection } from './BluetoothSettings'
 import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
 import { OS_VERSION } from '../kernel/releaseCheck'
-import { AssistantSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
+import { AssistantSection, BackupSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
 export default fn Settings({ target }: AppProps) {
   const wallpaper = system.use(s => s.wallpaper)
   const appTint = system.use(s => s.appTint)
@@ -284,6 +284,9 @@ export default fn Settings({ target }: AppProps) {
       {optimized and <p className="muted small">{optimized}</p>}
       <p className="muted small">Optimize closes apps running in the background and removes data left by apps that are no longer installed. It never deletes your notes, messages or other app data; use Clear for that.</p>
     </Section>
+    </SettingsGroup>
+    <SettingsGroup category="storage">
+    <BackupSection />
     </SettingsGroup>
     {not hasLinuxDesktop and <SettingsGroup category="security">
     <Section label="Auto-lock">

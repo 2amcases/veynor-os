@@ -1487,6 +1487,10 @@ input[type="checkbox"] { accent-color: var(--accent-fill); width: 18px; height: 
 .start-menu { background: var(--bg); border: 1px solid var(--hairline); border-radius: 20px; }
 .settings-layout { display: grid; grid-template-columns: 182px minmax(0, 1fr); gap: 24px; flex: 1; min-height: 0; }
 .app-body:has(> .settings-layout) { padding: 0; overflow: hidden; }
+.settings-search { grid-column: 1 / -1; padding: 16px 20px 0; }
+.settings-search-results { max-height: 300px; overflow-y: auto; }
+.settings-search-results:not(:empty) { margin-top: 8px; }
+.settings-layout:has(> .settings-search) { grid-template-rows: auto minmax(0, 1fr); }
 .settings-categories { padding: 20px 10px; border-right: 1px solid var(--hairline); background: var(--fill-soft); overflow-y: auto; }
 .settings-categories button { width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; padding: 12px 9px; border-radius: 10px; font-size: 12px; min-height: 44px; color: var(--muted); }
 .settings-categories button > span:nth-child(2) { flex: 1; }
@@ -1498,7 +1502,7 @@ input[type="checkbox"] { accent-color: var(--accent-fill); width: 18px; height: 
 .settings-category-heading p { margin-top: 5px; font-size: 13px; color: var(--muted); }
 .settings-group[hidden], .workspace-panel[hidden] { display: none !important; }
 @media (hover: hover) { .home-app-card:hover, .home-search-launch:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--hairline)); background: var(--surface-2); } .settings-categories button:hover { background: var(--fill); } }
-@media (max-width: 1099px) { .settings-layout { grid-template-columns: 1fr; gap: 0; } .settings-categories { display: flex; gap: 5px; padding: 12px 16px; border-right: 0; border-bottom: 1px solid var(--hairline); overflow-x: auto; flex: none; } .settings-categories button { width: auto; white-space: nowrap; flex: none; font-size: 12px; } .settings-categories button > .icon { display: none; } .settings-content { padding: 20px 20px 32px; } .app-header { padding: 16px 20px; } }
+@media (max-width: 1099px) { .settings-layout { grid-template-columns: 1fr; gap: 0; } .settings-layout:has(> .settings-search) { grid-template-rows: auto auto minmax(0, 1fr); } .settings-categories { display: flex; gap: 5px; padding: 12px 16px; border-right: 0; border-bottom: 1px solid var(--hairline); overflow-x: auto; flex: none; } .settings-categories button { width: auto; white-space: nowrap; flex: none; font-size: 12px; } .settings-categories button > .icon { display: none; } .settings-content { padding: 20px 20px 32px; } .app-header { padding: 16px 20px; } }
 @media (pointer: coarse) { .btn, .text-btn, .menu-btn, .workspace-nav button, .segmented button { min-height: 44px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; scroll-behavior: auto !important; } }
 .os.eink .home-app-card, .os.eink .home-search-launch, .os.eink .clock-widget, .os.eink .settings-categories button.selected { color: #000; background: #fff; border: 1px solid #000; }

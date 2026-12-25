@@ -1,3 +1,4 @@
+import { saveFile } from '../kernel/saveFile'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { commands, hasPermission, requestPermission, system, type AppProps } from '../kernel/system'
 import { LANGUAGES, langName, translate } from '../kernel/translate'
@@ -43,7 +44,7 @@ async fn decode(file: File): Promise<Float32Array> {
     void ctx.close()
   }
 }
-export default fn Subtitles({ appId }: AppProps) {
+export default fn Subtitles({ appId, target }: AppProps) {
   const [file, setFile] = useState<File | null>(null)
   const [lang, setLang] = useState('auto')
   const [quality, setQuality] = useState<keyof typeof MODELS>('fast')
@@ -141,16 +142,11 @@ export default fn Subtitles({ appId }: AppProps) {
     setBusy(false)
   }
   const download = (kind: 'srt' | 'vtt') => {
-    const url = URL.createObjectURL(new Blob([kind == 'srt' ? toSrt(cues) : toVtt(cues)], { type: 'text/plain' }))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${file?.name.replace(/\.[^.]+$/, '') ?? 'subtitles'}${subLang ? `.${subLang}` : ''}.${kind}`
-    a.click()
-    URL.revokeObjectURL(url)
+    void saveFile(`${file?.name.replace(/\.[^.]+$/, '') ?? 'subtitles'}${subLang ? `.${subLang}` : ''}.${kind}`, new Blob([kind == 'srt' ? toSrt(cues) : toVtt(cues)], { type: 'text/plain' }))
   }
   const edit = (i: number, text: string) => setCues(c => c.map((x, j) => j == i ? { ...x, text } : x))
   const isVideo = file?.type.startsWith('video/')
-  return (<AppPage title="Accessibility">
+  return (<AppPage title="Accessibility" reveal={target}>
     <Section label="Motion and display">
       <div className="toggle-row"><span>Reduce motion<span className="muted">Keep animations and movement to a minimum.</span></span><button role="switch" aria-label="Reduce motion" aria-checked={perf.reduceMotion or perf.lowPower} disabled={perf.lowPower} className={`switch ${perf.reduceMotion or perf.lowPower ? 'on' : ''}`} onClick={() => commands.setPerf({ reduceMotion: not perf.reduceMotion })} /></div>
       <div className="toggle-row"><span>Reduce transparency<span className="muted">Use solid surfaces instead of blur.</span></span><button role="switch" aria-label="Reduce transparency" aria-checked={perf.reduceTransparency or perf.lowPower} disabled={perf.lowPower} className={`switch ${perf.reduceTransparency or perf.lowPower ? 'on' : ''}`} onClick={() => commands.setPerf({ reduceTransparency: not perf.reduceTransparency })} /></div>

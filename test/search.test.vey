@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { normalizeSearch, searchDocuments, type SearchDocument } from '../src/kernel/search.vey'
-import { buildSearchCatalog, SEARCH_SETTINGS } from '../src/kernel/searchCatalog.vey'
+import { buildSearchCatalog, SEARCH_SETTINGS, settingsDocuments } from '../src/kernel/searchCatalog.vey'
 const apps = ['clock', 'notes', 'journal', 'todo', 'files', 'settings', 'calculator'].map(id => ({ id, name: id == 'clock' ? 'Clock' : id, icon: '◷' }))
 const fixture = {
   unlocked: true,
@@ -72,4 +72,14 @@ test('very long queries and literal special characters do not throw', () => {
   assert.doesNotThrow(() => searchDocuments(catalog, '[.*+?]'.repeat(5000)))
   const document: SearchDocument = { id: 'a', category: 'notes', title: 'A', subtitle: '', icon: '', appId: 'notes', body: 'word '.repeat(1000) + 'needle' }
   assert.ok(searchDocuments([document], 'needle')[0].preview.length < 155)
+})
+
+test('the search box in Settings finds every setting by its own name, and never private things', () => {
+  const list = settingsDocuments()
+  assert.equal(list.length, SEARCH_SETTINGS.length)
+  assert.ok(list.every(item => item.category == 'settings' and item.appId == 'settings'))
+  for item in list {
+    assert.equal(searchDocuments(list, item.title, 'settings', 8)[0].id, item.id, item.title)
+  }
+  assert.equal(searchDocuments(list, 'zzzqq', 'settings', 8).length, 0)
 })

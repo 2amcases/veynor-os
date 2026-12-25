@@ -14,7 +14,7 @@ const GROUPS: Record<string, SettingsCategory> = {
   'App volume': 'apps', 'Startup apps': 'apps', 'Keyboard': 'apps',
   'Passcode': 'security', 'Emergency SOS': 'security', 'Auto-lock': 'security', 'Privacy · analytics': 'security', 'Privacy · app permissions': 'security',
   'Performance': 'performance', 'Performance limits': 'performance', 'Bottleneck check': 'performance', 'Refresh rate': 'performance', 'E-ink display': 'performance', 'Driver updates': 'performance',
-  'Storage': 'storage',
+  'Storage': 'storage', 'Backup & restore': 'storage',
   'Bluetooth': 'connected', 'Wi-Fi & Bluetooth': 'connected', 'Assistant': 'connected', 'Home cloud sync': 'connected', 'Computer sync': 'connected', 'Ecosystem': 'connected',
   'Veynor Plus': 'membership', 'Membership & billing': 'membership',
   'About this device': 'about', 'Software update': 'about',

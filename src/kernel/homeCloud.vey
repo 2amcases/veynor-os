@@ -186,22 +186,28 @@ async fn syncKey(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
   const base = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey'])
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt as BufferSource, iterations: 150_000 }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
-export async fn sealSnapshot(snapshot: Snapshot, passphrase: string): Promise<Envelope> {
+/** Encrypts anything with a passphrase. Backup files use this too. */
+export async fn seal(value: unknown, passphrase: string): Promise<Envelope> {
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await syncKey(passphrase, salt), enc.encode(JSON.stringify(snapshot)))
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await syncKey(passphrase, salt), enc.encode(JSON.stringify(value)))
   return { v: 1, salt: b64(salt), iv: b64(iv), ct: b64(new Uint8Array(ct)) }
 }
 
-/** null when the passphrase is wrong or the data is not a Veynor snapshot. */
-export async fn openSnapshot(envelope: Envelope, passphrase: string): Promise<Snapshot | null> {
+export const sealSnapshot = (snapshot: Snapshot, passphrase: string) => seal(snapshot, passphrase)
+
+/** null when the passphrase is wrong or the data was changed. */
+export async fn openSealed(envelope: Envelope, passphrase: string): Promise<unknown> {
   try {
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(envelope.iv) }, await syncKey(passphrase, unb64(envelope.salt)), unb64(envelope.ct))
-    const parsed: unknown = JSON.parse(dec.decode(plain))
-    return isSnapshot(parsed) ? parsed : null
+    return JSON.parse(dec.decode(plain)) as unknown
   } catch {
     return null
   }
+}
+export async fn openSnapshot(envelope: Envelope, passphrase: string): Promise<Snapshot | null> {
+  const parsed = await openSealed(envelope, passphrase)
+  return isSnapshot(parsed) ? parsed : null
 }
 
 # ── Talking to the home server ──────────────────────────────────────────────

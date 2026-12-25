@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { commands, getApps, system, TUNING_PROFILES, type TuningProfile } from '../kernel/system'
 import { analyzeBottlenecks, applyFix, collectSample, describeSample, type Bottleneck, type BottleneckSample } from '../kernel/bottleneck'
 import { checkDrivers, drivers, setDriverAutoCheck, updateDriver, updatesAvailable } from '../kernel/drivers'
 import { cloud, homeCloud, syncNow } from '../kernel/homeCloud'
+import { saveFile } from '../kernel/saveFile'
+import { makeBackupFile, MIN_PASSPHRASE, readBackupFile, restoreBackup, type Backup } from '../kernel/backup'
+import { vaultOpen } from '../kernel/vault'
 import { ecosystem, ecosystemControls, refreshDevices } from '../kernel/ecosystem'
 import { device, setDeviceName } from '../kernel/device'
 import { PROFILE_NAMES } from '../kernel/automation'
@@ -164,6 +167,109 @@ export fn PremiumSection() {
       {message and <p className="muted small" role="status">{message}</p>}
     </>}
   </Section>)
+}
+
+# ── Backup & restore: the work is in kernel/backup.vey ──────────────────────
+export fn BackupSection() {
+  const open = system.use(s => not s.locked) and vaultOpen()
+  const deviceName = device.use(s => s.name)
+  const [passphrase, setPassphrase] = useState('')
+  const [again, setAgain] = useState('')
+  const [openWith, setOpenWith] = useState('')
+  const [picked, setPicked] = useState<{ name: string; text: string } | null>(null)
+  const [pending, setPending] = useState<Backup | null>(null)
+  const [busy, setBusy] = useState('')
+  const [note, setNote] = useState<string | null>(null)
+  const [restoreNote, setRestoreNote] = useState<string | null>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const save = async () => {
+    if passphrase.length < MIN_PASSPHRASE {
+      setNote(`Use at least ${MIN_PASSPHRASE} characters.`)
+      return
+    }
+    if passphrase != again {
+      setNote('The two passphrases are different. Type them again.')
+      return
+    }
+    setBusy('save')
+    setNote(null)
+    try {
+      const today = new Date()
+      const name = `veynor-backup-${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}.json`
+      const result = await saveFile(name, new Blob([await makeBackupFile(deviceName, passphrase)], { type: 'application/json' }))
+      if result.state == 'failed' {
+        setNote('The backup was not saved. Check that there is free space, then try again.')
+        return
+      }
+      setPassphrase('')
+      setAgain('')
+      setNote(`${result.state == 'saved' ? `Saved to Downloads: ${result.name}.` : `Check your downloads for ${name}.`} Keep a copy on another device. Without the passphrase nobody can open it, not even us.`)
+    } catch e {
+      setNote((e as Error).message)
+    } finally {
+      setBusy('')
+    }
+  }
+  const look = async () => {
+    if not picked {
+      return
+    }
+    setBusy('open')
+    setRestoreNote(null)
+    const backup = await readBackupFile(picked.text, openWith)
+    setBusy('')
+    if backup {
+      setPending(backup)
+    } else {
+      setRestoreNote('That did not open. Check the passphrase, and that this is a Veynor backup file. Nothing was changed.')
+    }
+  }
+  const restore = async () => {
+    if not pending {
+      return
+    }
+    setBusy('restore')
+    const result = await restoreBackup(pending)
+    if not result.ok {
+      setBusy('')
+      setRestoreNote(result.error ?? 'It did not work. Nothing was changed.')
+      return
+    }
+    setPending(null)
+    setRestoreNote('Everything is back. Reloading…')
+    # Every part of Veynor read its settings when it opened, so start fresh before anything saves the old ones again.
+    setTimeout(() => location.reload(), 1500)
+  }
+  const count = pending ? Object.keys(pending.apps).filter(k => not k.startsWith('system.')).length : 0
+  return <Section label="Backup & restore">
+    <p className="muted small">Saves your settings, notes, passwords, emergency contacts, alarms, playlists and the rest in one encrypted file.</p>
+    <p className="muted small">Not in the file: account sign-ins, your passcode, app permissions, Shop apps, and the songs and files themselves.</p>
+    {not open and <p className="small" role="status">Unlock Veynor to make or restore a backup.</p>}
+    <label className="field-label">New passphrase<input className="field" type="password" autoComplete="new-password" disabled={not open or busy != ''} value={passphrase} onChange={e => setPassphrase(e.target.value)} /></label>
+    <label className="field-label">Type it again<input className="field" type="password" autoComplete="new-password" disabled={not open or busy != ''} value={again} onChange={e => setAgain(e.target.value)} /></label>
+    <button className="btn" disabled={not open or busy != '' or not passphrase or not again} onClick={() => void save()}>{busy == 'save' ? 'Saving…' : 'Save backup file'}</button>
+    {note and <p className="small" role="status">{note}</p>}
+    <p className="small">Have a backup already?</p>
+    <button className="btn ghost" disabled={not open or busy != ''} onClick={() => fileInput.current?.click()}>Restore from a file</button>
+    <input ref={fileInput} type="file" accept="application/json,.json" hidden aria-label="Backup file" onChange={e => {
+      const f = e.target.files?.[0]
+      e.target.value = ''
+      if f {
+        setPending(null)
+        setRestoreNote(null)
+        void f.text().then(text => setPicked({ name: f.name, text }), () => setRestoreNote('That file could not be read.'))
+      }
+    }} />
+    {picked and not pending and <>
+      <label className="field-label">Passphrase for {picked.name}<input className="field" type="password" autoComplete="off" value={openWith} onChange={e => setOpenWith(e.target.value)} onKeyDown={e => { if e.key == 'Enter' and openWith { void look() } }} /></label>
+      <button className="btn" disabled={not openWith or busy != ''} onClick={() => void look()}>{busy == 'open' ? 'Opening…' : 'Open backup'}</button>
+    </>}
+    {pending and <div role="group" aria-label="Confirm restore">
+      <p className="small"><strong>This replaces what is on this computer now.</strong> The backup is from {pending.device}, {new Date(pending.at).toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}, with data from {count} app{count == 1 ? '' : 's'}. Anything you added to those apps after that is lost. Close other Veynor windows first.</p>
+      <div className="row gap-sm"><button className="btn danger" disabled={busy != ''} onClick={() => void restore()}>{busy == 'restore' ? 'Restoring…' : 'Replace and restore'}</button><button className="btn ghost" disabled={busy != ''} onClick={() => setPending(null)}>Cancel</button></div>
+    </div>}
+    {restoreNote and <p className="small" role="status">{restoreNote}</p>}
+  </Section>
 }
 
 # ── #68 E-ink ───────────────────────────────────────────────────────────────

@@ -1,3 +1,4 @@
+import { saveFile } from '../kernel/saveFile'
 import { useEffect, useRef, useState } from 'react'
 import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
 import { langName, translate } from '../kernel/translate'
@@ -110,12 +111,7 @@ export default fn LiveTranslate({ appId }: AppProps) {
   const download = () => {
     const txt = lines.map(l => `[${new Date(l.at).toLocaleTimeString()}] ${l.who == 'me' ? 'Me' : 'Them'}: ${l.heard}
     → ${l.said}`).join('\n')
-    const url = URL.createObjectURL(new Blob([txt], { type: 'text/plain' }))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `veynor-transcript-${new Date().toISOString().slice(0, 16).replace(':', '-')}.txt`
-    a.click()
-    URL.revokeObjectURL(url)
+    void saveFile(`veynor-transcript-${new Date().toISOString().slice(0, 16).replace(':', '-')}.txt`, new Blob([txt], { type: 'text/plain' }))
   }
   if not canListen() {
     return <AppPage title="Live Translate"><Section label="Not supported"><p className="muted small">This browser can't recognise speech. Open Veynor in Chrome or Edge to use live translation.</p></Section></AppPage>

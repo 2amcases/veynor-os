@@ -1,5 +1,5 @@
 import { createStore } from './store'
-import { storageFor } from './storage'
+import { onOtherWindow, storageFor } from './storage'
 import { clearFiles, filesStore, keepFilesWhileLocked, type LocalFile } from './files'
 import { system } from './system'
 import { fileKind } from './fileFinder'
@@ -33,6 +33,10 @@ const readSaved = (): Saved => {
   return { favorites, playlists: cleanPlaylists(raw.playlists), shuffle: raw.shuffle == true, repeat: raw.repeat == 'all' or raw.repeat == 'one' ? raw.repeat : 'off' }
 }
 export const library = createStore<Saved>(readSaved())
+# A library changed in another window, or restored from a backup file, shows here too.
+onOtherWindow('music.library', () => {
+  library.set(readSaved())
+})
 fn keep(patch: Partial<Saved>) {
   const next = { ...library.get(), ...patch }
   library.set(next)

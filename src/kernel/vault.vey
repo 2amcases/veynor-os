@@ -215,18 +215,47 @@ export fn onVaultClose(l: () => void) {
 # passphrase, and imported on the other device into its own vault.
 export type VaultExport = Record<string, Record<string, unknown>>
 
-/** Every app's decrypted records, or null while locked. System namespaces are left out. */
-export fn exportVaultData(): VaultExport | null {
+/** Every app's decrypted records, or null while locked. System namespaces are left out, except the ones a backup asks for by name. */
+export fn exportVaultData(also: string[] = []): VaultExport | null {
   if not dataKey {
     return null
   }
   const out: VaultExport = {}
   for [appId, record] in cache {
-    if not appId.startsWith('system.') and Object.keys(record).length {
+    if (not appId.startsWith('system.') or also.includes(appId)) and Object.keys(record).length {
       out[appId] = structuredClone(record)
     }
   }
   return out
+}
+
+/** Replaces each listed app's records for a restore: everything is encrypted first and then stored together. If one part
+ * does not fit, the old data is put back and this throws. System namespaces only count when named. */
+export async fn replaceVaultData(data: VaultExport, also: string[] = []) {
+  await flushVault()
+  const key = dataKey
+  if not key {
+    throw new Error('Vault is locked')
+  }
+  const entries = Object.entries(data).filter(([appId]) => not appId.startsWith('system.') or also.includes(appId))
+  const blobs = await Promise.all(entries.map(async ([appId, record]) => {
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(record)))
+    return [BLOB(appId), JSON.stringify({ iv: b64(iv), ct: b64(ct) })] as const
+  }))
+  const before = blobs.map(([name]) => [name, localStorage.getItem(name)] as const)
+  try {
+    blobs.forEach(([name, blob]) => localStorage.setItem(name, blob))
+  } catch e {
+    blobs.forEach(([name]) => localStorage.removeItem(name))
+    before.forEach(([name, old]) => { if old != null { localStorage.setItem(name, old) } })
+    throw e
+  }
+  for [appId, record] in entries {
+    changes.set(appId, (changes.get(appId) ?? 0) + 1)
+    cache.set(appId, structuredClone(record))
+  }
+  openListeners.forEach(tell)
 }
 
 /** Replaces each listed app's records and tells open apps to reload. Does nothing while locked. */

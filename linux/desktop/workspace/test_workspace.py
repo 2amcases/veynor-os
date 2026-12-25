@@ -345,6 +345,58 @@ class EngineTest(unittest.TestCase):
                 (node / 'driver').symlink_to(drm / driver)
                 self.assertEqual(self.module.has_gpu(drm), expected)
 
+    def test_saved_file_names_stay_inside_downloads(self):
+        for given, wanted in (('a.json', 'a.json'), ('../../.bashrc', '_.._.bashrc'), ('.hidden', 'hidden'), ('', 'veynor-file'),
+                              (None, 'veynor-file'), ('a\x00b/c.txt', 'a_b_c.txt'), ('...', 'veynor-file')):
+            name = self.module.safe_file_name(given)
+            self.assertEqual(name, wanted)
+            self.assertEqual(Path(name).name, name)
+        self.assertLess(len(self.module.safe_file_name('x' * 900 + '.json')), 140)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / 'a.json').write_text('mine')
+            self.assertEqual(self.module.free_path(folder, 'a.json').name, 'a (2).json')
+            self.assertEqual(self.module.free_path(folder, 'b.json').name, 'b.json')
+
+    def download(self, uri):
+        d = mock.MagicMock()
+        d.get_request.return_value.get_uri.return_value = uri
+        self.app.on_download(None, d)
+        return d, {c.args[0]: c.args[1] for c in d.connect.call_args_list}
+
+    def test_only_veynors_own_files_can_be_saved(self):
+        for uri in ('blob:null/123', 'https://example.com/a.zip', 'blob:https://example.com/1', 'file:///etc/passwd', ''):
+            d, handlers = self.download(uri)
+            d.cancel.assert_called_once()
+            self.assertEqual(handlers, {})
+
+    def test_a_saved_file_is_private_and_reported_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.module.downloads_folder = lambda: Path(folder)
+            d, on = self.download('blob:' + self.module.URL + '1')
+            on['decide-destination'](d, 'veynor-backup.json')
+            path = Path(folder) / 'veynor-backup.json'
+            d.set_destination.assert_called_once_with(path.as_uri())
+            path.write_text('x')
+            on['finished'](d)
+            on['finished'](d)
+            page = d.get_web_view.return_value
+            self.assertEqual(page.evaluate_javascript.call_count, 1)
+            self.assertIn('"ok": true', page.evaluate_javascript.call_args.args[0])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_save_says_so_and_leaves_no_half_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.module.downloads_folder = lambda: Path(folder)
+            d, on = self.download('blob:' + self.module.URL + '1')
+            on['decide-destination'](d, 'a.json')
+            (Path(folder) / 'a.json').write_text('half')
+            on['failed'](d, None)
+            on['finished'](d)
+            self.assertFalse((Path(folder) / 'a.json').exists())
+            self.assertIn('"ok": false', d.get_web_view.return_value.evaluate_javascript.call_args.args[0])
+            self.assertEqual(d.get_web_view.return_value.evaluate_javascript.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

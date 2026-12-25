@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, test } from 'node:test'
+
+# Backup and restore with an in-memory storage stub and Node's WebCrypto. No browser, no network.
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+let room = Infinity   # characters this pretend disk can hold
+const used = () => [...values].reduce((n, [k, v]) => n + k.length + v.length, 0)
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() {
+    return values.size
+  },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => {
+    if used() - (values.has(key) ? key.length + values.get(key)!.length : 0) + key.length + String(value).length > room {
+      throw new Error('full')
+    }
+    values.set(key, String(value))
+  },
+  removeItem: (key: string) => values.delete(key),
+} })
+const { createVault, flushVault, openVault, secureStorageFor, closeVault } = await import('../src/kernel/vault')
+const { storageFor } = await import('../src/kernel/storage')
+const { collectBackup, makeBackupFile, readBackupFile, restoreBackup } = await import('../src/kernel/backup')
+const { buildSnapshot } = await import('../src/kernel/homeCloud')
+after(() => hooks.deregister())
+const PASS = 'three small red boats'
+
+async fn fill() {
+  await createVault('2468')
+  assert.equal(await openVault('2468'), true)
+  secureStorageFor('notes').set('notes', [{ id: 'n1', title: 'Secret plan' }])
+  secureStorageFor('passwords').set('items', [{ site: 'example.test', password: 'hunter22-real' }])
+  secureStorageFor('system.sos').set('contacts', [{ name: 'Mom', number: '+15550100' }])
+  secureStorageFor('system.secondbrain').set('sources', [{ id: 's1', title: 'Book' }])
+  secureStorageFor('system.keyboard').set('learned', { veynor: 3 })
+  secureStorageFor('system.assistant').set('token', 'assistant-token-xyz')
+  secureStorageFor('system.night-account').set('session', 'night-token-xyz')
+  secureStorageFor('system.homecloud').set('passphrase', 'sync-secret-xyz')
+  storageFor('system.prefs').set('wallpaper', 'tide')
+  storageFor('system.prefs').set('refreshRate', 60)
+  storageFor('system.home').set('layout', { widgets: ['notes'] })
+  storageFor('system.focus').set('state', { mode: 'study' })
+  storageFor('clock').set('schedule', { alarms: [{ time: '07:00' }] })
+  storageFor('music.library').set('state', { favorites: ['song'] })
+  storageFor('system.security').set('passcode', { hash: 'passcode-hash-xyz' })
+  storageFor('system.shop-apps').set('apps', ['program-xyz'])
+  await flushVault()
+}
+test('a backup brings everything back on a clean computer, and carries no sign-in, passcode or program', async () => {
+  await fill()
+  const file = await makeBackupFile('Old laptop', PASS)
+  for word in ['Secret plan', 'hunter22-real', 'Mom', 'example.test', 'tide', '07:00'] {
+    assert.ok(not file.includes(word), `${word} is readable in the file`)
+  }
+  const inside = JSON.stringify(await readBackupFile(file, PASS))
+  for word in ['assistant-token-xyz', 'night-token-xyz', 'sync-secret-xyz', 'passcode-hash-xyz', 'program-xyz'] {
+    assert.ok(not inside.includes(word), `${word} is in the backup`)
+  }
+  await closeVault()
+  values.clear()
+  await createVault('9999')
+  assert.equal(await openVault('9999'), true)
+  assert.deepEqual(await restoreBackup((await readBackupFile(file, PASS))!), { ok: true })
+  # Close and open again: this reads what is really stored, not what is in memory.
+  await closeVault()
+  assert.equal(await openVault('9999'), true)
+  assert.deepEqual(secureStorageFor('notes').get('notes', []), [{ id: 'n1', title: 'Secret plan' }])
+  assert.deepEqual(secureStorageFor('passwords').get('items', []), [{ site: 'example.test', password: 'hunter22-real' }])
+  assert.deepEqual(secureStorageFor('system.sos').get('contacts', []), [{ name: 'Mom', number: '+15550100' }])
+  assert.deepEqual(secureStorageFor('system.secondbrain').get('sources', []), [{ id: 's1', title: 'Book' }])
+  assert.deepEqual(secureStorageFor('system.keyboard').get('learned', {}), { veynor: 3 })
+  assert.equal(storageFor('system.prefs').get('wallpaper', ''), 'tide')
+  assert.equal(storageFor('system.prefs').get('refreshRate', 0), 60)
+  assert.deepEqual(storageFor('system.home').get('layout', {}), { widgets: ['notes'] })
+  assert.deepEqual(storageFor('system.focus').get('state', {}), { mode: 'study' })
+  assert.deepEqual(storageFor('clock').get('schedule', {}), { alarms: [{ time: '07:00' }] })
+  assert.deepEqual(storageFor('music.library').get('state', {}), { favorites: ['song'] })
+  assert.ok(not JSON.stringify([...values]).includes('hunter22-real'), 'passwords stay encrypted on the new computer')
+})
+test('a wrong passphrase, a changed file and other files open nothing', async () => {
+  const file = await makeBackupFile('Old laptop', PASS)
+  assert.equal(await readBackupFile(file, 'three small red boat'), null)
+  const f = JSON.parse(file) as { envelope: { ct: string } }
+  f.envelope.ct = 'AAAA' + f.envelope.ct.slice(4)
+  assert.equal(await readBackupFile(JSON.stringify(f), PASS), null)
+  for text in ['', 'hello', '[]', 'null', '{"kind":"veynor-backup","v":2}', '{"kind":"veynor-backup","v":2,"envelope":{}}'] {
+    assert.equal(await readBackupFile(text, PASS), null)
+  }
+  await assert.rejects(makeBackupFile('x', 'short'), /at least 8/)
+})
+test('when the disk is full, everything stays exactly as it was', async () => {
+  const backup = collectBackup('Old laptop')!
+  backup.plain['system.focus'] = { state: 'f'.repeat(300) }
+  backup.apps.notes = { notes: 'n'.repeat(900) }
+  storageFor('system.prefs').set('wallpaper', 'mine')
+  secureStorageFor('notes').set('notes', [{ id: 'n2', title: 'Newer' }])
+  await flushVault()
+  const before = JSON.stringify([...values].sort())
+  let failed = 0
+  for free in [0, 100, 250, 400, 900] {
+    room = used() + free
+    const result = await restoreBackup(backup)
+    room = Infinity
+    assert.equal(result.ok, false, `with ${free} free`)
+    assert.match(result.error!, /still as it was/)
+    assert.equal(JSON.stringify([...values].sort()), before, `with ${free} free`)
+    failed++
+  }
+  assert.equal(failed, 5)
+  assert.deepEqual(secureStorageFor('notes').get('notes', []), [{ id: 'n2', title: 'Newer' }])
+  assert.equal((await restoreBackup(backup)).ok, true, 'and it works once there is room')
+})
+test('restoring keeps this computer\'s own sign-in, and apps that are not in the file', async () => {
+  await fill()
+  const backup = collectBackup('Old laptop')!
+  secureStorageFor('system.assistant').set('token', 'newer-token')
+  secureStorageFor('maps').set('places', ['home'])
+  backup.apps['system.assistant'] = { extra: 1 }
+  delete backup.apps.maps
+  assert.equal((await restoreBackup(backup)).ok, true)
+  assert.equal(secureStorageFor('system.assistant').get('token', ''), 'newer-token')
+  assert.deepEqual(secureStorageFor('maps').get('places', []), ['home'])
+})
+test('a locked Veynor makes and restores nothing, and sync still carries only its own list', async () => {
+  const backup = collectBackup('Old laptop')!
+  const snapshot = JSON.stringify(buildSnapshot('x', true))
+  assert.ok(not snapshot.includes('Mom') and not snapshot.includes('07:00') and not snapshot.includes('refreshRate'))
+  await closeVault()
+  assert.equal(collectBackup('x'), null)
+  await assert.rejects(makeBackupFile('x', PASS), /Unlock/)
+  assert.equal((await restoreBackup(backup)).ok, false)
+})
+test('apps save files through saveFile, so the Linux app can finish reading them', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const dir = new URL('../src/apps/', import.meta.url)
+  for name in readdirSync(dir).filter(f => f.endsWith('.vey')) {
+    const code = readFileSync(new URL(name, dir), 'utf8')
+    assert.ok(not /\.click\(\)\s*\n\s*URL\.revokeObjectURL/.test(code), `${name} drops its file right after the click`)
+  }
+})

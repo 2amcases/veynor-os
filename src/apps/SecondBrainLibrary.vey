@@ -1,15 +1,11 @@
+import { saveFile } from '../kernel/saveFile'
 import { useState } from 'react'
 import type { AppProps } from '../kernel/system'
 import { addSources, brainStore, clearBrain, exportBundle, exportSourceFile, removeSource, splitBundle } from '../kernel/secondBrain'
 import { AppPage, EmptyState } from './ui'
 
 fn download(fileName: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }))
-  const a = document.createElement('a')
-  a.href = url
-  a.download = fileName
-  a.click()
-  URL.revokeObjectURL(url)
+  void saveFile(fileName, new Blob([text], { type: 'text/markdown' }))
 }
 export default fn SecondBrainLibrary(_props: AppProps) {
   const sources = brainStore.use(s => s.sources)

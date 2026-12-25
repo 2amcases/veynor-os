@@ -146,6 +146,30 @@ def tool_url(tool, target=None):
     return URL + '#' + urllib.parse.urlencode(query)
 
 
+def downloads_folder():
+    folder = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home() / 'Downloads')
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def safe_file_name(name):
+    """A plain file name: no folders, no hidden files, no control characters."""
+    name = re.sub(r'[\x00-\x1f\x7f/\\]+', '_', name or '').strip().lstrip('.').strip()
+    stem, dot, end = name.rpartition('.')
+    name = (stem[:120] + dot + end[:12]) if dot else name[:120]
+    return name or 'veynor-file'
+
+
+def free_path(folder, name):
+    """The name itself, or "name (2).ext" when that file is already there. Never replaces a file."""
+    path = folder / name
+    for n in range(2, 1000):
+        if not os.path.lexists(path):
+            return path
+        path = folder / f'{Path(name).stem} ({n}){Path(name).suffix}'
+    raise OSError('too many files with this name')
+
+
 def has_gpu(drm=Path('/sys/class/drm')):
     # True if any graphics card has a real driver (not a virtual machine's screen).
     drivers = {os.path.basename(os.path.realpath(node / 'device' / 'driver'))
@@ -257,6 +281,7 @@ class Workspace(Gtk.Application):
         self.context = WebKit2.WebContext.new_with_website_data_manager(manager)
         self.context.set_sandbox_enabled(True)
         self.context.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
+        self.context.connect('download-started', self.on_download)
         match = re.search(r'<script\b[^>]*\bsrc="(/assets/index-[^"]+\.js)"',
                           (BASE / 'current' / 'web' / 'index.html').read_text())
         self.expected_entry = match[1] if match else None
@@ -1104,6 +1129,10 @@ class Workspace(Gtk.Application):
         # Keep navigation on the Workspace origin; anything else is refused.
         if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
             uri = decision.get_navigation_action().get_request().get_uri()
+            if uri.startswith('blob:' + URL):
+                # An app is saving a file it made. on_download decides where it goes.
+                decision.download()
+                return True
             if not uri.startswith(URL):
                 decision.ignore()
                 return True
@@ -1111,6 +1140,47 @@ class Workspace(Gtk.Application):
             decision.ignore()
             return True
         return False
+
+    def on_download(self, _context, download):
+        # Only files made by Veynor's own pages. A Shop app runs in a locked frame whose files start with blob:null.
+        request = download.get_request()
+        if not (request and (request.get_uri() or '').startswith('blob:' + URL)):
+            download.cancel()
+            return
+        view = download.get_web_view()
+        state = {'path': None, 'told': False}
+
+        def tell(ok):
+            if state['told']:
+                return
+            state['told'] = True
+            if ok:
+                try:
+                    os.chmod(state['path'], 0o600)   # it can hold passwords, so only this user may read it
+                except OSError:
+                    ok = False
+            if view:
+                detail = json.dumps({'ok': ok, 'name': state['path'].name if ok else ''})
+                view.evaluate_javascript(f"window.dispatchEvent(new CustomEvent('veynor-download',{{detail:{detail}}}))",
+                                         -1, None, None, None, None, None)
+
+        def choose(_download, suggested):
+            try:
+                state['path'] = free_path(downloads_folder(), safe_file_name(suggested))
+                download.set_allow_overwrite(False)
+                download.set_destination(state['path'].as_uri())
+            except OSError:
+                download.cancel()
+            return True
+
+        def failed(_download, _error):
+            tell(False)
+            if state['path']:
+                state['path'].unlink(missing_ok=True)
+
+        download.connect('decide-destination', choose)
+        download.connect('failed', failed)
+        download.connect('finished', lambda _d: tell(bool(state['path'] and state['path'].is_file())))
 
     def on_load(self, view, event):
         # An older build may be cached by its service worker; revalidate once per view.

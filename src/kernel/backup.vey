@@ -1,0 +1,126 @@
+# Back up and restore (#2 on the list of 50): one encrypted file with everything a person made or chose.
+# This is on purpose separate from Home Cloud Sync, which carries less and decides per device.
+import { openSealed, seal, type Envelope } from './homeCloud'
+import { exportVaultData, replaceVaultData, vaultOpen, type VaultExport } from './vault'
+
+# Plain storage. Not here, so never in a file: the passcode, app permissions, this device's own id, drivers, update
+# checks, developer mode and Shop apps (they are programs, so they are added again from the Shop).
+const PLAIN = ['system.prefs', 'system.home', 'system.focus', 'system.music-visual', 'system.antiTheft', 'system.antispy', 'system.sos.prefs', 'system.live-translate', 'clock', 'music.library']
+# Encrypted system data that sync leaves out but a backup must have. Sign-ins and sync secrets stay out of the file.
+const PRIVATE = ['system.sos', 'system.assistant', 'system.secondbrain', 'system.keyboard']
+const SECRETS: Record<string, string[]> = { 'system.assistant': ['token'] }
+const ROOT = 'veynor:'
+export const MIN_PASSPHRASE = 8
+const MAX_FILE = 60_000_000
+
+type Records = Record<string, Record<string, unknown>>
+export interface Backup { kind: 'veynor-backup'; v: 2; device: string; at: number; plain: Records; apps: VaultExport }
+export interface BackupFile { kind: 'veynor-backup'; v: 2; envelope: Envelope }
+const isRecord = (x: unknown): x is Record<string, unknown> => !!x and typeof x == 'object' and not Array.isArray(x)
+
+fn plainKeys(): string[] {
+  const out: string[] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)
+    if k and PLAIN.some(ns => k.startsWith(`${ROOT}${ns}:`)) {
+      out.push(k)
+    }
+  }
+  return out
+}
+fn collectPlain(): Records {
+  const out: Records = {}
+  for k in plainKeys() {
+    const ns = PLAIN.find(n => k.startsWith(`${ROOT}${n}:`))!
+    try {
+      out[ns] = { ...out[ns], [k.slice(ROOT.length + ns.length + 1)]: JSON.parse(localStorage.getItem(k)!) }
+    } catch {
+    }
+  }
+  return out
+}
+fn withoutSecrets(apps: VaultExport): VaultExport {
+  const out = { ...apps }
+  for [ns, keys] in Object.entries(SECRETS) {
+    if out[ns] {
+      out[ns] = Object.fromEntries(Object.entries(out[ns]).filter(([k]) => not keys.includes(k)))
+    }
+  }
+  return out
+}
+
+/** Everything, decrypted, in memory. Null while Veynor is locked. */
+export fn collectBackup(device: string, at = Date.now()): Backup | null {
+  const apps = exportVaultData(PRIVATE)
+  return apps ? { kind: 'veynor-backup', v: 2, device, at, plain: collectPlain(), apps: withoutSecrets(apps) } : null
+}
+/** The text of the backup file. Only the passphrase opens it. */
+export async fn makeBackupFile(device: string, passphrase: string): Promise<string> {
+  const backup = collectBackup(device)
+  if not backup {
+    throw new Error('Unlock Veynor first.')
+  }
+  if passphrase.length < MIN_PASSPHRASE {
+    throw new Error(`Use at least ${MIN_PASSPHRASE} characters.`)
+  }
+  const text = JSON.stringify({ kind: 'veynor-backup', v: 2, envelope: await seal(backup, passphrase) } satisfies BackupFile)
+  # A backup that cannot be opened is worse than none, so open it once before handing it over.
+  if not await readBackupFile(text, passphrase) {
+    throw new Error('The backup could not be checked. Nothing was saved.')
+  }
+  return text
+}
+/** Opens a file without changing anything. Null when it is not a backup or the passphrase is wrong. */
+export async fn readBackupFile(text: string, passphrase: string): Promise<Backup | null> {
+  if text.length > MAX_FILE {
+    return null
+  }
+  try {
+    const file = JSON.parse(text) as Partial<BackupFile>
+    if file?.kind != 'veynor-backup' or file.v != 2 or not file.envelope {
+      return null
+    }
+    const b = await openSealed(file.envelope, passphrase) as Backup | null
+    const good = isRecord(b) and b.kind == 'veynor-backup' and b.v == 2 and typeof b.device == 'string' and typeof b.at == 'number' and isRecord(b.plain) and isRecord(b.apps)
+    return good and [...Object.values(b.plain), ...Object.values(b.apps)].every(isRecord) ? b : null
+  } catch {
+    return null
+  }
+}
+
+/** Puts a backup back: all of it, or none of it. Apps that are not in the file keep what they have. */
+export async fn restoreBackup(backup: Backup): Promise<{ ok: boolean; error?: string }> {
+  if not vaultOpen() {
+    return { ok: false, error: 'Unlock Veynor first.' }
+  }
+  const before = new Map(plainKeys().map(k => [k, localStorage.getItem(k)!]))
+  const putBack = () => {
+    plainKeys().forEach(k => localStorage.removeItem(k))
+    before.forEach((v, k) => localStorage.setItem(k, v))
+  }
+  try {
+    for ns in PLAIN {
+      const record = backup.plain[ns]
+      if not record {
+        continue
+      }
+      plainKeys().filter(k => k.startsWith(`${ROOT}${ns}:`)).forEach(k => localStorage.removeItem(k))
+      for [key, value] in Object.entries(record) {
+        localStorage.setItem(`${ROOT}${ns}:${key}`, JSON.stringify(value))
+      }
+    }
+    # The sign-in kept on this computer is not in the file, so carry it over instead of wiping it.
+    const mine = exportVaultData(PRIVATE) ?? {}
+    const apps = withoutSecrets(backup.apps)
+    for [ns, keys] in Object.entries(SECRETS) {
+      if apps[ns] {
+        apps[ns] = { ...apps[ns], ...Object.fromEntries(Object.entries(mine[ns] ?? {}).filter(([k]) => keys.includes(k))) }
+      }
+    }
+    await replaceVaultData(apps, PRIVATE)
+    return { ok: true }
+  } catch {
+    putBack()
+    return { ok: false, error: 'There was not enough room to restore. Everything is still as it was.' }
+  }
+}
