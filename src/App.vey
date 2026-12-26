@@ -168,6 +168,14 @@ export default fn App() {
     }
   }, [ready, locked])
   useEffect(() => {
+    # Holding Alt+W repeats the key. One press is one close, so a held key can't
+    # close several apps or answer the close-all question by itself.
+    let wHeld = false
+    const releaseW = (event: Event) => {
+      if event.type == 'blur' or (event as KeyboardEvent).code == 'KeyW' {
+        wHeld = false
+      }
+    }
     const shortcut = (event: KeyboardEvent) => {
       if system.get().locked {
         return
@@ -182,11 +190,15 @@ export default fn App() {
         event.preventDefault()
         if action == 'lock' { if not hasLinuxDesktop { sheetControls.closeControls(); commands.lock() } } else { commands.goHome() }
       }
-      # #74 Quick tab closer: Alt+W closes the app in front, Alt+Shift+W everything, Alt+M the minimized ones.
+      # #74 Quick tab closer: Alt+W closes the app in front, Alt+Shift+W everything (asks first), Alt+M the minimized ones.
       if event.altKey and not event.ctrlKey and not event.metaKey and event.code == 'KeyW' {
         event.preventDefault()
+        if wHeld or event.repeat {
+          return
+        }
+        wHeld = true
         if event.shiftKey {
-          commands.closeAll()
+          commands.confirmCloseAll()
         } else {
           const { focused } = system.get()
           if focused {
@@ -200,7 +212,13 @@ export default fn App() {
       }
     }
     window.addEventListener('keydown', shortcut)
-    return () => window.removeEventListener('keydown', shortcut)
+    window.addEventListener('keyup', releaseW)
+    window.addEventListener('blur', releaseW)
+    return () => {
+      window.removeEventListener('keydown', shortcut)
+      window.removeEventListener('keyup', releaseW)
+      window.removeEventListener('blur', releaseW)
+    }
   }, [])
 
   # Auto-lock: after the chosen idle time, or after the device has been

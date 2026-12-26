@@ -328,6 +328,24 @@ export const commands = {
     system.set({ windows: [], focused: null, switcherOpen: false })
     announceClosed(closed)
   },
+  # Alt+Shift+W. The first press only asks; a second press, or the button, while
+  # the question is still showing closes everything. If an app opened or closed in
+  # between, the question is different, so it asks again.
+  confirmCloseAll() {
+    const { windows, locked, toast } = system.get()
+    if locked or not windows.length {
+      return
+    }
+    # On the Linux desktop the other windows are outside this page, so it can't count them.
+    const what = closeOthersRouter ? 'every Veynor window' : windows.length == 1 ? 'the 1 open app' : `all ${windows.length} open apps`
+    const ask = `Press Alt+Shift+W again to close ${what}`
+    if toast != ask {
+      commands.toast(ask, { label: 'Close all', run: () => commands.confirmCloseAll() })
+      return
+    }
+    closeOthersRouter?.()
+    commands.closeAll()
+  },
   closeOthers(keepId?: string | null) {
     closeOthersRouter?.()
     const { windows, focused } = system.get()

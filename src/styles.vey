@@ -1017,7 +1017,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 
 /* ── #74 Quick tab closer ── */
 .toast { display: flex; align-items: center; gap: 12px; }
-.toast-action { color: var(--accent); font-weight: 600; }
+.toast-action { color: var(--accent); font-weight: 600; white-space: nowrap; }
 .quick-close-anchor { position: relative; }
 .quick-close-count { font-size: 10px; margin-left: 3px; opacity: 0.8; }
 .quick-close-pop { position: absolute; right: 0; bottom: 36px; width: min(340px, calc(100vw - 24px)); padding: 12px; border-radius: 16px; background: var(--mat-pop); backdrop-filter: blur(30px); -webkit-backdrop-filter: blur(30px); border: 1px solid var(--hairline); box-shadow: 0 20px 60px rgba(0,0,0,0.5); z-index: 1002; animation: pop 0.15s; text-align: left; font-size: 14px; }

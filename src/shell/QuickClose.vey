@@ -27,7 +27,7 @@ export fn QuickCloseList({ onDone }: { onDone?: () => void }) {
       <button className="btn ghost" disabled={not minimized} onClick={() => run(() => commands.closeMinimized())}>Close minimized{minimized ? ` (${minimized})` : ''}</button>
       <button className="btn danger" onClick={() => run(() => commands.closeAll())}>Close all</button>
     </div>)}
-    <p className="muted small quick-close-hint">Alt+W closes the app in front, Alt+Shift+W closes everything, Alt+M closes minimized apps. Undo from the toast.</p>
+    <p className="muted small quick-close-hint">Alt+W closes the app in front, Alt+Shift+W twice closes everything, Alt+M closes minimized apps. Undo from the toast.</p>
   </div>)
 }
 
@@ -58,7 +58,7 @@ export fn QuickCloseButton() {
     }
   }, [open])
   return (<div className="quick-close-anchor" ref={ref} onPointerDown={e => e.stopPropagation()}>
-    <button className={`menu-btn ${open ? 'active' : ''}`} aria-label="Quick close" aria-expanded={open} title="Quick close · Alt+Shift+W" onClick={() => setOpen(o => not o)}>⊠{count ? <span className="quick-close-count">{count}</span> : null}</button>
+    <button className={`menu-btn ${open ? 'active' : ''}`} aria-label="Quick close" aria-expanded={open} title="Quick close" onClick={() => setOpen(o => not o)}>⊠{count ? <span className="quick-close-count">{count}</span> : null}</button>
     {open and <div className="quick-close-pop" role="dialog" aria-label="Quick close"><QuickCloseList onDone={() => setOpen(false)} /></div>}
   </div>)
 }
