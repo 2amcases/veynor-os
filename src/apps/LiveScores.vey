@@ -4,7 +4,6 @@ import { SCORE_LEAGUES, parseScoreboard, scoreboardUrl, sortScoreGames, type Sco
 import { Icon } from '../shell/icons'
 import { AppPage, EmptyState, StatusNotice } from './ui'
 
-const relay = 'https://api.allorigins.win/raw?url='
 const GROUPS = [
   { id: 'all', label: 'All sports', leagues: SCORE_LEAGUES.map(item => item.id) },
   { id: 'football', label: 'Football', leagues: ['nfl', 'ncaaf'] },
@@ -43,7 +42,7 @@ export default fn LiveScores({ appId }: AppProps) {
     setError('')
     const leagues = feedLeagues(nextGroup)
     const results = await Promise.allSettled(leagues.map(async league => {
-      const response = await fetch(`${relay}${encodeURIComponent(scoreboardUrl(league))}`, { headers: { Accept: 'application/json' } })
+      const response = await fetch(scoreboardUrl(league))
       if not response.ok { throw new Error(`${league.label} feed returned ${response.status}.`) }
       return parseScoreboard(JSON.parse(await response.text()), league)
     }))
@@ -94,6 +93,6 @@ export default fn LiveScores({ appId }: AppProps) {
         <footer><span>{game.state == 'scheduled' ? gameTime(game) : game.name}</span><a href={game.link} target="_blank" rel="noopener noreferrer" aria-label={`Open ${game.name} score source`}><Icon name="external" size={14} /></a></footer>
       </article>)}
     </div>
-    <p className="scores-footnote">Score data from ESPN’s public scoreboard feeds through a browser relay. Feeds are not an official Veynor integration and may be delayed, unavailable, or change without notice. Veynor labels a game live only when the feed reports it in progress.</p>
+    <p className="scores-footnote">Score data from ESPN’s public scoreboard feeds. Feeds are not an official Veynor integration and may be delayed, unavailable, or change without notice. Veynor labels a game live only when the feed reports it in progress.</p>
   </AppPage>
 }

@@ -4,12 +4,15 @@
   python3 linux/desktop/workspace/test_workspace.py
 """
 import gc
+import http.client
 import importlib.machinery
 import importlib.util
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.parse
 import weakref
 from pathlib import Path
 from unittest import mock
@@ -112,6 +115,49 @@ def load():
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader('workspace', loader))
         loader.exec_module(module)
     return module
+
+
+class NewsTest(unittest.TestCase):
+    """The local server passes on Google News, for Veynor's own page only."""
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('serve', Path(__file__).with_name('serve.py'))
+        self.serve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.serve)
+        self.asked = []
+        self.serve.fetch_news = lambda uri: self.asked.append(uri) or b'<rss/>'
+        self.server = self.serve.ThreadingHTTPServer(('127.0.0.1', 0), self.serve.Handler)
+        self.host = f'127.0.0.1:{self.server.server_port}'
+        self.server.origin_host = self.host
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def ask(self, feed, **headers):
+        c = http.client.HTTPConnection(self.host, timeout=5)
+        c.request('GET', '/_veynor/news?feed=' + urllib.parse.quote(feed, safe=''), headers={'Host': self.host, **headers})
+        answer = c.getresponse()
+        body = answer.read()
+        c.close()
+        return answer.status, body
+
+    def test_only_google_news_and_only_for_veynors_page(self):
+        good = 'https://news.google.com/rss/search?q=a%20b'
+        self.assertEqual(self.ask(good), (200, b'<rss/>'))
+        self.assertEqual(self.asked, [good])
+        for bad in ('https://news.google.com.evil.example/rss', 'https://news.google.com/rssx', 'http://news.google.com/rss', 'https://news.google.com@evil.example/rss',
+                    'file:///etc/passwd', 'http://127.0.0.1:47654/', ''):
+            self.assertEqual(self.ask(bad)[0], 403, bad)
+        self.assertEqual(self.ask(good, Host='evil.example')[0], 403)
+        self.assertEqual(self.ask(good, **{'Sec-Fetch-Site': 'cross-site'})[0], 403)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_no_internet_is_an_error_not_a_crash(self):
+        def offline(_uri):
+            raise OSError('offline')
+        self.serve.fetch_news = offline
+        self.assertEqual(self.ask('https://news.google.com/rss')[0], 502)
 
 
 class LockTest(unittest.TestCase):
@@ -218,12 +264,66 @@ class EngineTest(unittest.TestCase):
 
     def test_websites_ai_and_camera_never_share(self):
         self.page('notes')
-        for tool in ('browser', 'app-shop', 'assistant', 'second-brain', 'subtitles', 'camera', 'gesture-lab'):
+        for tool in ('app-shop', 'assistant', 'second-brain', 'subtitles', 'camera', 'gesture-lab'):
             self.assertNotIn('related_view', self.page(tool).kw)
 
     def test_nobody_joins_the_engine_of_a_website(self):
-        self.page('browser')
+        self.page('app-shop')
         self.assertNotIn('related_view', self.page('notes').kw)
+
+    def test_the_browser_never_uses_veynors_engine_page_or_key(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.module.BROWSER = Path(home) / 'browser'
+            self.app.open_browser = mock.MagicMock()
+            self.app.open_tool('browser', 'https://example.com')
+            self.app.open_browser.assert_called_once_with('https://example.com')
+            self.assertNotIn('browser', self.app.windows)
+            source = Path(__file__).with_name('veynor-workspace').read_text()
+            part = source[source.index('class Browser:'):source.index('class Workspace(')]
+            for secret in ('bridge_script', 'device_key', 'app.context', 'add_script', 'script_message', 'app.manager'):
+                self.assertNotIn(secret, part)
+            self.assertIn('set_sandbox_enabled(True)', part)
+
+    def test_what_you_type_becomes_a_website_or_a_search(self):
+        go = self.module.web_address
+        self.assertEqual(go('example.com'), 'https://example.com')
+        self.assertEqual(go(' http://example.com/a?b=c '), 'http://example.com/a?b=c')
+        self.assertEqual(go('localhost:3000'), 'http://localhost:3000')
+        for words in ('blue shoes', 'what is 2+2?', 'weather'):
+            self.assertTrue(go(words).startswith('https://duckduckgo.com/?q='), words)
+        self.assertEqual(go('a&b=c'), 'https://duckduckgo.com/?q=a%26b%3Dc')
+
+    def test_the_browser_never_opens_files_or_veynor_itself(self):
+        for bad in ('file:///etc/passwd', 'javascript:alert(1)', 'data:text/html,x', 'about:config', '', '   ', 'https://me:secret@example.com',
+                    'http://127.0.0.1:47653/', 'http://localhost:47653', 'http://127.1:47653/', 'http://127.0.0.1:47654/', 'https://a.com\nx', 'x' * 5000):
+            self.assertIsNone(self.module.web_address(bad), bad)
+        self.assertTrue(self.module.web_page('http://127.0.0.1:3000/'))
+
+    def test_a_clicked_link_goes_to_the_chosen_browser_or_ours(self):
+        app, info = self.app, self.module.Gio.AppInfo.get_default_for_uri_scheme
+        app.open_browser = mock.MagicMock()
+        firefox = info.return_value
+        firefox.get_id.return_value, firefox.launch_uris.return_value = 'firefox.desktop', True
+        app.open_link('https://example.com/a')
+        firefox.launch_uris.assert_called_once_with(['https://example.com/a'], None)
+        app.open_browser.assert_not_called()
+        info.return_value = None
+        app.open_link('https://example.com/a')
+        app.open_browser.assert_called_once_with('https://example.com/a')
+        for bad in ('file:///etc/passwd', 'http://127.0.0.1:47653/', 'mailto:a@b.c'):
+            app.open_link(bad)
+        self.assertEqual(app.open_browser.call_count, 1)
+
+    def test_a_page_can_only_open_a_link_after_a_click(self):
+        kinds, self.app.open_link = self.module.WebKit2.PolicyDecisionType, mock.MagicMock()
+        for clicked in (False, True):
+            decision = mock.MagicMock()
+            action = decision.get_navigation_action.return_value
+            action.is_user_gesture.return_value = clicked
+            action.get_request.return_value.get_uri.return_value = 'https://example.com/'
+            self.assertTrue(self.app.on_policy(None, decision, kinds.NEW_WINDOW_ACTION))
+            decision.ignore.assert_called_once()
+            self.assertEqual(self.app.open_link.call_count, int(clicked))
 
     def test_sharing_goes_on_after_the_first_window_closes(self):
         self.page('notes')
@@ -241,13 +341,12 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(list(self.app.windows), ['assistant'])
 
     def test_only_settings_opens_the_update_page_and_only_that_page(self):
-        opened = self.module.Gio.AppInfo.launch_default_for_uri
-        opened.reset_mock()
+        self.app.open_link = opened = mock.MagicMock()
         for tool, text in (('notes', 'get-update'), ('settings', 'get-update:https://example.com')):
             self.say(tool, text)
         opened.assert_not_called()
         self.say('settings', 'get-update')
-        opened.assert_called_once_with('https://github.com/2amcases/veynor-os/releases/latest', None)
+        opened.assert_called_once_with('https://github.com/2amcases/veynor-os/releases/latest')
 
     def say(self, tool, text):
         page = self.page(tool)

@@ -104,5 +104,5 @@ export fn searchDocuments(documents: SearchDocument[], query: string, filter: Se
     }
     const score = scores.reduce((sum, value) => sum + value, 0) + (phrase and title == phrase ? 600 : phrase and title.startsWith(phrase) ? 150 : 0) + (document.category == 'apps' ? 10 : 0)
     return [{ ...document, score, preview: preview(document.body ?? '', tokens) }]
-  }).sort((a, b) => b.score - a.score or (b.updated ?? 0) - (a.updated ?? 0) or a.title.localeCompare(b.title) or a.id.localeCompare(b.id)).slice(0, Math.max(0, limit))
+  }).sort((a, b) => b.score - a.score or (tokens.length ? 0 : Number(a.subtitle == 'Linux app') - Number(b.subtitle == 'Linux app')) or (b.updated ?? 0) - (a.updated ?? 0) or a.title.localeCompare(b.title) or a.id.localeCompare(b.id)).slice(0, Math.max(0, limit))
 }

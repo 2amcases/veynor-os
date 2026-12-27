@@ -1,0 +1,28 @@
+import { isNewer, releases } from '../kernel/releaseCheck'
+import { commands, type AppTarget } from '../kernel/system'
+import { Icon } from '../shell/icons'
+import { SettingsSearch } from './SettingsLayout'
+import { SETTINGS_CATEGORIES, settingsCategoryFor } from './settingsNavigation'
+import type { WorkspaceSection } from './Workspace'
+
+const ICONS: Record<string, string> = { focus: 'clock', vpn: 'shield', subtitles: 'subtitles', clipboard: 'clipboard', passwords: 'passwords', 'screen-recorder': 'screen-recorder', maintenance: 'maintenance' }
+
+# One list with everything in Settings, down the side of a wide window. A narrow window shows the tabs instead.
+export fn SettingsSide({ sections, target }: { sections: WorkspaceSection[]; target?: AppTarget }) {
+  const updateOut = releases.use(s => isNewer(s.newest))
+  const section = sections.find(item => item.id == target?.tool)?.id ?? 'main'
+  const category = section == 'main' ? settingsCategoryFor(target?.id ?? '') : ''
+  return <>
+    <strong className="side-title">Settings</strong>
+    <SettingsSearch idPrefix="side" />
+    <nav className="side-list" aria-label="Everything in Settings">
+      {SETTINGS_CATEGORIES.map(item => <button key={item.id} className={category == item.id ? 'active' : ''} aria-current={category == item.id ? 'page' : undefined} onClick={() => commands.openApp('settings', { id: item.id, tool: 'main' })}>
+        <Icon name={item.icon} size={18} /><span>{item.name}</span>{item.id == 'about' and updateOut and <span className="settings-update-dot" role="img" aria-label="Update available" />}
+      </button>)}
+      <hr />
+      {sections.filter(item => item.id != 'main').map(item => <button key={item.id} className={section == item.id ? 'active' : ''} aria-current={section == item.id ? 'page' : undefined} onClick={() => commands.openApp(item.id, { id: '', tool: item.id })}>
+        <Icon name={ICONS[item.id] ?? 'settings'} size={18} /><span>{item.label}</span>
+      </button>)}
+    </nav>
+  </>
+}

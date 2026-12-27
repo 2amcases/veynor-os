@@ -1,6 +1,7 @@
 import { lazy } from 'react'
 import type { AppProps } from '../kernel/system'
 import Workspace, { type WorkspaceSection } from './Workspace'
+import { SettingsSide } from './SettingsSide'
 const sections: WorkspaceSection[] = [
   { id: 'main', label: 'General', component: lazy(() => import('./SettingsPanel')) },
   { id: 'focus', label: 'Focus', component: lazy(() => import('./FocusSettings')) },
@@ -12,5 +13,5 @@ const sections: WorkspaceSection[] = [
   { id: 'maintenance', label: 'Maintenance', component: lazy(() => import('./Maintenance')) },
 ]
 export default fn Settings(props: AppProps) {
-  return <Workspace {...props} title="Settings" sections={sections} />
+  return <Workspace {...props} title="Settings" sections={sections} side={<SettingsSide sections={sections} target={props.target} />} />
 }

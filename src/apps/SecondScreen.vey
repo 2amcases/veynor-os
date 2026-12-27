@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { canShare, hostAccept, hostApproveAndShare, hostStart, hostStartViaRelay, screenJoin, screenJoinViaRelay, secondScreen, sendInput, stop, supported } from '../kernel/secondScreenLink'
 import { normalizeRoomCode, showRoomCode } from '../kernel/secondScreenRelay'
 import { stateText, toNormalized, type InputMessage } from '../kernel/secondScreen'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
 import { AppPage, Section } from './ui'
 import type { AppProps } from '../kernel/system'
 
@@ -84,7 +85,7 @@ export default fn SecondScreen(_props: AppProps) {
   const reset = () => { stop(); setMode(null); setCodeOut(''); setCodeIn(''); setViaRelay(false) }
   const status = s.role ? stateText(s.role, s.state) : ''
 
-  if not supported() { return <AppPage title="Second Screen"><p>This browser cannot make a direct connection between two devices, so Second Screen is not available here.</p></AppPage> }
+  if not supported() { return <AppPage title="Second Screen"><p>{hasLinuxDesktop ? 'Second Screen doesn’t work on Veynor for Linux yet: its windows can’t connect straight to another device.' : 'This browser cannot make a direct connection between two devices, so Second Screen is not available here.'}</p></AppPage> }
   if mode == null {
     return <AppPage title="Second Screen">
       <p>Use another Veynor laptop or tablet as a second screen for this one. Both devices must be on the same Wi-Fi. Nothing goes through the internet.</p>

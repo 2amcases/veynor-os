@@ -37,10 +37,17 @@ OLD_LAUNCHERS = ['veynor-workspace.desktop', 'universal-veynor.desktop']        
 OLD_TOOL_ENTRIES = ['veynor-workspace-search.desktop', 'veynor-workspace-notes.desktop',
                     'veynor-workspace-gesture-lab.desktop', 'veynor-workspace-settings.desktop']  # replaced
 SETTINGS_CATEGORIES = {'settings': 'X-XFCE-PersonalSettings;', 'gesture-lab': 'X-XFCE-HardwareSettings;'}
-TOOL_ICONS = {'notes': 'accessories-text-editor', 'gesture-lab': 'input-mouse', 'settings': 'preferences-system'}
-WINDOW_CLASSES = {'search': 'VeynorSmartSearch', 'notes': 'VeynorNotes', 'gesture-lab': 'VeynorGestureControl'}
+TOOL_ICONS = {'browser': 'web-browser', 'notes': 'accessories-text-editor', 'gesture-lab': 'input-mouse', 'settings': 'preferences-system'}
+WINDOW_CLASSES = {'browser': 'VeynorBrowser', 'search': 'VeynorSmartSearch', 'notes': 'VeynorNotes', 'gesture-lab': 'VeynorGestureControl'}
 SHORTCUT = '/commands/custom/<Super>g'  # cancel and pause desktop gestures
 UNDO_SHORTCUT = '/commands/custom/<Super>z'  # undo the last gesture window action
+
+
+def icon_for(tool):
+    """Each app has its own icon. Before the look is installed (or in an old download), the shared V."""
+    name = f'veynor-{tool}'
+    drawn = [HOME / '.local/share/veynor-linux/look/icons/hicolor/scalable/apps', APPS.parent / 'icons/hicolor/scalable/apps']
+    return name if any((d / f'{name}.svg').is_file() for d in drawn) else TOOL_ICONS.get(tool, ICON)
 
 
 def clean(text):
@@ -54,10 +61,13 @@ def entry(launcher):
         categories += 'Settings;DesktopSettings;X-XFCE-SettingsDialog;' + SETTINGS_CATEGORIES[tool]
     lines = ['[Desktop Entry]', 'Type=Application', 'Name=' + clean(launcher['name']),
              'Comment=' + clean(launcher['comment']), f'Exec="{LAUNCHER}" {tool}',
-             f'Icon={TOOL_ICONS.get(tool, ICON)}', 'Terminal=false', 'Categories=' + categories,
+             f'Icon={icon_for(tool)}', 'Terminal=false', 'Categories=' + categories,
              'Keywords=' + ';'.join(clean(k) for k in launcher['keywords'] if k) + ';',
              'StartupNotify=true', 'StartupWMClass=' + WINDOW_CLASSES.get(tool, 'veynor-workspace'),
              'X-Veynor-Tool=' + tool]
+    if tool == 'browser':   # it opens web links from other programs too
+        lines[4] += ' %u'
+        lines.append('MimeType=x-scheme-handler/http;x-scheme-handler/https;')
     return '\n'.join(lines) + '\n'
 
 

@@ -50,3 +50,7 @@ source files themselves are not in this repo.
 
 Changes made: trimmed to the most used words and followers, counts reduced to a
 rough weight, and offensive words removed.
+
+## Fonts
+
+Inter (`public/fonts/inter.woff2`), Copyright 2016 The Inter Project Authors, SIL Open Font License 1.1. The full text is in `public/fonts/LICENSE-Inter.txt`.

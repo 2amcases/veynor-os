@@ -1,0 +1,134 @@
+#!/bin/sh
+# Veynor's look for the whole desktop: colors, window frames, icons, top bar, dock and wallpaper.
+#   sh veynor-look            turn it on (first login). What someone changed by hand is left alone
+#   sh veynor-look dark       switch to dark (or light), when it is on. Settings does this for you
+#   sh veynor-look --undo     put back what was there before
+LIN="$HOME/.local/share/veynor-linux"
+SRC="$LIN/look"
+BEFORE="$LIN/look-before"
+AFTER="$LIN/look-after"     # what Veynor set, so undo can tell it from what someone changed later
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+command -v xfconf-query >/dev/null || { echo "xfconf-query not found; nothing changed."; exit 1; }
+
+get() { xfconf-query -c "$1" -p "$2" 2>/dev/null; }
+flat() { get "$1" "$2" | tr '\n' ' '; }
+set_to() { # channel property type value
+  xfconf-query -c "$1" -p "$2" -n -t "$3" -s "$4" 2>/dev/null || xfconf-query -c "$1" -p "$2" -t "$3" -s "$4"
+}
+remember() { # channel property type: only the first time, so an update never saves our own look as "before"
+  grep -qF "$1|$2|" "$BEFORE" 2>/dev/null || printf '%s|%s|%s|%s\n' "$1" "$2" "$3" "$(get "$1" "$2" || true)" >> "$BEFORE"
+}
+noted() { # remember what we just set
+  { grep -vF "$1|$2|" "$AFTER" 2>/dev/null || true; printf '%s|%s|%s\n' "$1" "$2" "$(flat "$1" "$2" || true)"; } > "$AFTER.new" && mv "$AFTER.new" "$AFTER"
+}
+put() { set_to "$@"; noted "$1" "$2"; }
+known() { grep -qF "$1|$2|" "$BEFORE" 2>/dev/null; }
+once() { known "$1" "$2" || { remember "$1" "$2" "$3"; put "$@"; }; }   # never again after the first time
+backdrops() { xfconf-query -c xfce4-desktop -l 2>/dev/null | grep '/last-image$'; }
+
+if [ "${1:-}" = --undo ]; then
+  [ -f "$BEFORE" ] || { echo "Veynor's look is not on."; exit 0; }
+  # Without the desktop's settings service nothing can be put back, so keep the notes for later.
+  xfconf-query -l >/dev/null 2>&1 || { echo "Can't reach the desktop settings. Log in to the desktop and run this again."; exit 1; }
+  FAILED=no
+  while IFS='|' read -r ch prop type value; do
+    now=$(flat "$ch" "$prop" || true)
+    [ -n "$now" ] || continue
+    # Something changed by hand since then stays.
+    grep -qxF "$ch|$prop|$now" "$AFTER" 2>/dev/null || continue
+    if [ -n "$value" ]; then set_to "$ch" "$prop" "$type" "$value" || FAILED=yes
+    else xfconf-query -c "$ch" -p "$prop" -r 2>/dev/null || FAILED=yes; fi
+  done < "$BEFORE"
+  [ "$FAILED" = no ] || { echo "Some settings could not be put back. Run this again from the desktop."; exit 1; }
+  rm -f "$BEFORE" "$AFTER"
+  rm -rf "$DATA/themes/Veynor-dark" "$DATA/themes/Veynor-light" "$DATA/icons/Veynor-dark" "$DATA/icons/Veynor-light"
+  echo "The look from before Veynor is back."
+  exit 0
+fi
+
+LOOK=${1:-}
+if [ -n "$LOOK" ]; then
+  [ -f "$BEFORE" ] || exit 0          # someone turned it off: Settings must not turn it on again
+else
+  LOOK=$(cat "$DATA/universal-veynor/webkit/look" 2>/dev/null)
+fi
+case "$LOOK" in light) ;; *) LOOK=dark ;; esac
+
+if [ -z "${1:-}" ]; then
+  [ -d "$SRC/themes" ] || { echo "The look files are missing; nothing changed."; exit 1; }
+  mkdir -p "$DATA/themes" "$DATA/icons/hicolor/scalable/apps"
+  touch "$BEFORE"
+  remember xsettings /Net/IconThemeName string
+  first() { for i in "$@"; do [ -d "/usr/share/icons/$i" ] && { echo "$i"; return; }; done; echo hicolor; }
+  for t in Veynor-dark Veynor-light; do
+    rm -rf "$DATA/themes/$t"; cp -R "$SRC/themes/$t" "$DATA/themes/$t"
+    # Xfce's window manager can't always read SVG, so its buttons become PNG here.
+    for s in "$DATA/themes/$t"/xfwm4/*.svg; do rsvg-convert "$s" -o "${s%.svg}.png" 2>/dev/null && rm -f "$s"; done
+  done
+  for t in Veynor-dark Veynor-light; do rm -rf "$DATA/icons/$t"; cp -R "$SRC/icons/$t" "$DATA/icons/$t"; done
+  sed -i "s/@INHERITS@/$(first elementary-xfce-dark elementary-xfce Papirus-Dark Adwaita)/" "$DATA/icons/Veynor-dark/index.theme"
+  sed -i "s/@INHERITS@/$(first elementary-xfce Papirus-Light Papirus Adwaita)/" "$DATA/icons/Veynor-light/index.theme"
+  cp "$SRC"/icons/hicolor/scalable/apps/*.svg "$DATA/icons/hicolor/scalable/apps/"
+  for w in dark light; do
+    [ -s "$SRC/wallpapers/veynor-$w.png" ] || rsvg-convert -w 2560 -h 1440 "$SRC/wallpapers/veynor-$w.svg" -o "$SRC/wallpapers/veynor-$w.png" 2>/dev/null || true
+  done
+fi
+
+# Themes: only over what a new Xfce, Debian or Ubuntu starts with, or over our own.
+ours() { case "$1" in ''|Veynor*|Xfce|Default*|Adwaita*|Greybird*|elementary-xfce*|Tango|hicolor|gnome|Humanity*) return 0 ;; esac; return 1; }
+theme() { # channel property value
+  now=$(get "$1" "$2" || true)
+  if ours "$now"; then remember "$1" "$2" string; [ "$now" = "$3" ] || put "$1" "$2" string "$3"; else echo "Kept your own $2: $now"; fi
+}
+theme xsettings /Net/ThemeName "Veynor-$LOOK"
+theme xsettings /Net/IconThemeName "Veynor-$LOOK"
+theme xfwm4 /general/theme "Veynor-$LOOK"
+
+IMAGE="$SRC/wallpapers/veynor-$LOOK.png"
+OWN=no
+if [ -s "$IMAGE" ]; then
+  LIST=$(backdrops)
+  if [ -z "$LIST" ] && command -v xrandr >/dev/null; then
+    LIST=$(xrandr 2>/dev/null | awk '/ connected/{print "/backdrop/screen0/monitor" $1 "/workspace0/last-image"}')
+  fi
+  for p in $LIST; do
+    now=$(get xfce4-desktop "$p" || true)
+    case "$now" in
+      ''|"$SRC"/*|/usr/share/backgrounds/xfce/*|/usr/share/backgrounds/greybird*|/usr/share/xfce4/backdrops/*|/usr/share/images/desktop-base/*|/usr/share/desktop-base/*)
+        remember xfce4-desktop "$p" string; put xfce4-desktop "$p" string "$IMAGE" ;;
+      *) OWN=yes; echo "Kept your own wallpaper." ;;
+    esac
+  done
+fi
+
+if [ -z "${1:-}" ]; then
+  if [ "$(get xfwm4 /general/button_layout || echo 'O|SHMC')" = 'O|SHMC' ]; then
+    once xfwm4 /general/button_layout string '|HMC'
+  fi
+  if fc-list : family 2>/dev/null | grep -qi '^Inter\b'; then
+    case "$(get xsettings /Gtk/FontName || true)" in ''|Sans*|'Noto Sans'*|'DejaVu Sans'*)
+      once xsettings /Gtk/FontName string 'Inter 10' ;; esac
+    case "$(get xfwm4 /general/title_font || true)" in ''|Sans*|'Noto Sans'*|'DejaVu Sans'*)
+      once xfwm4 /general/title_font string 'Inter Semi-Bold 9' ;; esac
+  fi
+  # The bars take their colors from the theme. Sizes only when they are Xfce's own.
+  once xfce4-panel /panels/dark-mode bool false
+  if [ "$(get xfce4-panel /panels/panel-1/size || echo 26)" = 26 ]; then once xfce4-panel /panels/panel-1/size uint 30; fi
+  if [ "$(get xfce4-panel /panels/panel-2/size || echo 48)" = 48 ]; then once xfce4-panel /panels/panel-2/size uint 58; fi
+  # The dock has round corners and Xfce's shadow for it is square.
+  if [ "$(get xfwm4 /general/show_dock_shadow || true)" != false ]; then
+    once xfwm4 /general/show_dock_shadow bool false
+  fi
+  # A see-through top bar, but only over Veynor's wallpaper: on someone's own photo the text could disappear.
+  if [ "$OWN" = no ] && ! get xfce4-panel /panels/panel-1/background-style >/dev/null; then
+    remember xfce4-panel /panels/panel-1/background-style uint; remember xfce4-panel /panels/panel-1/background-rgba double
+    put xfce4-panel /panels/panel-1/background-style uint 1
+    xfconf-query -c xfce4-panel -p /panels/panel-1/background-rgba -n -a -t double -s 0 -t double -s 0 -t double -s 0 -t double -s 0 2>/dev/null || true
+    noted xfce4-panel /panels/panel-1/background-rgba
+  fi
+  if [ "$(get xfce4-panel /plugins/plugin-1)" = applicationsmenu ] && ! get xfce4-panel /plugins/plugin-1/button-icon >/dev/null; then
+    once xfce4-panel /plugins/plugin-1/button-icon string veynor
+  fi
+  echo "Veynor's look is on ($LOOK)."
+fi
+exit 0

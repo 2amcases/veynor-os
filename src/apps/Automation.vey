@@ -83,11 +83,11 @@ export default fn Automation({ target }: AppProps) {
     </Section>
     {!!missing.length and (<Section label="Starter routines"><div className="list">{missing.map(t => (<div className="list-row" key={t.name}>
       <div className="list-title">{t.name}</div>
-      <div className="muted small">{describeTrigger(t.trigger)}· {t.actions.map(describeAction).join(' → ')}</div>
+      <div className="muted small">{describeTrigger(t.trigger)} · {t.actions.map(describeAction).join(' → ')}</div>
       <div className="row gap"><button className="btn ghost" onClick={() => routines.add(t)}>Add</button></div>
     </div>))}</div></Section>)}
     {!!log.length and (<Section label="Recent runs">
-      <div className="list">{log.slice(0, 10).map((l, i) => <div key={i} className="small"><strong>{new Date(l.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</strong>· {l.why}· <span className="muted">{l.result}</span></div>)}</div>
+      <div className="list">{log.slice(0, 10).map((l, i) => <div key={i} className="small"><strong>{new Date(l.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</strong>· {l.why} · <span className="muted">{l.result}</span></div>)}</div>
       <div className="row gap"><button className="btn ghost" onClick={routines.clearLog}>Clear history</button></div>
     </Section>)}
     <p className="muted small auto-note">Routines run while Veynor is unlocked and open. Ask the Assistant "run Coach called" to start one by voice or text. Times are checked every 15 seconds.</p>

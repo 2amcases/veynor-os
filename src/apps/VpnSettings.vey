@@ -19,7 +19,7 @@ export default fn VpnSettings() {
     <Section label="Status">
       {supported
         ? <p role="status"><strong>{status.state == 'on' ? 'VPN is on' : status.state == 'connecting' ? 'Connecting…' : status.state == 'error' ? 'VPN problem' : 'VPN is off'}</strong>{status.state == 'on' and status.profileId ? ` · ${profiles.find(p => p.id == status.profileId)?.name ?? 'a profile'}` : ''}</p>
-        : <p className="muted small" role="status">This browser cannot open a VPN tunnel. A VPN needs the Veynor phone app or the Veynor Linux image. You can set up and keep profiles here now, and they connect when you use Veynor OS on a device that supports it.</p>}
+        : <p className="muted small" role="status">This browser cannot open a VPN tunnel. A VPN needs the Veynor phone app, which isn’t out yet. You can set up and keep profiles here now, and they connect when you use Veynor OS on a device that supports it.</p>}
       {status.message and <p className={status.state == 'error' ? 'error small' : 'muted small'}>{status.message}</p>}
       {live and supported and <button className="btn" onClick={() => disconnect()}>Turn off VPN</button>}
     </Section>

@@ -69,7 +69,7 @@ test('automatic appearance follows the device, light and dark are fixed', () => 
   assert.equal(resolveScheme('dark', false), 'dark')
 })
 test('appearance and accent are validated, saved, and sync across devices', () => {
-  assert.equal(system.get().appearance, 'light', 'new installs use the low-effects Veynor Classic light appearance')
+  assert.equal(system.get().appearance, 'dark', 'new installs start with the dark Veynor Modern look')
   assert.equal(system.get().accent, null)
   commands.setAppearance('light')
   assert.equal(system.get().appearance, 'light')

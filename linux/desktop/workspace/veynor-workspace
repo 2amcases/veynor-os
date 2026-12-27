@@ -8,6 +8,7 @@ context, so they share the same origin storage and encrypted vault.
   veynor-workspace            the launcher (Smart Search), used by the dock V
   veynor-workspace search     same as above
   veynor-workspace notes      Notes (also settings, gesture-lab, or any app id)
+  veynor-workspace browser https://example.com   the browser, with or without an address
 """
 import fcntl
 import importlib.util
@@ -226,11 +227,472 @@ class Tray:
             self.icon.set_visible(False)
 
 
+# ── Veynor Browser ──
+# A real browser window. It has its own engine and its own storage, apart from Veynor's windows: a website
+# never gets Veynor's page, its messages to the desktop, the vault or its key.
+BROWSER = BASE / 'browser'
+BROWSER_ID = 'veynor-app-browser.desktop'
+SEARCH = 'https://duckduckgo.com/?q='
+HOST_RE = re.compile(r'^(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+|\[[0-9a-f:]+\])(:\d{1,5})?([/?#]|$)', re.I)
+MAX_TABS = 30
+
+
+# Veynor's look for its window bars and the browser. The same colors as src/styles.vey (Veynor Modern).
+LOOKS = {
+    'dark': {'bg': '#0c0d10', 'side': '#111317', 'card': '#17191f', 'fill': '#21242c', 'text': '#f3f4f7', 'muted': '#a0a6b3', 'line': 'rgba(255,255,255,.10)'},
+    'light': {'bg': '#f6f7f9', 'side': '#eef0f3', 'card': '#ffffff', 'fill': '#e6e9ee', 'text': '#12141a', 'muted': '#5a6170', 'line': 'rgba(12,18,34,.12)'},
+}
+LOOK_FILE = DATA / 'look'
+LOOK_SCRIPT = Path.home() / '.local' / 'share' / 'veynor-linux' / 'veynor-look'
+
+
+def saved_look():
+    try:
+        look = LOOK_FILE.read_text().strip()
+    except OSError:
+        look = ''
+    return look if look in LOOKS else 'dark'
+
+
+def look_css(look, accent='#e2263a'):
+    # Both window shadows must reach equally far: Xfce moves a window when its shadow changes size.
+    c = LOOKS[look]
+    return f'''
+.veynor headerbar {{ min-height: 36px; padding: 0 8px; background: {c['bg']}; background-image: none; border: 0; box-shadow: none; color: {c['text']}; border-radius: 12px 12px 0 0; }}
+.veynor headerbar .title {{ font-weight: 600; font-size: 12.5px; color: {c['muted']}; }}
+.veynor:not(:backdrop) headerbar .title {{ color: {c['text']}; }}
+.veynor headerbar button.titlebutton {{ min-width: 28px; min-height: 28px; padding: 0; margin: 0 1px; border: 0; border-radius: 8px; background: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; color: {c['muted']}; }}
+.veynor headerbar button.titlebutton:hover {{ background: {c['fill']}; color: {c['text']}; }}
+.veynor headerbar button.titlebutton.close:hover {{ background: {accent}; color: #ffffff; }}
+.veynor decoration {{ border-radius: 12px 12px 0 0; box-shadow: 0 18px 50px rgba(0,0,0,.38), 0 0 0 1px {c['line']}; margin: 14px; }}
+.veynor:backdrop decoration {{ box-shadow: 0 10px 30px rgba(0,0,0,.26), 0 18px 50px transparent, 0 0 0 1px {c['line']}; }}
+.veynor.background {{ background: {c['bg']}; color: {c['text']}; }}
+.veynor .bar {{ background: {c['side']}; border-bottom: 1px solid {c['line']}; padding: 6px 8px; }}
+.veynor .bar button, .veynor notebook tab button {{ min-width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 9px; background: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; color: {c['text']}; }}
+.veynor .bar button:hover, .veynor notebook tab button:hover {{ background: {c['fill']}; }}
+.veynor .bar button:disabled {{ color: {c['muted']}; opacity: .45; }}
+.veynor entry {{ min-height: 34px; padding: 0 10px; border: 1px solid {c['line']}; border-radius: 10px; background: {c['card']}; color: {c['text']}; box-shadow: none; caret-color: {accent}; }}
+.veynor entry:focus {{ border-color: {accent}; box-shadow: 0 0 0 2px alpha({accent}, .25); }}
+.veynor entry image {{ color: {c['muted']}; }}
+.veynor .note {{ padding: 7px 14px; background: {c['fill']}; color: {c['text']}; }}
+.veynor notebook, .veynor notebook stack {{ background: {c['bg']}; border: 0; }}
+.veynor notebook header {{ background: {c['side']}; border: 0; box-shadow: none; padding: 0 6px 6px; }}
+.veynor notebook header.top > tabs > tab {{ min-height: 30px; margin: 0 2px; padding: 0 4px 0 12px; border: 0; border-radius: 9px; background: none; box-shadow: none; color: {c['muted']}; }}
+.veynor notebook header.top > tabs > tab:hover {{ background: alpha({c['fill']}, .6); }}
+.veynor notebook header.top > tabs > tab:checked {{ background: {c['fill']}; color: {c['text']}; }}
+.veynor notebook tab button {{ min-width: 24px; min-height: 24px; color: {c['muted']}; }}
+'''
+
+
+def color(look, name='bg'):
+    value = Gdk.RGBA()
+    value.parse(LOOKS[look][name])
+    return value
+
+
+def dress(win, title):
+    """Gives a window Veynor's own bar, so the bar and the app look like one piece.
+    GTK keeps the two titles the same by itself; doing it here too makes them set each other forever."""
+    bar = Gtk.HeaderBar(show_close_button=True, title=title)
+    win.set_titlebar(bar)
+    win.get_style_context().add_class('veynor')
+    bar.show_all()
+
+
+def web_address(text):
+    """What was typed, as a web address, or a search. None when it may not be opened."""
+    text = (text or '').strip()
+    if not text or len(text) > 4096 or re.search(r'[\x00-\x1f\x7f]', text):
+        return None
+    if re.match(r'^https?://', text, re.I):
+        uri = text
+    elif HOST_RE.match(text) and not re.search(r'\s', text):
+        uri = ('http://' if re.match(r'^(localhost|127\.|\[)', text, re.I) else 'https://') + text
+    elif re.match(r'^(file|javascript|data|blob|about|view-source|ftp|webkit|resource):', text, re.I):
+        return None
+    else:
+        return SEARCH + urllib.parse.quote(text, safe='')
+    return uri if web_page(uri) else None
+
+
+def web_page(uri):
+    """True for a website the browser may open. Never Veynor's own page."""
+    try:
+        parts = urllib.parse.urlsplit(uri or '')
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+        return False
+    local = parts.hostname.lower().rstrip('.') in ('localhost', '::1', '0.0.0.0') or parts.hostname.startswith('127.')
+    return not (local and port in (47653, 47654))
+
+
+class Browser:
+    """The browser window: tabs, an address bar, bookmarks and downloads."""
+    def __init__(self, app):
+        self.app = app
+        BROWSER.mkdir(mode=0o700, parents=True, exist_ok=True)
+        manager = WebKit2.WebsiteDataManager(base_data_directory=str(BROWSER / 'data'), base_cache_directory=str(BROWSER / 'cache'))
+        self.context = WebKit2.WebContext.new_with_website_data_manager(manager)
+        self.context.set_sandbox_enabled(True)
+        self.context.connect('download-started', self.on_download)
+        cookies = self.context.get_cookie_manager()
+        cookies.set_persistent_storage(str(BROWSER / 'cookies.sqlite'), WebKit2.CookiePersistentStorage.SQLITE)
+        cookies.set_accept_policy(WebKit2.CookieAcceptPolicy.NO_THIRD_PARTY)
+        self.marks = self.load_marks()
+        self.build()
+
+    # Bookmarks: a small file only this user can read.
+    def load_marks(self):
+        try:
+            items = json.loads((BROWSER / 'bookmarks.json').read_text())
+            return [{'url': m['url'], 'title': str(m['title'])[:120]} for m in items if web_page(m['url'])][:200]
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+
+    def save_marks(self):
+        temp = BROWSER / 'bookmarks.new'
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(self.marks, f)
+        os.replace(temp, BROWSER / 'bookmarks.json')
+
+    def button(self, icon, tip, action):
+        b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+        b.set_tooltip_text(tip)
+        b.get_accessible().set_name(tip)
+        b.set_relief(Gtk.ReliefStyle.NONE)
+        b.connect('clicked', lambda *_: action())
+        return b
+
+    def build(self):
+        self.win = win = Gtk.ApplicationWindow(application=self.app, title='Browser')
+        dress(win, 'Browser')
+        win.set_wmclass('VeynorBrowser', 'VeynorBrowser')
+        win.set_default_size(1180, 760)
+        win.set_icon_name('veynor-browser' if Gtk.IconTheme.get_default().has_icon('veynor-browser') else 'web-browser')
+        self.back = self.button('go-previous-symbolic', 'Back (Alt+Left)', lambda: self.view() and self.view().go_back())
+        self.ahead = self.button('go-next-symbolic', 'Forward (Alt+Right)', lambda: self.view() and self.view().go_forward())
+        self.again = self.button('view-refresh-symbolic', 'Reload (Ctrl+R)', self.reload)
+        self.star = self.button('non-starred-symbolic', 'Bookmark this page (Ctrl+D)', self.toggle_mark)
+        self.entry = Gtk.Entry(placeholder_text='Search or type a web address', hexpand=True)
+        self.entry.get_accessible().set_name('Web address or search')
+        self.entry.connect('activate', lambda *_: self.go(self.entry.get_text()))
+        self.list = Gtk.MenuButton(relief=Gtk.ReliefStyle.NONE, tooltip_text='Bookmarks and more')
+        self.list.add(Gtk.Image.new_from_icon_name('open-menu-symbolic', Gtk.IconSize.BUTTON))
+        self.list.get_accessible().set_name('Bookmarks and more')
+        self.list.set_popup(Gtk.Menu())
+        self.fill_menu()
+        bar = Gtk.Box(spacing=4)
+        bar.get_style_context().add_class('bar')
+        for w in (self.back, self.ahead, self.again, self.entry, self.star, self.button('tab-new-symbolic', 'New tab (Ctrl+T)', self.new_tab), self.list):
+            bar.pack_start(w, w is self.entry, True, 0)
+        self.note = Gtk.Label(xalign=0, no_show_all=True, wrap=True)
+        self.note.get_style_context().add_class('note')
+        self.find = Gtk.SearchEntry(placeholder_text='Find on this page', margin=6, no_show_all=True)
+        self.find.connect('search-changed', lambda *_: self.find_text())
+        self.find.connect('activate', lambda *_: self.view().get_find_controller().search_next())
+        self.find.connect('stop-search', lambda *_: self.stop_find())
+        self.tabs = Gtk.Notebook(scrollable=True, show_border=False)
+        self.tabs.connect('switch-page', lambda _n, page, _i: GLib.idle_add(self.refresh))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for w, grow in ((bar, False), (self.note, False), (self.find, False), (self.tabs, True)):
+            box.pack_start(w, grow, True, 0)
+        win.add(box)
+        win.connect('key-press-event', self.on_key)
+        win.connect('destroy', lambda *_: self.app.browser_closed(self))
+
+    def view(self):
+        page = self.tabs.get_nth_page(self.tabs.get_current_page())
+        return page
+
+    def say(self, text=''):
+        self.note.set_text(text)
+        self.note.set_visible(bool(text))
+
+    # Tabs
+    def new_tab(self, uri=None, related=None):
+        if self.tabs.get_n_pages() >= MAX_TABS:
+            self.say(f'{MAX_TABS} tabs are open. Close one first.')
+            return None
+        if related is not None:
+            view = WebKit2.WebView.new_with_related_view(related)
+        else:
+            settings = WebKit2.Settings()
+            if not self.app.gpu:
+                settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+            view = WebKit2.WebView(web_context=self.context, settings=settings)
+        settings = view.get_settings()
+        settings.set_enable_developer_extras(False)
+        settings.set_enable_media_stream(True)
+        settings.set_javascript_can_open_windows_automatically(False)
+        view.connect('decide-policy', self.on_policy)
+        view.connect('permission-request', self.on_permission)
+        view.connect('create', self.on_create)
+        view.connect('load-failed', self.on_failed)
+        view.connect('load-failed-with-tls-errors', self.on_unsafe)
+        view.connect('web-process-terminated', lambda *_: self.say('This page stopped. Press Reload to open it again.'))
+        view.connect('close', self.close_tab)
+        for signal in ('notify::uri', 'notify::title', 'notify::is-loading'):
+            view.connect(signal, self.on_change)
+        label = Gtk.Label(label='New tab', ellipsize=3, width_chars=16, max_width_chars=16, xalign=0)
+        close = self.button('window-close-symbolic', 'Close tab (Ctrl+W)', lambda: self.close_tab(view))
+        head = Gtk.Box(spacing=4)
+        head.pack_start(label, True, True, 0)
+        head.pack_start(close, False, False, 0)
+        head.show_all()
+        view.tab_label = label
+        view.set_background_color(color(self.app.look))
+        view.show()
+        index = self.tabs.append_page(view, head)
+        self.tabs.set_tab_reorderable(view, True)
+        self.tabs.set_current_page(index)
+        if uri:
+            view.load_uri(uri)
+        elif related is None:
+            self.entry.set_text('')
+            self.entry.grab_focus()
+        return view
+
+    def close_tab(self, view):
+        index = self.tabs.page_num(view)
+        if index >= 0:
+            self.tabs.remove_page(index)
+            view.destroy()
+        if self.tabs.get_n_pages() == 0:
+            self.win.destroy()
+
+    def open(self, uri=None):
+        uri = web_address(uri) if uri else None
+        blank = self.view() is not None and not self.view().get_uri()
+        if uri and blank:
+            self.view().load_uri(uri)
+        elif uri or self.tabs.get_n_pages() == 0:
+            self.new_tab(uri)
+        self.win.show_all()
+        self.win.present()
+
+    def go(self, text):
+        uri = web_address(text)
+        if uri is None:
+            if (text or '').strip():
+                self.say('That address can\'t be opened here. Try a website or a search.')
+            return
+        self.say()
+        view = self.view() or self.new_tab()
+        if view is not None:
+            view.load_uri(uri)
+            view.grab_focus()
+
+    def reload(self):
+        view = self.view()
+        if view is not None:
+            self.say()
+            view.stop_loading() if view.is_loading() else view.reload()
+
+    def on_change(self, view, _param):
+        view.tab_label.set_text(view.get_title() or urllib.parse.urlsplit(view.get_uri() or '').hostname or 'New tab')
+        if view is self.view():
+            self.refresh()
+
+    def refresh(self):
+        view = self.view()
+        if view is None:
+            return False
+        uri = view.get_uri() or ''
+        if not self.entry.has_focus() or not uri:
+            self.entry.set_text('' if uri == 'about:blank' else uri)
+        secure = uri.startswith('https://')
+        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, ('channel-secure-symbolic' if secure else 'channel-insecure-symbolic') if uri else 'system-search-symbolic')
+        self.entry.set_icon_tooltip_text(Gtk.EntryIconPosition.PRIMARY, ('Private connection' if secure else 'Not a private connection: don\'t type passwords here') if uri else 'Search')
+        self.entry.set_progress_fraction(0)
+        self.back.set_sensitive(view.can_go_back())
+        self.ahead.set_sensitive(view.can_go_forward())
+        self.again.set_image(Gtk.Image.new_from_icon_name('process-stop-symbolic' if view.is_loading() else 'view-refresh-symbolic', Gtk.IconSize.BUTTON))
+        marked = any(m['url'] == uri for m in self.marks)
+        self.star.set_image(Gtk.Image.new_from_icon_name('starred-symbolic' if marked else 'non-starred-symbolic', Gtk.IconSize.BUTTON))
+        self.star.set_sensitive(web_page(uri))
+        self.win.set_title(view.get_title() or 'Browser')
+        return False
+
+    # What a website may do
+    def on_policy(self, _view, decision, kind):
+        if kind == WebKit2.PolicyDecisionType.RESPONSE:
+            if not decision.is_mime_type_supported():
+                decision.download()
+                return True
+            return False
+        uri = decision.get_navigation_action().get_request().get_uri() or ''
+        if web_page(uri) or uri in ('about:blank', 'about:srcdoc') or uri.startswith(('blob:http', 'data:')):
+            return False
+        decision.ignore()   # files on this computer, other programs and Veynor's own page
+        return True
+
+    def on_create(self, view, action):
+        # A link that asks for a new window opens a new tab, but only after a click.
+        return self.new_tab(related=view) if action.is_user_gesture() else None
+
+    def on_permission(self, view, req):
+        host = urllib.parse.urlsplit(view.get_uri() or '').hostname or 'This website'
+        if isinstance(req, WebKit2.UserMediaPermissionRequest):
+            want = ' and '.join(n for n, on in (('camera', req.props.is_for_video_device), ('microphone', req.props.is_for_audio_device)) if on)
+        elif isinstance(req, WebKit2.GeolocationPermissionRequest):
+            want = 'location'
+        else:
+            req.deny()
+            return True
+        if not want or not (view.get_uri() or '').startswith('https://'):
+            req.deny()
+            return True
+        ask = Gtk.MessageDialog(transient_for=self.win, modal=True, message_type=Gtk.MessageType.QUESTION, text=f'Let {host} use your {want}?')
+        ask.format_secondary_text('Only say yes if you trust this website.')
+        ask.add_button('Don\'t allow', Gtk.ResponseType.CANCEL)
+        ask.add_button('Allow', Gtk.ResponseType.OK)
+        ask.set_default_response(Gtk.ResponseType.CANCEL)
+        ask.connect('response', lambda d, r: (req.allow() if r == Gtk.ResponseType.OK else req.deny(), d.destroy()))
+        ask.show()
+        return True
+
+    def problem(self, view, uri, title, text):
+        page = ('<!doctype html><meta name="color-scheme" content="light dark"><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32em;margin:18vh auto;padding:0 24px}h1{font-size:26px;letter-spacing:-.02em}</style>'
+                f'<h1>{GLib.markup_escape_text(title)}</h1><p>{GLib.markup_escape_text(text)}</p>')
+        view.load_alternate_html(page, uri, None)
+        return True
+
+    def on_failed(self, view, _event, uri, error):
+        if error.matches(WebKit2.NetworkError.quark(), WebKit2.NetworkError.CANCELLED) or error.domain == 'WebKitPolicyError':
+            return False
+        return self.problem(view, uri, 'This page didn\'t open', 'Check the address and your internet, then press Reload.')
+
+    def on_unsafe(self, view, uri, _certificate, _errors):
+        return self.problem(view, uri, 'This website isn\'t safe to open', 'Its security certificate is wrong or out of date, so someone could be pretending to be this site. Veynor did not open it.')
+
+    def on_download(self, _context, download):
+        state = {}
+
+        def choose(_download, suggested):
+            try:
+                state['path'] = free_path(downloads_folder(), safe_file_name(suggested))
+                download.set_allow_overwrite(False)
+                download.set_destination(state['path'].as_uri())
+                self.say(f'Downloading {state["path"].name}')
+            except OSError:
+                download.cancel()
+            return True
+
+        def finished(_download):
+            if state.get('path') and not state.get('failed'):
+                self.say(f'Saved {state["path"].name} in Downloads')
+
+        def failed(_download, _error):
+            state['failed'] = True
+            self.say('The download didn\'t finish.')
+            if state.get('path'):
+                state['path'].unlink(missing_ok=True)
+        download.connect('decide-destination', choose)
+        download.connect('failed', failed)
+        download.connect('finished', finished)
+
+    # Bookmarks and the menu
+    def toggle_mark(self):
+        view = self.view()
+        uri = view.get_uri() if view else ''
+        if not web_page(uri):
+            return
+        rest = [m for m in self.marks if m['url'] != uri]
+        if len(rest) == len(self.marks):
+            rest = [{'url': uri, 'title': (view.get_title() or uri)[:120]}, *rest][:200]
+        self.marks = rest
+        self.save_marks()
+        self.fill_menu()
+        self.refresh()
+
+    def fill_menu(self):
+        menu = self.list.get_popup()
+        for item in menu.get_children():
+            menu.remove(item)
+
+        def add(label, action, on=True):
+            item = Gtk.MenuItem(label=label)
+            item.set_sensitive(on)
+            if action:
+                item.connect('activate', lambda *_: action())
+            menu.append(item)
+        if not self.marks:
+            add('No bookmarks yet', None, False)
+        for m in self.marks[:25]:
+            add(m['title'][:60], lambda url=m['url']: self.go(url))
+        menu.append(Gtk.SeparatorMenuItem())
+        add('Find on this page (Ctrl+F)', self.start_find)
+        add('Clear history, cookies and sign-ins', self.clear)
+        menu.show_all()
+
+    def clear(self):
+        ask = Gtk.MessageDialog(transient_for=self.win, modal=True, message_type=Gtk.MessageType.QUESTION, text='Clear history, cookies and sign-ins?')
+        ask.format_secondary_text('You will be signed out of websites. Bookmarks and downloads stay.')
+        ask.add_button('Cancel', Gtk.ResponseType.CANCEL)
+        ask.add_button('Clear', Gtk.ResponseType.OK)
+
+        def done(dialog, answer):
+            dialog.destroy()
+            if answer == Gtk.ResponseType.OK:
+                self.context.get_website_data_manager().clear(WebKit2.WebsiteDataTypes.ALL, 0, None, lambda *_: self.say('Cleared.'))
+        ask.connect('response', done)
+        ask.show()
+
+    def start_find(self):
+        self.find.show()
+        self.find.grab_focus()
+
+    def find_text(self):
+        view = self.view()
+        if view is None:
+            return
+        text = self.find.get_text()
+        controller = view.get_find_controller()
+        controller.search(text, WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND, 1000) if text else controller.search_finish()
+
+    def stop_find(self):
+        self.find.set_text('')
+        self.find.hide()
+        if self.view() is not None:
+            self.view().grab_focus()
+
+    def on_key(self, _win, event):
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        alt = bool(event.state & Gdk.ModifierType.MOD1_MASK)
+        key = (Gdk.keyval_name(event.keyval) or '').lower()
+        view = self.view()
+        zoom = {'plus': .1, 'equal': .1, 'kp_add': .1, 'minus': -.1, 'kp_subtract': -.1}
+        keys = {'t': self.new_tab, 'w': lambda: view and self.close_tab(view), 'l': self.entry.grab_focus, 'r': self.reload,
+                'f': self.start_find, 'd': self.toggle_mark}
+        if ctrl and not alt and key in keys:
+            keys[key]()
+        elif ctrl and key in ('tab', 'iso_left_tab') and self.tabs.get_n_pages():
+            step = -1 if key == 'iso_left_tab' else 1
+            self.tabs.set_current_page((self.tabs.get_current_page() + step) % self.tabs.get_n_pages())
+        elif ctrl and key in zoom and view:
+            view.set_zoom_level(min(3, max(.5, view.get_zoom_level() + zoom[key])))
+        elif ctrl and key == '0' and view:
+            view.set_zoom_level(1)
+        elif alt and key in ('left', 'right') and view:
+            view.go_back() if key == 'left' else view.go_forward()
+        elif key == 'f5':
+            self.reload()
+        else:
+            return False
+        return True
+
+
 class Workspace(Gtk.Application):
     def __init__(self):
         super().__init__(application_id='org.veynor.Workspace',
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.windows = {}
+        self.browser = None
+        self.look = saved_look()
+        self.style = None
         self.ai_started = False
         self.alerts_lock = threading.Lock()
         self.engine_crashes = {}
@@ -288,8 +750,35 @@ class Workspace(Gtk.Application):
         self.device_key = device_key()
         self.native = native_apps()
         self.gpu = has_gpu()
+        self.show_look()
         GLib.timeout_add_seconds(5, self.keep_hand_link)
         self.watch_screen_lock()
+
+    # Dark or light, as chosen in Settings. Every open window follows at once.
+    def show_look(self):
+        if self.style is None:
+            self.style = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.style.load_from_data(look_css(self.look).encode())
+        Gtk.Settings.get_default().set_property('gtk-application-prefer-dark-theme', self.look == 'dark')   # menus
+        views = [w.get_child() for t, w in self.windows.items() if t != HUD]
+        if self.browser is not None:
+            views += self.browser.tabs.get_children()
+        for view in views:
+            view.set_background_color(color(self.look))
+
+    def set_look(self, look):
+        if look not in LOOKS or look == self.look:
+            return
+        self.look = look
+        self.show_look()
+        try:
+            LOOK_FILE.write_text(look)
+        except OSError as error:
+            print(f'Veynor could not save the look: {error}', file=sys.stderr)
+        if LOOK_SCRIPT.is_file():   # the dock, top bar and wallpaper too, unless someone turned that off
+            import subprocess
+            threading.Thread(target=subprocess.run, args=(['sh', str(LOOK_SCRIPT), look],), kwargs={'capture_output': True}, daemon=True).start()
 
     def do_shutdown(self):
         self.gesture_mode = 'off'
@@ -303,6 +792,7 @@ class Workspace(Gtk.Application):
 
     def do_command_line(self, command_line):
         args = command_line.get_arguments()[1:]
+        address = args.pop() if len(args) == 2 and args[0] == 'browser' else None
         if len(args) > 1 or (args and not TOOL_ID.match(args[0])):
             return 2
         tool = ALIASES.get(args[0], args[0]) if args else 'launcher'
@@ -314,7 +804,7 @@ class Workspace(Gtk.Application):
             if tool in GESTURE_COMMANDS:
                 self.gesture_command(tool)
             elif tool != HUD:
-                self.open_tool(tool)
+                self.open_tool(tool, address)
         except (RuntimeError, OSError) as error:
             print(f'Veynor: {error}', file=sys.stderr)
             return 1
@@ -327,6 +817,9 @@ class Workspace(Gtk.Application):
     def open_tool(self, tool, target=None):
         tool = ALIASES.get(tool, tool)
         if tool == HUD and (self.gesture_mode != 'on' or self.screen_lock_sources):
+            return
+        if tool == 'browser':
+            self.open_browser(target)
             return
         existing = self.windows.get(tool)
         if existing is not None:
@@ -382,7 +875,13 @@ class Workspace(Gtk.Application):
         win.set_resizable(True)
         if tool == HUD:
             self.setup_hud(win, view)
-        if identity and tool != 'launcher':
+        else:
+            dress(win, title)
+            view.set_background_color(color(self.look))
+        own = 'veynor-search' if tool == 'launcher' else 'veynor-' + tool
+        if Gtk.IconTheme.get_default().has_icon(own):
+            win.set_icon_name(own)
+        elif identity and tool != 'launcher':
             win.set_icon_name(icon)
         elif ICON.exists():
             win.set_icon_from_file(str(ICON))
@@ -402,6 +901,28 @@ class Workspace(Gtk.Application):
         view.load_uri(tool_url(tool, target))
         win.show_all()
         win.present()
+
+    def open_browser(self, address=None):
+        if self.browser is None:
+            self.browser = Browser(self)
+        self.browser.open(address)
+
+    def browser_closed(self, browser):
+        if self.browser is browser:
+            self.browser = None
+
+    def open_link(self, uri):
+        """A web link clicked in Veynor: the browser this person chose, or Veynor's own."""
+        if not web_page(uri):
+            return
+        chosen = Gio.AppInfo.get_default_for_uri_scheme('https')
+        if chosen is not None and chosen.get_id() not in (None, BROWSER_ID):
+            try:
+                if chosen.launch_uris([uri], None):
+                    return
+            except GLib.Error as error:
+                print(f'Veynor could not open the chosen browser: {error.message}', file=sys.stderr)
+        self.open_browser(uri)
 
     def close_window(self, tool):
         # Encrypting takes a moment, so a window closed right after typing lost its last words.
@@ -501,6 +1022,8 @@ class Workspace(Gtk.Application):
             GLib.timeout_add(1500, lambda: self.quit() or False)
         elif message == 'close':
             self.close_window(tool)
+        elif message in ('look:dark', 'look:light'):
+            self.set_look(message[5:])
         elif message == 'flushed':
             self.finish_closing(tool, self.windows.get(tool))
         elif message == 'ai-start' and tool == 'assistant':
@@ -519,10 +1042,7 @@ class Workspace(Gtk.Application):
                 self.close_window(name)
         elif message == 'get-update' and tool == 'settings':
             # Settings found a newer release. One fixed address, never one from the page.
-            try:
-                Gio.AppInfo.launch_default_for_uri(UPDATE_PAGE, None)
-            except GLib.Error as error:
-                print(f'Veynor could not open the download page: {error.message}', file=sys.stderr)
+            self.open_link(UPDATE_PAGE)
         elif message.startswith('native:'):
             # Only apps from the host's own list, never an arbitrary id from the page.
             app_id = message[7:]
@@ -1124,9 +1644,8 @@ class Workspace(Gtk.Application):
         if self.hand_conn is None:
             self.local_tracker_stop()   # vhand is not there to pass it on (it crashed): stop the webcam directly
 
-    @staticmethod
-    def on_policy(_view, decision, kind):
-        # Keep navigation on the Workspace origin; anything else is refused.
+    def on_policy(self, _view, decision, kind):
+        # Keep navigation on the Workspace origin; a web link someone clicked opens in the browser.
         if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
             uri = decision.get_navigation_action().get_request().get_uri()
             if uri.startswith('blob:' + URL):
@@ -1137,7 +1656,10 @@ class Workspace(Gtk.Application):
                 decision.ignore()
                 return True
         elif kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            action = decision.get_navigation_action()
             decision.ignore()
+            if action.is_user_gesture():
+                self.open_link(action.get_request().get_uri())
             return True
         return False
 

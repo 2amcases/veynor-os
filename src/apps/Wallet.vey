@@ -192,7 +192,7 @@ fn FinanceTab() {
         <div className="list-title">{goal.name}</div>
         <button className="text-btn muted" onClick={() => setEditingGoal(true)}>Edit</button>
       </div>
-      <div className="muted small" style={{ marginBottom: 8 }}>{money(goal.current)}of {money(goal.target)}</div>
+      <div className="muted small" style={{ marginBottom: 8 }}>{money(goal.current)} of {money(goal.target)}</div>
       <ProgressBar value={goal.target > 0 ? goal.current / goal.target : 0} />
     </Section>)}
     {not goal and not editingGoal and (<div className="row gap" style={{ marginTop: 4 }}><button className="btn ghost" onClick={() => setEditingGoal(true)}>Set a savings goal</button></div>)}

@@ -1,0 +1,54 @@
+#!/bin/sh
+# Makes Veynor Browser open web links, but only on a computer that has no other browser.
+# The globe in the dock did nothing on Ubuntu without Firefox. A browser someone chose is never replaced.
+#   sh veynor-web          set it up      sh veynor-web --undo   take it away again
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+RC="$CFG/xfce4/helpers.rc"
+HELPER="$DATA/xfce4/helpers/veynor-browser.desktop"
+APP=veynor-app-browser.desktop
+RUN="$HOME/.local/bin/veynor-workspace"
+
+if [ "$1" = --undo ]; then
+  [ -f "$HELPER" ] || exit 0
+  rm -f "$HELPER"
+  if [ -f "$RC" ]; then sed -i '/^WebBrowser=veynor-browser$/d' "$RC"; fi
+  if [ -f "$CFG/mimeapps.list" ]; then sed -i "/^x-scheme-handler\/https\{0,1\}=$APP;\{0,1\}\$/d" "$CFG/mimeapps.list"; fi
+  echo "Veynor Browser no longer opens web links from other programs."
+  exit 0
+fi
+
+for b in firefox firefox-esr chromium chromium-browser google-chrome google-chrome-stable brave-browser epiphany epiphany-browser falkon vivaldi opera microsoft-edge x-www-browser; do
+  if command -v "$b" >/dev/null 2>&1; then echo "Kept your browser: $b"; exit 0; fi
+done
+if grep -q '^WebBrowser=' "$RC" 2>/dev/null && ! grep -q '^WebBrowser=veynor-browser$' "$RC"; then
+  echo "Kept the browser chosen in Default Applications."; exit 0
+fi
+# Any other browser that is already the default and still installed, whatever its name (an AppImage, LibreWolf).
+DIRS="$DATA:$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/var/lib/snapd/desktop:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+for s in https http; do
+  d=$(xdg-mime query default "x-scheme-handler/$s" 2>/dev/null || true)
+  case "$d" in ''|"$APP") continue ;; esac
+  IFS=:; for dir in $DIRS; do
+    if [ -f "$dir/applications/$d" ]; then echo "Kept your browser: $d"; exit 0; fi
+  done; unset IFS
+done
+for d in "$HOME/.local/share/flatpak/exports/share/applications" /var/lib/flatpak/exports/share/applications; do
+  if grep -lsq '^MimeType=.*x-scheme-handler/https' "$d"/*.desktop 2>/dev/null; then echo "Kept your browser from Software."; exit 0; fi
+done
+
+mkdir -p "$(dirname "$HELPER")" "$(dirname "$RC")"
+cat > "$HELPER" <<X
+[Desktop Entry]
+Version=1.0
+Type=X-XFCE-Helper
+NoDisplay=true
+Name=Veynor Browser
+Icon=web-browser
+X-XFCE-Category=WebBrowser
+X-XFCE-Commands=$RUN browser;
+X-XFCE-CommandsWithParameter=$RUN browser "%s";
+X
+grep -q '^WebBrowser=veynor-browser$' "$RC" 2>/dev/null || echo 'WebBrowser=veynor-browser' >> "$RC"
+for s in http https; do xdg-mime default "$APP" "x-scheme-handler/$s" 2>/dev/null || true; done
+echo "Veynor Browser opens web links now."

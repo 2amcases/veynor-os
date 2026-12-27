@@ -85,8 +85,8 @@ export default fn DuplicateFinder({ photosOnly = false }: AppProps & { photosOnl
     </Section>
     {groups.length > 0 and <Section label="Exact duplicates">
       <div className="list duplicate-list">{groups.map(group => <div className="glass-card" key={group.hash}>
-        <div className="row between"><strong>{group.files.length}identical files</strong><span className="muted small">{sizeLabel(group.files[0].file.size)}each</span></div>
-        {group.files.map(file => <a className="duplicate-file" key={file.id} href={file.downloadUrl} download={file.file.name}>{file.file.name}<span className="muted small">{file.file.type or 'Unknown type'}· Download</span></a>)}
+        <div className="row between"><strong>{group.files.length} identical files</strong><span className="muted small">{sizeLabel(group.files[0].file.size)} each</span></div>
+        {group.files.map(file => <a className="duplicate-file" key={file.id} href={file.downloadUrl} download={file.file.name}>{file.file.name}<span className="muted small">{file.file.type or 'Unknown type'} · Download</span></a>)}
       </div>)}</div>
       <p className="muted small duplicate-note">Only exact byte-for-byte matches are grouped. Similar photos with different edits are not treated as duplicates.</p>
     </Section>}

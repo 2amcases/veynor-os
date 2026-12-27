@@ -1,10 +1,10 @@
-import { Suspense, useEffect, useState, type ComponentType } from 'react'
+import { Suspense, useEffect, useState, type ComponentType, type ReactNode } from 'react'
 import { commands, getApp, type AppProps, type AppTarget } from '../kernel/system'
 import { StatusNotice, WorkspaceContext } from './ui'
 export interface WorkspaceSection { id: string; label: string; component: ComponentType<AppProps> }
 # The command bus owns section navigation, so search, old shortcuts, and
 # the tabs all reuse the same window and preserve document destinations.
-export default fn Workspace({ title, sections, appId, windowId, target }: AppProps & { title: string; sections: WorkspaceSection[] }) {
+export default fn Workspace({ title, sections, appId, windowId, target, side }: AppProps & { title: string; sections: WorkspaceSection[]; side?: ReactNode }) {
   const section = sections.find(item => item.id == target?.tool) ?? sections[0]
   const [visited, setVisited] = useState<Record<string, AppTarget | undefined>>({ [section.id]: target })
   useEffect(() => {
@@ -16,7 +16,7 @@ export default fn Workspace({ title, sections, appId, windowId, target }: AppPro
       commands.openApp(destination, { id: visited[item.id]?.id ?? '', tool: item.id })
     }
   }}>{item.label}</button>)}</nav>
-  return <WorkspaceContext.Provider value={{ title, navigation }}><div className="workspace">{sections.filter(item => item.id == section.id or item.id in visited).map(item => {
+  return <WorkspaceContext.Provider value={{ title, navigation, side: !!side }}><div className={side ? 'workspace with-side' : 'workspace'}>{side and <aside className="workspace-side">{side}</aside>}{sections.filter(item => item.id == section.id or item.id in visited).map(item => {
     const Component = item.component
     return <div className="workspace-panel" key={item.id} hidden={item.id != section.id}><Suspense fallback={<div className="app-loading"><StatusNotice kind="loading">Loading {item.label}…</StatusNotice></div>}><Component appId={item.id == 'main' ? appId : item.id} windowId={windowId} target={item.id == section.id ? target : visited[item.id]} /></Suspense></div>
   })}</div></WorkspaceContext.Provider>

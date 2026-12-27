@@ -563,7 +563,7 @@ export fn EcosystemSection() {
     {cloudReady and (c.handoff or c.presence) and <div className="list">
       {state.devices.map(d => <div className="list-row" key={d.id}>
         <div className="row between"><div className="list-title">{d.name}</div><button className="btn ghost" onClick={() => void ecosystemControls.forgetDevice(d.id)}>Forget</button></div>
-        <div className="muted small">{d.formFactor or d.platform}· seen {new Date(d.seenAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}{d.handoff ? ` · using ${d.handoff.appName}` : ''}</div>
+        <div className="muted small">{d.formFactor or d.platform} · seen {new Date(d.seenAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}{d.handoff ? ` · using ${d.handoff.appName}` : ''}</div>
       </div>)}
       {not state.devices.length and <p className="muted small">No other devices yet. Turn these on there too.</p>}
       <div className="row gap"><button className="btn ghost" onClick={() => void refreshDevices()}>Refresh</button></div>

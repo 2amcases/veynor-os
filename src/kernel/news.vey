@@ -30,6 +30,27 @@ fn tag(item: string, name: string): string {
   return match ? decodeXml(match[1].trim()) : ''
 }
 
+# On Linux, Veynor's own local server gets the feed. In a browser, Google News refuses other pages, so a public
+# RSS service passes it on. Only the feed's address is sent, never anything from the vault.
+export async fn fetchNews(feed: string, linux: boolean, get: (url: string) => Promise<Response> = url => fetch(url)): Promise<NewsStory[]> {
+  if linux {
+    const response = await get(`/_veynor/news?feed=${encodeURIComponent(feed)}`)
+    if not response.ok { throw new Error('Google News did not answer. Check your internet and try again.') }
+    return parseNewsRss(await response.text())
+  }
+  const response = await get(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(feed)}`)
+  if not response.ok { throw new Error('The headlines service did not answer. Try again in a minute.') }
+  return parseNewsJson(await response.json())
+}
+
+export fn parseNewsJson(data: unknown): NewsStory[] {
+  const items = (data as { items?: unknown } | null)?.items
+  if not Array.isArray(items) { return [] }
+  const safe = (value: unknown) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  # Same rules for both ways: write it as a feed again and read it with the one parser.
+  return parseNewsRss(items.map((item: Record<string, unknown>) => `<item><title>${safe(item?.title)}</title><link>${safe(item?.link)}</link><description>${safe(item?.description)}</description><pubDate>${safe(item?.pubDate)}</pubDate></item>`).join(''))
+}
+
 export fn parseNewsRss(xml: string): NewsStory[] {
   const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)]
   const stories: NewsStory[] = []

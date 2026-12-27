@@ -13,7 +13,7 @@ import { accentTokens, resolveScheme, useDeviceDark } from './kernel/theme'
 import LockScreen from './shell/LockScreen'
 import PhoneShell from './shell/PhoneShell'
 import DesktopShell from './shell/DesktopShell'
-import { hasLinuxDesktop, isGestureHud, LinuxToolShell, useLinuxAutoUnlock } from './shell/LinuxWorkspace'
+import { hasLinuxDesktop, isGestureHud, postDesktop, LinuxToolShell, useLinuxAutoUnlock } from './shell/LinuxWorkspace'
 import GestureHud from './shell/GestureHud'
 import { DevRunPrompt, HandoffBanner, MirrorBar, PermissionPrompt, Toast } from './shell/Chrome'
 import { syncDevLink } from './kernel/devLink'
@@ -83,7 +83,9 @@ export default fn App() {
   const wasLocked = useRef(true)
   const calm = perf.lowPower or perf.reduceMotion or eink
   const solid = perf.lowPower or perf.reduceTransparency or eink
-  const boot = useBootDone(ready, calm)
+  # The desktop paints window bars, the dock and the wallpaper in the same look.
+  useEffect(() => { postDesktop(`look:${scheme}`) }, [scheme])
+  const boot = useBootDone(ready, calm, hasLinuxDesktop)
   // The music wallpaper watches the player and its two switches; it does nothing until a switch is on and a song plays.
   useEffect(() => { startMusicVisual() }, [])
   useEffect(() => {
@@ -296,7 +298,7 @@ export default fn App() {
     <KeyboardHost />
     {ready and not locked and <ReminderAlerts />}
     <div className="dimmer" style={{ opacity: dim }} aria-hidden="true" />
-    {not boot.done and <BootSplash leaving={boot.leaving} />}
+    {not boot.done and not hasLinuxDesktop and <BootSplash leaving={boot.leaving} />}
     {ready and not locked and searchOpen and <Suspense fallback={null}><SmartSearch /></Suspense>}
   </div>)
 }

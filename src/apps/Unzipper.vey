@@ -160,7 +160,7 @@ export default fn Unzipper({ target }: AppProps) {
     </Section>
     {!!entries.length and <Section label="Extracted files">
       {folderPicker and <button className="btn" disabled={saving} onClick={() => void saveFolder()}>{saving ? 'Saving…' : 'Save all to folder'}</button>}
-      <div className="list unzip-list">{entries.map(entry => <a className="list-row unzip-file" key={entry.name} href={entry.url} download={entry.name.split('/').at(-1)}><span className="unzip-name">{entry.name}</span><span className="muted small">{sizeLabel(entry.size)}· Download ↓</span></a>)}</div>
+      <div className="list unzip-list">{entries.map(entry => <a className="list-row unzip-file" key={entry.name} href={entry.url} download={entry.name.split('/').at(-1)}><span className="unzip-name">{entry.name}</span><span className="muted small">{sizeLabel(entry.size)} · Download ↓</span></a>)}</div>
     </Section>}
   </AppPage>
 }

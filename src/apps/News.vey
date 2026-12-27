@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { createStore } from '../kernel/store'
-import { NEWS_CATEGORIES, googleNewsFeed, parseNewsRss, type NewsCategory, type NewsStory } from '../kernel/news'
+import { NEWS_CATEGORIES, fetchNews, googleNewsFeed, type NewsCategory, type NewsStory } from '../kernel/news'
 import { hasPermission, requestPermission, type AppProps } from '../kernel/system'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from '../kernel/vault'
 import { Icon } from '../shell/icons'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
 import { AppPage, EmptyState } from './ui'
 
-const relay = 'https://api.allorigins.win/raw?url='
 const disk = secureStorageFor('news')
 const readingList = createStore<{ stories: NewsStory[] }>({ stories: [] })
 fn savedStories(): NewsStory[] {
@@ -21,13 +21,6 @@ fn saveStories(stories: NewsStory[]) {
   const safe = stories.slice(0, 200)
   readingList.set({ stories: safe })
   disk.set('saved', safe)
-}
-async fn fetchFeed(url: string): Promise<string> {
-  # RSS sites do not consistently permit browser cross-origin requests. The relay
-  # only receives the public Google News feed URL; no Veynor vault data is sent.
-  const response = await fetch(`${relay}${encodeURIComponent(url)}`)
-  if not response.ok { throw new Error(`The headlines service returned ${response.status}.`) }
-  return await response.text()
 }
 fn relativeDate(timestamp: number): string {
   if not timestamp { return '' }
@@ -57,7 +50,7 @@ export default fn News({ appId }: AppProps) {
       const id = ++sequence.current
       setLoading(true); setStatus('')
       try {
-        const data = parseNewsRss(await fetchFeed(googleNewsFeed('Top stories')))
+        const data = await fetchNews(googleNewsFeed('Top stories'), hasLinuxDesktop)
         if alive and id == sequence.current { setStories(data); setStatus(data.length ? '' : 'No headlines are available right now.') }
       } catch (error) {
         if alive { setStatus((error as Error).message or 'Could not load headlines. Check your connection and try again.') }
@@ -71,7 +64,7 @@ export default fn News({ appId }: AppProps) {
     const id = ++sequence.current
     setCategory(nextCategory); setShowSaved(false); setLoading(true); setStatus('')
     try {
-      const data = parseNewsRss(await fetchFeed(googleNewsFeed(nextCategory, search)))
+      const data = await fetchNews(googleNewsFeed(nextCategory, search), hasLinuxDesktop)
       if id == sequence.current { setStories(data); setStatus(data.length ? '' : 'No headlines found. Try another topic.') }
     } catch (error) {
       if id == sequence.current { setStatus((error as Error).message or 'Could not load headlines. Check your connection and try again.') }
@@ -119,6 +112,6 @@ export default fn News({ appId }: AppProps) {
           <button className="news-save" aria-label={selected(story) ? 'Remove saved story' : 'Save story'} aria-pressed={selected(story)} onClick={() => toggleSaved(story)}><Icon name="bookmark" size={16} />{selected(story) ? 'Saved' : 'Save'}</button></div>
       </article>)}
     </div>
-    <p className="news-footnote">Google News headlines · Search/feed requests go through a public RSS relay to work in a browser. Saved stories stay in your encrypted Veynor vault.</p>
+    <p className="news-footnote">Google News headlines · {hasLinuxDesktop ? 'Fetched straight from Google News by this computer.' : 'Fetched through a public RSS service, because browsers can’t ask Google News directly.'} Saved stories stay in your encrypted Veynor vault.</p>
   </AppPage>
 }

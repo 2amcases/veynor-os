@@ -154,7 +154,7 @@ echo "── first login"
 # Overlapping "xfce4-panel -r" calls pop up "Failed to restart the panel", so there must be exactly one.
 newhome 11; P="$T/bin11"; REL11="$T/rel11"; mkdir -p "$P" "$REL11" "$H/.config/autostart"; : > "$T/restarts11"
 W="$ROOT/linux/desktop/workspace"
-cp "$W/veynor-dock" "$W/veynor-fullscreen" "$W/veynor-keys" "$LIN/"
+cp "$W/veynor-dock" "$W/veynor-fullscreen" "$W/veynor-keys" "$W/veynor-web" "$W/veynor-look" "$LIN/"
 printf 'import os, subprocess\nif os.environ.get("VEYNOR_PANEL_RESTART") != "no": subprocess.run(["xfce4-panel", "-r"])\n' > "$REL11/install-launchers.py"
 fake11() { printf '#!/bin/bash\n%s\n' "$2" > "$P/$1"; chmod +x "$P/$1"; }
 fake11 sleep 'exit 0'
@@ -233,6 +233,64 @@ check "undo takes only Veynor's own key away" [ ! -e "$D12/_xfwm4_custom_<Super>
 rm -f "$D12"/*; echo firefox > "$D12/_commands_custom_<Super>Left"; keys >/dev/null
 check "a key someone already uses stays theirs" [ ! -e "$D12/_xfwm4_custom_<Super>Left" -a "$(key12 'xfwm4_custom_<Super>Right')" = tile_right_key ]
 check "the keys are in the download, set at first login and removed again" bash -c 'grep -q veynor-keys "$1/build-release.sh" && grep -q "veynor-keys\"$" "$1/veynor-first-login" && grep -q "veynor-keys\" --undo" "$1/veynor-install.sh"' _ "$HERE"
+# Web links: our browser only when the computer has none, and never instead of one someone chose.
+D13=$(mktemp -d); mkdir -p "$D13/bin" "$D13/none"; for c in sh cat grep sed mkdir dirname rm; do ln -s "$(command -v $c)" "$D13/bin/$c"; done
+printf '#!/bin/sh\necho "$*" >> "%s/xdg"\n' "$D13" > "$D13/bin/xdg-mime"; chmod 755 "$D13/bin/xdg-mime"
+web() { HOME="$D13" XDG_CONFIG_HOME= XDG_DATA_HOME= PATH="$D13/bin" sh "$ROOT/linux/desktop/workspace/veynor-web" "$@"; }
+web >/dev/null; web >/dev/null
+check "no browser: the globe opens Veynor Browser" bash -c '[ "$(grep -c "^WebBrowser=veynor-browser$" "$1/.config/xfce4/helpers.rc")" = 1 ] && grep -q "browser \"%s\"" "$1/.local/share/xfce4/helpers/veynor-browser.desktop" && grep -q "x-scheme-handler/https" "$1/xdg"' _ "$D13"
+ln -s /bin/sh "$D13/bin/firefox"; rm -rf "$D13/.config" "$D13/.local"; web >/dev/null
+check "Firefox stays the browser when it is there" [ ! -e "$D13/.config/xfce4/helpers.rc" ]
+rm "$D13/bin/firefox"; mkdir -p "$D13/.config/xfce4"; echo WebBrowser=custom-WebBrowser > "$D13/.config/xfce4/helpers.rc"; web >/dev/null
+check "a browser chosen in Default Applications stays" [ "$(cat "$D13/.config/xfce4/helpers.rc")" = WebBrowser=custom-WebBrowser ]
+rm -rf "$D13/.config"; mkdir -p "$D13/.local/share/applications"; touch "$D13/.local/share/applications/librewolf.desktop"
+printf '#!/bin/sh\n[ "$1" = query ] && echo librewolf.desktop || echo "$*" >> "%s/xdg2"\n' "$D13" > "$D13/bin/xdg-mime"; web >/dev/null
+check "a default browser we don't know by name stays" [ ! -e "$D13/xdg2" -a ! -e "$D13/.config/xfce4/helpers.rc" ]
+rm "$D13/.local/share/applications/librewolf.desktop"; web >/dev/null
+check "a default browser that was uninstalled does not block web links" grep -q "x-scheme-handler/https" "$D13/xdg2"
+# The look: only over what Xfce starts with, never over someone's own choice, and all of it can be undone.
+D14=$(mktemp -d); mkdir -p "$D14/bin" "$D14/.local/share/veynor-linux/look/themes/Veynor-dark/xfwm4" "$D14/.local/share/veynor-linux/look/themes/Veynor-light/xfwm4" "$D14/.local/share/veynor-linux/look/icons/Veynor-dark" "$D14/.local/share/veynor-linux/look/icons/Veynor-light" "$D14/.local/share/veynor-linux/look/icons/hicolor/scalable/apps" "$D14/.local/share/veynor-linux/look/wallpapers" "$D14/set"
+L14="$D14/.local/share/veynor-linux"; for t in dark light; do echo 'Inherits=@INHERITS@' > "$L14/look/icons/Veynor-$t/index.theme"; done; echo '<svg/>' > "$L14/look/icons/hicolor/scalable/apps/veynor.svg"; echo x > "$L14/look/wallpapers/veynor-dark.png"; echo x > "$L14/look/wallpapers/veynor-light.png"
+cat > "$D14/bin/xfconf-query" <<'X'
+#!/bin/sh
+# A small stand-in: one file per setting.
+while [ $# -gt 0 ]; do case "$1" in -c) c=$2; shift 2;; -p) p=$2; shift 2;; -s) v=$2; s=1; shift 2;; -t) shift 2;; -n) shift;; -r) r=1; shift;; -l) l=1; shift;; *) shift;; esac; done
+f="$STORE/$c$(printf %s "$p" | tr / _)"
+if [ -n "$l" ]; then for x in "$STORE/$c"_*; do [ -f "$x" ] && sed -n 2p "$x"; done; exit 0; fi
+if [ -n "$r" ]; then rm -f "$f"; exit 0; fi
+if [ -n "$s" ]; then printf '%s\n%s\n' "$v" "$p" > "$f"; exit 0; fi
+[ -f "$f" ] && sed -n 1p "$f"
+X
+printf '#!/bin/sh\n:\n' > "$D14/bin/fc-list"; printf '#!/bin/sh\nexit 1\n' > "$D14/bin/rsvg-convert"
+printf '#!/bin/sh\n[ "$1" = -i ] && shift\nf=$2; /usr/bin/sed "$1" "$f" > "$f.n" && mv "$f.n" "$f"\n' > "$D14/bin/sedi"; chmod 755 "$D14/bin/"*
+sed 's/^  sed -i /  sedi -i /' "$ROOT/linux/desktop/workspace/veynor-look" > "$D14/look.sh"
+look() { HOME="$D14" XDG_DATA_HOME= STORE="$D14/set" PATH="$D14/bin:$PATH" sh "$D14/look.sh" "$@"; }
+xq() { STORE="$D14/set" "$D14/bin/xfconf-query" "$@"; }
+W14=/backdrop/screen0/monitorA/workspace0/last-image; M14=/backdrop/screen0/monitorB/workspace0/last-image
+xq -c xfwm4 -p /general/theme -s Default; xq -c xfce4-desktop -p $W14 -s /usr/share/backgrounds/xfce/xfce-shapes.svg; xq -c xfce4-desktop -p $M14 -s /home/me/dog.png
+look >/dev/null; look >/dev/null
+check "the look turns on: theme, icons and wallpaper" [ "$(xq -c xsettings -p /Net/ThemeName) $(xq -c xfwm4 -p /general/theme) $(xq -c xsettings -p /Net/IconThemeName) $(basename "$(xq -c xfce4-desktop -p $W14)")" = "Veynor-dark Veynor-dark Veynor-dark veynor-dark.png" ]
+check "someone's own wallpaper stays" [ "$(xq -c xfce4-desktop -p $M14)" = /home/me/dog.png ]
+look light >/dev/null
+check "Settings switches the desktop to light" [ "$(xq -c xfwm4 -p /general/theme) $(basename "$(xq -c xfce4-desktop -p $W14)")" = "Veynor-light veynor-light.png" ]
+look --undo >/dev/null
+check "undo puts back what was there" [ "$(xq -c xfwm4 -p /general/theme)|$(xq -c xsettings -p /Net/ThemeName)|$(xq -c xfce4-desktop -p $W14)" = "Default||/usr/share/backgrounds/xfce/xfce-shapes.svg" ]
+look dark >/dev/null
+check "turned off stays off" [ "$(xq -c xfwm4 -p /general/theme)" = Default ]
+xq -c xsettings -p /Net/ThemeName -s Arc-Dark; look >/dev/null
+check "a theme someone chose stays" [ "$(xq -c xsettings -p /Net/ThemeName)" = Arc-Dark ]
+look --undo >/dev/null; rm -f "$D14/set/"*; printf '#!/bin/sh\necho Inter\n' > "$D14/bin/fc-list"
+xq -c xfwm4 -p /general/title_font -s "Comic Neue 11"; look >/dev/null
+check "a title font someone chose stays" [ "$(xq -c xfwm4 -p /general/title_font)|$(xq -c xsettings -p /Gtk/FontName)" = "Comic Neue 11|Inter 10" ]
+xq -c xsettings -p /Gtk/FontName -s "Lato 12"; xq -c xfce4-panel -p /panels/panel-2/size -s 48; look >/dev/null
+check "an update does not resize a dock someone set back" [ "$(xq -c xfce4-panel -p /panels/panel-2/size)" = 48 ]
+printf '#!/bin/sh\nexit 1\n' > "$D14/bin/off"; mv "$D14/bin/xfconf-query" "$D14/bin/on"; mv "$D14/bin/off" "$D14/bin/xfconf-query"; chmod 755 "$D14/bin/xfconf-query"
+look --undo >/dev/null; mv "$D14/bin/on" "$D14/bin/xfconf-query"
+check "undo without a desktop keeps its notes and files" [ -s "$L14/look-before" -a -d "$D14/.local/share/themes/Veynor-dark" ]
+look --undo >/dev/null
+check "undo leaves a font changed later, and puts back the rest" [ "$(xq -c xsettings -p /Gtk/FontName)|$(xq -c xfce4-panel -p /panels/panel-1/size)|$(xq -c xfwm4 -p /general/button_layout)|$([ -e "$L14/look-before" ] && echo left)" = "Lato 12|||" ]
+check "the look is in the download, set at first login and removed again" bash -c 'grep -q "linux-look.vey" "$1/build-release.sh" && grep -q "veynor-look\"" "$1/veynor-first-login" && grep -q "veynor-look\" --undo" "$1/veynor-install.sh"' _ "$HERE"
+check "the browser setup is in the download, set at first login and removed again" bash -c 'grep -q veynor-web "$1/build-release.sh" && grep -q "veynor-web\"$" "$1/veynor-first-login" && grep -q "veynor-web\" --undo" "$1/veynor-install.sh"' _ "$HERE"
 
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"

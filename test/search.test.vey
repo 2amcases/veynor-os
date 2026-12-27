@@ -83,3 +83,9 @@ test('the search box in Settings finds every setting by its own name, and never 
   }
   assert.equal(searchDocuments(list, 'zzzqq', 'settings', 8).length, 0)
 })
+
+test('an empty search offers Veynor apps before other Linux programs', () => {
+  const app = (id: string, title: string, subtitle: string) => ({ id, category: 'apps' as const, title, subtitle, icon: '', appId: id })
+  const found = searchDocuments([app('a', 'About Xfce', 'Linux app'), app('n', 'Notes', 'App'), app('c', 'Calculator', 'Linux app')], '')
+  assert.deepEqual(found.map(item => item.title), ['Notes', 'About Xfce', 'Calculator'])
+})

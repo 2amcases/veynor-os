@@ -137,7 +137,7 @@ export default fn Translate({ appId }: AppProps) {
         setResult(i.result)
         setInfo('')
       }}>
-        <div className="small muted">{langName(i.from)}→ {langName(i.to)}</div>
+        <div className="small muted">{langName(i.from)} → {langName(i.to)}</div>
         <div className="list-title">{i.source.slice(0, 80)}</div>
         <div className="small">{i.result.slice(0, 80)}</div>
       </button>))}</div>

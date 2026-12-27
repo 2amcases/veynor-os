@@ -32,7 +32,7 @@ export default fn PlayerBar({ appId }: { appId: string }) {
     <div className="row between">
       <select className="player-opt" aria-label="Speed" value={rate} onChange={e => media.setRate(Number(e.target.value))}>{RATES.map(r => <option key={r} value={r}>{r}×</option>)}</select>
       <select className="player-opt" aria-label="Sleep timer" value={sleepLeft ? 'on' : ''} onChange={e => media.sleep(e.target.value ? Number(e.target.value) : null)}>
-        {sleepLeft ? <option value="on">Sleep in {sleepLeft}min</option> : null}
+        {sleepLeft ? <option value="on">Sleep in {sleepLeft} min</option> : null}
         {SLEEP.map(m => <option key={m ?? 'off'} value={m ?? ''}>{m ? `Sleep in ${m} min` : 'Sleep timer off'}</option>)}
       </select>
       <button className="btn ghost" onClick={media.stop}>Stop</button>

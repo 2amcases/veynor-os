@@ -61,6 +61,8 @@ case "${1:-}" in
     [ -x "$LIN/veynor-dock" ] && sh "$LIN/veynor-dock" --undo || true
     [ -x "$LIN/veynor-fullscreen" ] && sh "$LIN/veynor-fullscreen" --undo || true
     [ -x "$LIN/veynor-keys" ] && sh "$LIN/veynor-keys" --undo || true
+    [ -x "$LIN/veynor-web" ] && sh "$LIN/veynor-web" --undo || true
+    [ -x "$LIN/veynor-look" ] && sh "$LIN/veynor-look" --undo || true
     L=$(ls -d "$HOME"/veynor-backups/launchers-* 2>/dev/null | sort | tail -1 || true)
     [ -n "$L" ] && [ -f "$REL/rollback-launchers.py" ] && python3 "$REL/rollback-launchers.py" "$L" || true
     if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null; then xfce4-panel -r || true; fi
@@ -143,7 +145,7 @@ NEED=(xfce4 xfce4-terminal thunar xfce4-appfinder xfce4-notifyd network-manager 
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "${NEED[@]}" || die "the packages could not be installed (see the messages above)."
 # Nice to have: each may be missing on older releases, so one failure does not stop the install.
 for p in xfce4-docklike-plugin xfce4-pulseaudio-plugin pavucontrol gnome-software-plugin-flatpak \
-         wireplumber pulseaudio-utils network-manager-gnome; do
+         wireplumber pulseaudio-utils network-manager-gnome fonts-inter; do
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "$p" >/dev/null 2>&1 || echo "  (skipped $p: not available here)"
 done
 [ "$ID" = debian ] && { sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y firefox-esr >/dev/null 2>&1 || true; }
@@ -206,7 +208,7 @@ exec /usr/local/lib/veynor/veynor-workspace "$@"'
   chmod 755 "$HOME/.local/bin/veynor-workspace"
   printf '%s\n' "$WRAP" > "$REL/veynor-workspace"   # install-launchers.py copies this one
 fi
-for f in veynor-dock veynor-fullscreen veynor-keys veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
+for f in veynor-dock veynor-fullscreen veynor-keys veynor-web veynor-look veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
   install -m 755 "$FILES/$f" "$LIN/$f"
 done
 # Settings runs this one as admin, so it lives where only an admin can change it (not in your home folder).
@@ -217,6 +219,7 @@ fi
 rm -f "$LIN/veynor-password-policy"
 ln -sfn "$LIN/veynor-selftest" "$HOME/.local/bin/veynor-selftest"
 ln -sfn "$LIN/veynor-make-default" "$HOME/.local/bin/veynor-make-default"
+rm -rf "$LIN/look"; cp -R "$FILES/look" "$LIN/look"
 # The way back, short enough to type on a text console (Ctrl+Alt+F3) if the screen ever breaks.
 cat > "$HOME/veynor-rescue.sh" <<'EOF'
 #!/bin/sh
@@ -225,7 +228,8 @@ cat > "$HOME/veynor-rescue.sh" <<'EOF'
 bash "$HOME/.local/share/veynor-linux/veynor-make-default" --undo
 EOF
 chmod 755 "$HOME/veynor-rescue.sh"
-rsvg-convert -w 256 -h 256 "$FILES/icon.svg" -o "$LIN/mark.png" 2>/dev/null || cp "$FILES/icon.svg" "$LIN/mark.png"
+MARK="$FILES/look/icons/hicolor/scalable/apps/veynor.svg"   # the red V, like the other icons in the dock
+rsvg-convert -w 256 -h 256 "$MARK" -o "$LIN/mark.png" 2>/dev/null || cp "$MARK" "$LIN/mark.png"
 echo local > "$CFG/veynor/host-mode"
 
 # Gesture link on this PC: tracker and daemon both on 127.0.0.1, signed with a fresh key.

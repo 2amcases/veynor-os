@@ -44,7 +44,7 @@ export default fn Steps() {
     setMessage(`Added ${Math.round(value).toLocaleString()} steps.`)
   }
   return <AppPage title="Steps">
-    <Section label="Today"><div className="steps-hero"><div className="steps-ring" style={{ '--steps-progress': `${percent}%` } as CSSProperties}><strong>{current.toLocaleString()}</strong><span>steps</span></div><div><strong>{percent}%</strong><p className="muted small">of {goal.toLocaleString()}goal</p></div></div><div className="bar"><span style={{ width: `${percent}%` }} /></div><div className="row gap"><input className="field steps-input" type="number" min="1" value={amount} onChange={event => setAmount(event.target.value)} aria-label="Steps to add" /><button className="btn" onClick={add}>Add steps</button></div>{message and <p className="muted small" role="status">{message}</p>}</Section>
+    <Section label="Today"><div className="steps-hero"><div className="steps-ring" style={{ '--steps-progress': `${percent}%` } as CSSProperties}><strong>{current.toLocaleString()}</strong><span>steps</span></div><div><strong>{percent}%</strong><p className="muted small">of {goal.toLocaleString()} goal</p></div></div><div className="bar"><span style={{ width: `${percent}%` }} /></div><div className="row gap"><input className="field steps-input" type="number" min="1" value={amount} onChange={event => setAmount(event.target.value)} aria-label="Steps to add" /><button className="btn" onClick={add}>Add steps</button></div>{message and <p className="muted small" role="status">{message}</p>}</Section>
     <Section label="Daily goal"><div className="segmented">{[5000, 8000, 10000, 12000].map(value => <button key={value} className={goal == value ? 'on' : ''} onClick={() => {
       setGoal(value)
       store.set('goal', value)

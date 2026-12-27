@@ -33,7 +33,7 @@ export default fn Files({ target }: AppProps) {
       </div>
       <div className="list file-list">{visible.map(item => <div className="list-row file-row" key={item.id} data-search-id={item.id} tabIndex={-1}>
         <div className="file-type">{item.file.type.split('/')[0]?.toUpperCase() or 'FILE'}</div>
-        <div className="file-main"><strong className="file-name">{item.file.name}</strong><span className="muted small">{sizeLabel(item.file.size)}· {item.file.type or 'Unknown type'}</span></div>
+        <div className="file-main"><strong className="file-name">{item.file.name}</strong><span className="muted small">{sizeLabel(item.file.size)} · {item.file.type or 'Unknown type'}</span></div>
         {fileKind(item.file) == 'photo' and <button className="btn ghost" onClick={() => commands.openApp('photos', { id: item.id })}>Photos</button>}
         {/\.zip$/i.test(item.file.name) and <button className="btn ghost" onClick={() => commands.openApp('unzipper', { id: item.id })}>Extract</button>}
         {/\.(md|markdown)$/i.test(item.file.name) and <button className="btn ghost" onClick={() => commands.openApp('markdown-pdf', { id: item.id })}>To PDF</button>}

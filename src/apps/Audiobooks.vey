@@ -143,7 +143,7 @@ export default fn Audiobooks({ appId }: AppProps) {
         <div>
           <h2>{open.title}</h2>
           <p className="muted">{open.author}</p>
-          <p className="muted small">{open.chapters.length}chapters{open.chapters[0]?.seconds ? ` · ${formatTime(open.chapters.reduce((a, c) => a + c.seconds, 0))}` : ''}</p>
+          <p className="muted small">{open.chapters.length} chapters{open.chapters[0]?.seconds ? ` · ${formatTime(open.chapters.reduce((a, c) => a + c.seconds, 0))}` : ''}</p>
           <div className="row gap">
             <button className="btn" onClick={() => playChapter(open, place?.chapter ?? 0, place?.time ?? 0)}>{place ? `Resume ch. ${place.chapter + 1}` : 'Play'}</button>
             {saved ? <button className="btn ghost" onClick={() => {

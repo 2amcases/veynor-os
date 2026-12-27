@@ -1,8 +1,8 @@
 export const SETTINGS_CATEGORIES = [
-  { id: 'appearance', name: 'Appearance', icon: 'photos', detail: 'Theme, colors & home screen' },
+  { id: 'appearance', name: 'Appearance', icon: 'sun', detail: 'Theme, colors & home screen' },
   { id: 'apps', name: 'Sound & apps', icon: 'media', detail: 'Volume, keyboard & startup' },
-  { id: 'security', name: 'Privacy & security', icon: 'passwords', detail: 'Passcode & permissions' },
-  { id: 'performance', name: 'Display & power', icon: 'fitness', detail: 'Motion, refresh & performance' },
+  { id: 'security', name: 'Privacy & security', icon: 'lock', detail: 'Passcode & permissions' },
+  { id: 'performance', name: 'Display & power', icon: 'bolt', detail: 'Motion, refresh & performance' },
   { id: 'storage', name: 'Storage', icon: 'files', detail: 'Space & cleanup' },
   { id: 'connected', name: 'Connected services', icon: 'browser', detail: 'Bluetooth, assistant & sync' },
   { id: 'membership', name: 'Veynor Plus', icon: 'star', detail: 'Membership & billing' },
@@ -19,4 +19,4 @@ const GROUPS: Record<string, SettingsCategory> = {
   'Veynor Plus': 'membership', 'Membership & billing': 'membership',
   'About this device': 'about', 'Software update': 'about', 'Install Veynor OS': 'about',
 }
-export const settingsCategoryFor = (label: string): SettingsCategory => GROUPS[label] ?? 'appearance'
+export const settingsCategoryFor = (label: string): SettingsCategory => GROUPS[label] ?? SETTINGS_CATEGORIES.find(item => item.id == label)?.id ?? 'appearance'

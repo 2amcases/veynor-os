@@ -77,7 +77,7 @@ export default fn Settings({ target }: AppProps) {
     <SettingsLayout target={target}>
     <SettingsGroup category="appearance">
     <Section label="Appearance">
-      <div className="segmented" aria-label="Appearance">{([['auto', 'Automatic'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([mode, label]) => (<button key={mode} className={appearance == mode ? 'on' : ''} aria-pressed={appearance == mode} onClick={() => commands.setAppearance(mode as Appearance)}>{label}</button>))}</div>
+      <div className="looks" role="group" aria-label="Appearance">{([['light', 'Light'], ['dark', 'Dark'], ['auto', 'Automatic']] as const).map(([mode, label]) => (<button key={mode} className={`look as-${mode}${appearance == mode ? ' on' : ''}`} aria-pressed={appearance == mode} onClick={() => commands.setAppearance(mode as Appearance)}><span className="look-preview" aria-hidden="true"><i /><i /></span><span>{label}</span></button>))}</div>
       <p className="muted small">{appearance == 'auto' ? 'Follows your device, so it switches with the time of day.' : appearance == 'light' ? 'Light surfaces everywhere, always.' : 'Dark surfaces everywhere, always.'}</p>
     </Section>
     </SettingsGroup>
@@ -308,7 +308,7 @@ export default fn Settings({ target }: AppProps) {
     <Section label="Privacy · app permissions">
       {granted.length == 0 and <p className="muted small">No app has been granted a permission.</p>}
       {granted.map(({ app, p }) => (<div className="row between" key={app.id + p}>
-        <span>{app.name}· {p}</span>
+        <span>{app.name} · {p}</span>
         <button className="btn ghost" onClick={() => {
           revokePermission(app.id, p)
           force(n => n + 1)

@@ -4,7 +4,7 @@ import type { AppDef } from '../kernel/system'
 # so every glyph in the OS reads as one family (the same idea as SF Symbols).
 # Each icon is a list of SVG path strings. A path starting with "!" is a solid
 # shape (dots, record buttons); every other path is a stroked outline.
-const ICONS: Record<string, string[]> = {
+export const ICONS: Record<string, string[]> = {
   # ── apps ──
   browser: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z', 'M15.6 8.4l-2.1 5.1-5.1 2.1 2.1-5.1Z'],
   phone: ['M6.8 3.6h2.9l1.5 3.9-1.9 1.3a11.2 11.2 0 0 0 5.2 5.2l1.3-1.9 3.9 1.5v2.9a2 2 0 0 1-2.2 2A15.8 15.8 0 0 1 4.8 5.8a2 2 0 0 1 2-2.2Z'],

@@ -118,7 +118,7 @@ fn readPrefs() {
       return typeof color == 'string' and /^#[0-9a-f]{6}$/i.test(color) ? color : null
     })(),
     appearance: (() => {
-      const mode = prefs.get<unknown>('appearance', 'light')
+      const mode = prefs.get<unknown>('appearance', 'dark')
       return mode == 'light' or mode == 'dark' ? mode : 'auto'
     })() as Appearance,
     accent: (() => {

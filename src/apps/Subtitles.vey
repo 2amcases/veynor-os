@@ -181,7 +181,7 @@ export default fn Subtitles({ appId, target }: AppProps) {
             video.current.currentTime = c.start
             void video.current.play()
           }
-        }}>{formatTime(c.start)}→ {formatTime(c.end)}</button>
+        }}>{formatTime(c.start)} → {formatTime(c.end)}</button>
         <textarea className="field" rows={2} value={c.text} onChange={e => edit(i, e.target.value)} />
       </div>))}</div></Section>
     </>}

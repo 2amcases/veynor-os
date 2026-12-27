@@ -219,7 +219,7 @@ export default fn Maps({ appId, target, windowId }: AppProps) {
           <button className="btn ghost" onClick={() => isSaved ? savePlaces(places.filter(p => not (p.lat == selected.lat and p.lon == selected.lon))) : savePlaces([...places, { ...selected, id: crypto.randomUUID() }])}><Icon name="star" size={16} />{isSaved ? ' Saved' : ' Save'}</button>
         </div>
         {route and (<div className="maps-route">
-          <div className="list-title">{mins(route.duration)}· {km(route.distance)}</div>
+          <div className="list-title">{mins(route.duration)} · {km(route.distance)}</div>
           <ol className="small">{route.steps.filter(s => s.text).map((s, i) => <li key={i}>{s.text}{s.distance ? <span className="muted">· {km(s.distance)}</span> : null}</li>)}</ol>
         </div>)}
       </>) : results.length > 1 ? (<div className="list">{results.map(r => <button key={r.id} className="list-row" onClick={() => {

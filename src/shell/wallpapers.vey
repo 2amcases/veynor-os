@@ -1,17 +1,16 @@
 import type { WallpaperId } from '../kernel/system'
 
-# Quiet tonal backgrounds: the wallpaper supports home content rather than competing with it.
+# Graphite or white, with the light coming from one corner. Aurora is Veynor's own.
 export const WALLPAPERS: Record<WallpaperId, string> = {
-  aurora: 'radial-gradient(ellipse at 85% 5%, #55232955, transparent 60%), radial-gradient(ellipse at 5% 95%, #25233855, transparent 65%), linear-gradient(145deg, #101015, #09090c)',
-  ember: 'radial-gradient(ellipse at 90% 15%, #66252a55, transparent 65%), linear-gradient(145deg, #1b1113, #0b0a0c)',
-  tide: 'radial-gradient(ellipse at 90% 10%, #18405266, transparent 65%), linear-gradient(145deg, #101820, #0a0e12)',
-  midnight: 'radial-gradient(ellipse at 85% 10%, #282d4666, transparent 65%), linear-gradient(145deg, #12121c, #08090d)',
+  aurora: 'radial-gradient(ellipse at 78% 0%, #e2263a26, transparent 48%), linear-gradient(155deg, #15171d, #050608 70%)',
+  ember: 'radial-gradient(ellipse at 90% 15%, #e2263a40, transparent 60%), linear-gradient(145deg, #1a1114, #08080a)',
+  tide: 'radial-gradient(ellipse at 90% 10%, #18526a55, transparent 62%), linear-gradient(145deg, #10181f, #07090c)',
+  midnight: 'linear-gradient(155deg, #171a21, #07080b)',
 }
 
-# Veynor Classic light desktops: quiet matte colors with no moving or layered artwork.
 export const LIGHT_WALLPAPERS: Record<WallpaperId, string> = {
-  aurora: '#d9ddd2',
-  ember: '#ded5ca',
-  tide: '#d1dcda',
-  midnight: '#d5d7d2',
+  aurora: 'radial-gradient(ellipse at 78% 0%, #e2263a14, transparent 46%), linear-gradient(155deg, #f4f6f9, #ccd3dd)',
+  ember: 'radial-gradient(ellipse at 90% 15%, #e2263a22, transparent 60%), linear-gradient(145deg, #faf4f3, #e2d6d6)',
+  tide: 'radial-gradient(ellipse at 90% 10%, #2f9ab022, transparent 62%), linear-gradient(145deg, #f2f7f8, #cbd9dd)',
+  midnight: 'linear-gradient(155deg, #f3f5f8, #c9d0db)',
 }

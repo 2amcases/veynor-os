@@ -21,24 +21,24 @@ export fn BootSplash({ leaving = false }: { leaving?: boolean }) {
 # How long the boot screen stays up at least, so the animation can finish (unless motion is reduced).
 export const BOOT_MIN_MS = 2700
 
-export fn useBootDone(ready: boolean, reduceMotion: boolean): { done: boolean; leaving: boolean } {
-  const [minPassed, setMinPassed] = useState(reduceMotion)
+export fn useBootDone(ready: boolean, reduceMotion: boolean, instant = false): { done: boolean; leaving: boolean } {
+  const [minPassed, setMinPassed] = useState(reduceMotion or instant)
   const [gone, setGone] = useState(false)
   useEffect(() => {
-    if reduceMotion {
+    if reduceMotion or instant {
       setMinPassed(true)
       return
     }
     const t = setTimeout(() => setMinPassed(true), BOOT_MIN_MS)
     return () => clearTimeout(t)
-  }, [reduceMotion])
+  }, [reduceMotion, instant])
   const leaving = ready and minPassed
   useEffect(() => {
     if not leaving {
       return
     }
-    const t = setTimeout(() => setGone(true), reduceMotion ? 0 : 450)
+    const t = setTimeout(() => setGone(true), reduceMotion or instant ? 0 : 450)
     return () => clearTimeout(t)
-  }, [leaving, reduceMotion])
+  }, [leaving, reduceMotion, instant])
   return { done: gone, leaving }
 }

@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AppTarget } from '../kernel/system'
 import { Icon } from '../shell/icons'
-export const WorkspaceContext = createContext<{ title: string; navigation: ReactNode } | null>(null)
+export const WorkspaceContext = createContext<{ title: string; navigation: ReactNode; side?: boolean } | null>(null)
 # The large title collapses to a compact bar once the content scrolls, so a
 # phone keeps its room without losing the app name.
 export const titleCollapsed = (scrollTop: number) => scrollTop > 8
@@ -30,7 +30,7 @@ export fn AppPage({ title, children, actions, reveal, noLearn }: { title: string
   }, [reveal])
   return (<div className="app-page" data-no-learn={noLearn ? '' : undefined}>
     <header className={`app-header${scrolled ? ' collapsed' : ''}`}>
-      <div><h1>{workspace?.title ?? title}</h1>{workspace and title != workspace.title and <p className="workspace-subtitle">{title}</p>}</div>
+      <div><h1>{workspace and not workspace.side ? workspace.title : title}</h1>{workspace and not workspace.side and title != workspace.title and <p className="workspace-subtitle">{title}</p>}</div>
       {actions and <div className="app-actions">{actions}</div>}
     </header>
     {workspace?.navigation}
