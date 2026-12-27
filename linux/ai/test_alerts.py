@@ -42,6 +42,14 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(alerts.plan(data, NOW + 301)[0], [('Reminder', 'Call mom')])
         self.assertEqual(alerts.plan(reminder(NOW - 5, quiet=-1), NOW), ([], None))
 
+    def test_calendar_events_ring_once_and_wait_for_focus(self):
+        event = {'items': [{'id': 'e', 'at': NOW - 5, 'title': 'Dec 29, 3:00 PM · Dentist'}], 'quiet': 0}
+        data = {'calendar': event, **reminder(NOW + 60)}
+        self.assertEqual(alerts.plan(data, NOW), ([('Calendar', 'Dec 29, 3:00 PM · Dentist')], NOW + 60))
+        self.assertEqual(alerts.plan(data, NOW), ([], NOW + 60))
+        self.assertEqual(alerts.plan({'calendar': {**event, 'quiet': -1}}, NOW), ([], None))
+        self.assertEqual(alerts.plan({'calendar': {'items': [], 'quiet': 0}}, NOW), ([], None))
+
     def test_very_old_ones_stay_quiet(self):
         self.assertEqual(alerts.plan(reminder(NOW - 8 * 86400), NOW), ([], None))
 
@@ -63,12 +71,12 @@ class SaveTest(unittest.TestCase):
             alerts.FILE = Path(home) / 'x' / 'alerts.json'
             runs = []
             with mock.patch.object(alerts.subprocess, 'run', lambda args, **_: runs.append(args)):
-                for source in ('reminders', 'clock'):
+                for source in ('reminders', 'clock', 'calendar'):
                     text = json.dumps({'source': source, 'items': [{'id': 'a', 'at': 4e9, 'title': 'T'}], 'quiet': 0})
                     with mock.patch.object(sys, 'stdin', io.StringIO(text)):
                         self.assertEqual(alerts.main('save'), 0)
             data = json.loads(alerts.FILE.read_text())
-            self.assertEqual((len(data['reminders']['items']), len(data['clock']['items'])), (1, 1))
+            self.assertEqual((len(data['reminders']['items']), len(data['clock']['items']), len(data['calendar']['items'])), (1, 1, 1))
             self.assertEqual(stat.S_IMODE(os.stat(alerts.FILE).st_mode), 0o600)
             self.assertIn('--on-calendar=@4000000001', runs[-1])
             self.assertFalse(any('gdbus' in run for run in runs))

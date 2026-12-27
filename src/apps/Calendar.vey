@@ -1,0 +1,403 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { commands, system, type AppProps } from '../kernel/system'
+import { addDays, addMonths, alertAt, alertChoices, calendar, calendarStore, dayNumbers, dayOf, dayText, dropDraft, eventProblem, eventsOn, isDay, isTime, keepDraft, MAX_TEXT, MAX_TITLE, monthGrid, moveStart, newEvent, readDay, readDraft, readTime, switchAllDay, timeOn, timeText, weekOf, type AlertChoice, type CalendarEvent, type EventInput, type StartTime } from '../kernel/calendar'
+import { useNow } from '../kernel/platform'
+import { AppPage, EmptyState } from './ui'
+import { Icon } from '../shell/icons'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
+
+type View = 'day' | 'week' | 'month'
+const VIEWS: { id: View; label: string }[] = [{ id: 'day', label: 'Day' }, { id: 'week', label: 'Week' }, { id: 'month', label: 'Month' }]
+const LONG: Intl.DateTimeFormatOptions = { weekday: 'long', month: 'long', day: 'numeric' }
+const IN_MONTH = 3
+const SAYS_AM_PM = /[ap]/i.test(timeText('16:57'))
+# How many lines fit under the number of a day this high. The sizes are those of .cal-chip and .cal-date in styles.vey.
+const linesIn = (height: number) => Math.max(1, Math.floor((height - 31) / 19))
+fn periodText(view: View, day: string): string {
+  if view == 'month' {
+    return dayText(day, { month: 'long', year: 'numeric' })
+  }
+  if view == 'day' {
+    return dayText(day, { ...LONG, year: 'numeric' })
+  }
+  const week = weekOf(day)
+  return `${dayText(week[0])} – ${dayText(week[6], { month: 'short', day: 'numeric', year: 'numeric' })}`
+}
+const step = (view: View, day: string, by: number) => view == 'month' ? addMonths(day, by) : addDays(day, view == 'week' ? by * 7 : by)
+
+export default fn Calendar({ target, windowId }: AppProps) {
+  const events = calendarStore.use(s => s.events)
+  const loaded = calendarStore.use(s => s.loaded)
+  const today = dayOf(useNow('minute'))
+  const [view, setView] = useState<View>('month')
+  const [day, setDay] = useState(today)
+  const [editing, setEditing] = useState<{ id: string | null; event: EventInput; typed?: EventInput; from?: StartTime } | null>(null)
+  const [wanted, setWanted] = useState('')
+  const [restored, setRestored] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  const opener = useRef<HTMLElement | null>(null)
+  const follow = useRef(false)
+
+  const edit = (id: string | null, event: EventInput) => {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setEditing({ id, event })
+  }
+  const add = (on = day) => edit(null, newEvent(on))
+  const openDay = (on: string) => {
+    setDay(on)
+    setView('day')
+  }
+  const close = (show?: string) => {
+    dropDraft()
+    setEditing(null)
+    if show {
+      setDay(show)
+    }
+  }
+  # Back to where the keyboard was, once the page can be used again.
+  const open = editing != null
+  useEffect(() => {
+    if open {
+      return () => {
+        const back = opener.current
+        requestAnimationFrame(() => {
+          # Unless another event opened right away: then its title keeps the focus.
+          if not root.current?.querySelector('.cal-editor') {
+            (back?.isConnected and back != document.body ? back : root.current)?.focus({ preventScroll: true })
+          }
+        })
+      }
+    }
+  }, [open])
+
+  # Smart Search and an alert open one event: its day, and the event itself. An event you are writing is finished first.
+  useEffect(() => {
+    if target?.id {
+      setWanted(target.id)
+      commands.clearAppTarget(windowId)
+    }
+  }, [target])
+  useEffect(() => {
+    if not loaded {
+      return
+    }
+    # First whatever was being written when this window was loaded anew.
+    if not restored {
+      setRestored(true)
+      const draft = readDraft()
+      if draft {
+        setEditing(draft)
+        setDay(isDay(draft.typed.startDate) ? draft.typed.startDate : today)
+      }
+      return
+    }
+    if not wanted or open {
+      return
+    }
+    setWanted('')
+    const event = calendarStore.get().events.find(e => e.id == wanted)
+    if event {
+      openDay(event.startDate)
+      edit(event.id, event)
+    } else {
+      commands.toast('That event is no longer in your calendar.')
+    }
+  }, [wanted, open, loaded, restored])
+
+  const onKey = (e: KeyboardEvent) => {
+    const from = e.target instanceof Element ? e.target : document.body
+    const mine = root.current?.contains(from) or (from == document.body and system.get().focused == windowId)
+    if not mine or e.defaultPrevented or e.altKey or e.ctrlKey or e.metaKey or from.closest('input, textarea, select, [contenteditable="true"]') or document.querySelector('dialog[open], .scrim') {
+      return
+    }
+    const move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key]
+    if move {
+      e.preventDefault()
+      follow.current = true
+      setDay(d => addDays(d, move))
+      return
+    }
+    const onDay = from.closest('[data-day]')
+    const key = e.key.toLowerCase()
+    # On an event or another button Enter presses that button, as everywhere.
+    if key not in ['t', 'n', 'enter'] or (key == 'enter' and not onDay and from.closest('button')) {
+      return
+    }
+    e.preventDefault()
+    if e.repeat {
+      return
+    }
+    if key == 't' {
+      follow.current = true
+      setDay(today)
+    } elif key == 'n' {
+      add()
+    } else {
+      setView('day')
+    }
+  }
+  const keys = useRef(onKey)
+  keys.current = onKey
+  useEffect(() => {
+    const listen = (e: KeyboardEvent) => keys.current(e)
+    window.addEventListener('keydown', listen)
+    return () => window.removeEventListener('keydown', listen)
+  }, [])
+  useEffect(() => {
+    if follow.current {
+      follow.current = false
+      root.current?.querySelector<HTMLElement>(`[data-day="${day}"]`)?.focus()
+    }
+  }, [day])
+
+  # In a low window the month or the week scrolls. The selected day (today, when Calendar opens) is always in view.
+  useLayoutEffect(() => {
+    root.current?.querySelector('.cal-day.selected')?.scrollIntoView({ block: 'nearest' })
+  }, [view, day])
+
+  const dayButton = (d: string, label: string, count: number) => <button className="cal-date" data-day={d} tabIndex={d == day ? 0 : -1} aria-pressed={d == day} aria-current={d == today ? 'date' : undefined} aria-label={`${dayText(d, LONG)}${d == today ? ', today' : ''}, ${count == 1 ? '1 event' : `${count or 'no'} events`}`} onClick={() => setDay(d)}><span>{label}</span></button>
+  const look = (d: string) => `cal-day${d == day ? ' selected' : ''}${d == today ? ' today' : ''}`
+  return (<div className="calendar" ref={root} tabIndex={-1}>
+    <div className="calendar-page" inert={open}><AppPage title="Calendar" actions={<button className="btn" onClick={() => add()}><Icon name="plus" size={16} weight={2} />New event</button>}>
+      <div className="cal-bar">
+        <div className="cal-steps">
+          <button className="icon-btn" aria-label={`Previous ${view}`} onClick={() => setDay(step(view, day, -1))}><Icon name="back" size={18} weight={2} /></button>
+          <button className="btn ghost compact" onClick={() => setDay(today)}>Today</button>
+          <button className="icon-btn" aria-label={`Next ${view}`} onClick={() => setDay(step(view, day, 1))}><Icon name="forward" size={18} weight={2} /></button>
+        </div>
+        <h2 aria-live="polite">{periodText(view, day)}</h2>
+        <div className="segmented" role="group" aria-label="View">{VIEWS.map(v => <button key={v.id} className={view == v.id ? 'on' : ''} aria-pressed={view == v.id} onClick={() => setView(v.id)}>{v.label}</button>)}</div>
+      </div>
+      {view == 'month' and <MonthView day={day} events={events} look={look} dayButton={dayButton} select={setDay} openDay={openDay} edit={edit} />}
+      {view == 'week' and <div className="cal-week">{weekOf(day).map(d => {
+        const list = eventsOn(events, d)
+        return (<section key={d} className={look(d)} onClick={() => setDay(d)}>
+          {dayButton(d, `${dayText(d, { weekday: 'short' })} ${Number(d.slice(8))}`, list.length)}
+          {list.length ? <div className="cal-list">{list.map(e => <EventButton key={e.id} event={e} day={d} edit={edit} />)}</div>
+            : <div className="cal-none"><span className="muted small">No events</span><button className="btn ghost compact" aria-label={`Add an event on ${dayText(d, LONG)}`} onClick={() => add(d)}>Add</button></div>}
+        </section>)
+      })}</div>}
+      {view == 'day' and <DayView day={day} events={events} edit={edit} add={add} />}
+    </AppPage></div>
+    {editing and <Editor key={editing.id ?? 'new'} id={editing.id} event={editing.event} typed={editing.typed} last={editing.from} waiting={wanted != ''} close={close} />}
+  </div>)
+}
+
+type Edit = (id: string, event: EventInput) => void
+fn EventButton({ event, day, edit, place = false }: { event: CalendarEvent; day: string; edit: Edit; place?: boolean }) {
+  return (<button className={`cal-event${event.allDay ? ' all-day' : ''}`} onClick={() => edit(event.id, event)}>
+    <span className="cal-time">{timeOn(event, day)}</span>
+    <span className="cal-title">{event.title}</span>
+    {place and event.place and <span className="cal-place muted small">{event.place}</span>}
+  </button>)
+}
+interface MonthProps { day: string; events: CalendarEvent[]; look: (d: string) => string; dayButton: (d: string, label: string, count: number) => ReactNode; select: (d: string) => void; openDay: (d: string) => void; edit: Edit }
+fn MonthView({ day, events, look, dayButton, select, openDay, edit }: MonthProps) {
+  const month = day.slice(0, 7)
+  const grid = useMemo(() => monthGrid(day), [month])
+  const lists = useMemo(() => grid.map(d => eventsOn(events, d)), [grid, events])
+  # The rows share the height of the window, so a low window shows fewer titles and a truthful "+2 more".
+  const box = useRef<HTMLDivElement>(null)
+  const [lines, setLines] = useState(IN_MONTH + 1)
+  useLayoutEffect(() => {
+    const measure = () => setLines(linesIn(box.current?.querySelector('.cal-day')?.clientHeight ?? 0))
+    measure()
+    const watch = new ResizeObserver(measure)
+    watch.observe(box.current!)
+    return () => watch.disconnect()
+  }, [])
+  return (<div className="cal-month" ref={box}>
+    {grid.slice(0, 7).map(d => <div className="cal-weekday" key={d} aria-hidden="true">{dayText(d, { weekday: 'short' })}</div>)}
+    {grid.map((d, i) => {
+      const list = lists[i]
+      const shown = list.length <= Math.min(lines, IN_MONTH) ? list.length : Math.min(lines - 1, IN_MONTH)
+      return (<div key={d} className={`${look(d)}${d.startsWith(month) ? '' : ' outside'}`} onClick={() => select(d)}>
+        {dayButton(d, String(Number(d.slice(8))), list.length)}
+        {list.slice(0, shown).map(e => <button key={e.id} className={`cal-chip${e.allDay ? ' all-day' : ''}`} title={`${timeOn(e, d)} · ${e.title}`} aria-label={`${e.title}, ${timeOn(e, d)}`} onClick={() => edit(e.id, e)}>{e.title}</button>)}
+        {list.length > shown and <button className="cal-more" onClick={() => openDay(d)}>{shown ? `+${list.length - shown} more` : `${list.length} events`}</button>}
+        {list.length > 0 and <button className="cal-count" aria-label={`Open ${dayText(d)}, ${list.length} event${list.length == 1 ? '' : 's'}`} onClick={() => openDay(d)}>{list.length}</button>}
+      </div>)
+    })}
+  </div>)
+}
+fn DayView({ day, events, edit, add }: { day: string; events: CalendarEvent[]; edit: Edit; add: () => void }) {
+  const list = eventsOn(events, day)
+  if not list.length {
+    return <div className="cal-empty"><EmptyState icon="calendar" title="No events" /><button className="btn ghost" onClick={() => add()}>Add</button></div>
+  }
+  return <div className="cal-list cal-whole-day">{list.map(e => <EventButton key={e.id} event={e} day={day} edit={edit} place />)}</div>
+}
+
+# ── The editor ──────────────────────────────────────────────────────────────
+# A date or a time. In the Linux window (WebKitGTK) the ready-made boxes do not go on from the hours to the minutes, so
+# typing 1657 gave 11 PM. There it is a text box: what was typed stays until you leave it, then it is written out
+# neatly. What cannot be read is passed on as '', which stops Save, so an old value is never saved in its place.
+fn WhenField({ kind, label, value, onChange }: { kind: 'date' | 'time'; label: string; value: string; onChange: (value: string) => void }) {
+  const read = (text: string) => kind == 'date' ? readDay(text) : readTime(text, hasLinuxDesktop and SAYS_AM_PM)
+  const show = (v: string) => not hasLinuxDesktop or not v ? v : kind == 'date' ? dayNumbers(v) : timeText(v)
+  const [typed, setTyped] = useState(() => show(value))
+  const entered = useRef(false)   # the click that enters the box selects all of it, so typing replaces the old value
+  return <input className="field" type={hasLinuxDesktop ? 'text' : kind} autoComplete="off" spellCheck={false} aria-label={label} placeholder={kind == 'date' ? dayNumbers('2026-12-31') : timeText('16:57')} value={read(typed) == value ? typed : show(value)} onChange={e => {
+    setTyped(e.target.value)
+    onChange(read(e.target.value))
+  }} onFocus={e => {
+    entered.current = true
+    if hasLinuxDesktop { e.target.select() }
+  }} onClick={e => {
+    # WebKitGTK puts the cursor back after this event, so select a moment later. What someone selected by dragging stays.
+    const box = e.currentTarget
+    if entered.current and hasLinuxDesktop { setTimeout(() => { if box.selectionStart == box.selectionEnd { box.select() } }) }
+    entered.current = false
+  }} onBlur={() => { if value { setTyped(show(value)) } }} />
+}
+fn Editor({ id, event, typed, last, waiting, close }: { id: string | null; event: EventInput; typed?: EventInput; last?: StartTime; waiting: boolean; close: (show?: string) => void }) {
+  const [start] = useState<EventInput>(() => ({
+    title: event.title, allDay: event.allDay, startDate: event.startDate, startTime: isTime(event.startTime) ? event.startTime : '09:00',
+    endDate: event.endDate, endTime: isTime(event.endTime) ? event.endTime : '10:00', place: event.place, notes: event.notes, alert: event.alert,
+  }))
+  const [draft, setDraft] = useState(typed ?? start)
+  const [asking, setAsking] = useState<'' | 'discard' | 'delete'>('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const form = useRef<HTMLFormElement>(null)
+  const title = useRef<HTMLInputElement>(null)
+  const from = useRef<StartTime>(last ?? (isDay(draft.startDate) and isTime(draft.startTime) ? { startDate: draft.startDate, startTime: draft.startTime } : { startDate: start.startDate, startTime: start.startTime }))   # the last complete start
+  const otherAlert = useRef<AlertChoice>(draft.allDay ? '10min' : 'none')           # the choice for the other kind of event
+  const ready = useRef(false)   # false until the key that opened this step was let go
+  const changed = JSON.stringify(draft) != JSON.stringify(start)
+  useEffect(() => {
+    if changed {
+      keepDraft({ id, event: start, typed: draft, from: from.current })
+    } else {
+      dropDraft()
+    }
+  }, [draft])
+  const problem = eventProblem(draft)
+  const past = not problem and (alertAt(draft) ?? Infinity) <= Date.now()
+  const change = (patch: Partial<EventInput>) => {
+    setError('')
+    setDraft(d => ({ ...d, ...patch }))
+  }
+  const ask = (what: '' | 'discard' | 'delete') => {
+    ready.current = false
+    setAsking(what)
+  }
+  const leave = () => {
+    if busy {
+      return
+    }
+    if asking {
+      ask('')
+    } elif changed {
+      ask('discard')
+    } else {
+      close()
+    }
+  }
+  const setStart = (startDate: string, startTime: string) => {
+    if isDay(startDate) and isTime(startTime) {
+      const before = from.current
+      from.current = { startDate, startTime }
+      setError('')
+      setDraft(d => moveStart({ ...d, ...before }, startDate, startTime))
+    } else {
+      change({ startDate, startTime })
+    }
+  }
+  const toggleAllDay = () => {
+    const alert = otherAlert.current
+    otherAlert.current = draft.alert
+    setError('')
+    setDraft(d => ({ ...switchAllDay(d), alert }))
+  }
+  const run = async (job: () => Promise<unknown>, show?: string) => {
+    if busy {
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await job()
+      close(show)
+    } catch e {
+      setAsking('')
+      setError(e instanceof Error ? e.message : 'That did not work. Nothing was changed.')
+      setBusy(false)
+    }
+  }
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    if asking {
+      return
+    }
+    if problem {
+      setError(problem)
+      return
+    }
+    void run(() => id ? calendar.update(id, draft) : calendar.add(draft), draft.startDate)
+  }
+  useEffect(() => { title.current?.focus() }, [])
+  useEffect(() => {
+    if asking {
+      form.current?.querySelector<HTMLElement>('[data-main]')?.focus()
+      return () => title.current?.focus()
+    }
+  }, [asking])
+  const onKey = (e: KeyboardEvent) => {
+    const at = e.target instanceof Element ? e.target : document.body
+    # A click beside the form puts the focus on the page around it. An alert on top has its own keys.
+    if at != document.body and not form.current?.closest('.calendar')?.contains(at) {
+      return
+    }
+    # A held key sends the same press again and again. It may repeat letters, but never save, close, delete or answer.
+    if e.repeat and (not ready.current or e.key == 'Escape' or (e.key == 'Enter' and at.tagName != 'TEXTAREA')) {
+      e.preventDefault()
+      return
+    }
+    ready.current = true
+    if e.key == 'Escape' and not e.isComposing {
+      e.preventDefault()
+      leave()
+    }
+  }
+  const keys = useRef(onKey)
+  keys.current = onKey
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => keys.current(e)
+    window.addEventListener('keydown', down, true)
+    return () => window.removeEventListener('keydown', down, true)
+  }, [])
+  const shown = error or (problem.startsWith('The end is') ? problem : '')
+  return (<div className="scrim cal-scrim"><form ref={form} className="cal-editor" role="dialog" aria-modal="true" aria-labelledby="cal-editor-title" noValidate tabIndex={-1} onSubmit={submit}>
+    <h2 id="cal-editor-title">{id ? 'Edit event' : 'New event'}</h2>
+    <div className="cal-fields" inert={asking != ''}>
+      <input ref={title} className="field" aria-label="Title" placeholder="Title" maxLength={MAX_TITLE} value={draft.title} onChange={e => change({ title: e.target.value })} />
+      <div className="toggle-row"><span id="cal-all-day">All day</span><button type="button" role="switch" aria-checked={draft.allDay} aria-labelledby="cal-all-day" className={`switch ${draft.allDay ? 'on' : ''}`} onClick={toggleAllDay} /></div>
+      <div className="cal-when"><span>Starts</span>
+        <WhenField kind="date" label="Start date" value={draft.startDate} onChange={date => setStart(date, draft.startTime)} />
+        {not draft.allDay and <WhenField kind="time" label="Start time" value={draft.startTime} onChange={time => setStart(draft.startDate, time)} />}
+      </div>
+      <div className="cal-when"><span>Ends</span>
+        <WhenField kind="date" label="End date" value={draft.endDate} onChange={endDate => change({ endDate })} />
+        {not draft.allDay and <WhenField kind="time" label="End time" value={draft.endTime} onChange={endTime => change({ endTime })} />}
+      </div>
+      <label className="cal-when"><span>Alert</span><select className="field" value={draft.alert} onChange={e => change({ alert: e.target.value as AlertChoice })}>{alertChoices(draft.allDay).map(a => <option key={a.id} value={a.id}>{a.label}</option>)}</select></label>
+      {past and <p className="muted small">This alert time is already past, so it will not ring.</p>}
+      {not hasLinuxDesktop and draft.alert != 'none' and not past and <p className="muted small">It rings only while Veynor is open.</p>}
+      <input className="field" aria-label="Place" placeholder="Place" maxLength={MAX_TEXT} value={draft.place} onChange={e => change({ place: e.target.value })} />
+      <textarea className="field" aria-label="Notes" placeholder="Notes" rows={3} maxLength={MAX_TEXT} value={draft.notes} onChange={e => change({ notes: e.target.value })} />
+    </div>
+    {waiting and <p className="muted small">The other event opens when you close this one.</p>}
+    {shown and <p className="cal-error small" role="alert">{shown}</p>}
+    {/* The keys matter: without them React turns "Keep editing" into "Save" during the click, and the form saves. */}
+    {asking == 'delete' ? <div className="cal-foot" key="delete"><strong>Delete this event?</strong><span />
+        <button type="button" className="btn ghost" onClick={() => ask('')}>Cancel</button>
+        <button type="button" className="btn danger" data-main disabled={busy} onClick={() => void run(() => calendar.remove(id!))}>Delete event</button></div>
+      : asking == 'discard' ? <div className="cal-foot" key="discard"><strong>Discard your changes?</strong><span />
+        <button type="button" className="btn danger" onClick={() => close()}>Discard</button>
+        <button type="button" className="btn" data-main onClick={() => ask('')}>Keep editing</button></div>
+      : <div className="cal-foot" key="edit">{id and <button type="button" className="btn danger" disabled={busy} onClick={() => ask('delete')}>Delete</button>}<span />
+        <button type="button" className="btn ghost" disabled={busy} onClick={leave}>Cancel</button>
+        <button type="submit" className="btn" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button></div>}
+  </form></div>)
+}

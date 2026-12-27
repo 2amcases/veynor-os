@@ -33,6 +33,7 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
 const { createVault, flushVault, openVault, secureStorageFor, closeVault } = await import('../src/kernel/vault')
 const { storageFor } = await import('../src/kernel/storage')
 const { collectBackup, makeBackupFile, readBackupFile, restoreBackup } = await import('../src/kernel/backup')
+const { calendar, calendarStore } = await import('../src/kernel/calendar')
 const { buildSnapshot } = await import('../src/kernel/homeCloud')
 after(() => hooks.deregister())
 const PASS = 'three small red boats'
@@ -88,6 +89,25 @@ test('a backup brings everything back on a clean computer, and carries no sign-i
   assert.deepEqual(storageFor('clock').get('schedule', {}), { alarms: [{ time: '07:00' }] })
   assert.deepEqual(storageFor('music.library').get('state', {}), { favorites: ['song'] })
   assert.ok(not JSON.stringify([...values]).includes('hunter22-real'), 'passwords stay encrypted on the new computer')
+})
+test('calendar events are in the backup and in the sync snapshot, and come back after everything is wiped', async () => {
+  await fill()
+  const id = await calendar.add({ title: 'Science fair', allDay: true, startDate: '2030-04-02', startTime: '09:00', endDate: '2030-04-03', endTime: '10:00', place: 'School gym', notes: 'Poster', alert: 'morning' })
+  const before = calendarStore.get().events
+  assert.deepEqual(before.map(e => e.id), [id])
+  assert.deepEqual(buildSnapshot('x', true).apps?.calendar, { events: before })
+  const file = await makeBackupFile('Old laptop', PASS)
+  assert.ok(not file.includes('Science fair'))
+  await closeVault()
+  values.clear()
+  await createVault('9999')
+  await openVault('9999')
+  assert.deepEqual(calendarStore.get().events, [])
+  assert.equal((await restoreBackup((await readBackupFile(file, PASS))!)).ok, true)
+  assert.deepEqual(calendarStore.get().events, before, 'shown at once')
+  await closeVault()
+  await openVault('9999')
+  assert.deepEqual(calendarStore.get().events, before, 'and after a restart')
 })
 test('a wrong passphrase, a changed file and other files open nothing', async () => {
   const file = await makeBackupFile('Old laptop', PASS)

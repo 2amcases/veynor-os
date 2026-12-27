@@ -1,20 +1,48 @@
+import { calendarStore, checkCalendar, startText, waitingAlerts, type CalendarEvent } from './calendar'
 import { clockState } from './clock'
 import { focus, isSilenced } from './focus'
 import { remindersStore } from './reminders'
-import { onVaultOpen, vaultOpen } from './vault'
+import { flushVault, onVaultOpen, syncFromOtherWindow, vaultOpen } from './vault'
 
 # Linux desktop: reminders, timers and alarms live inside Veynor's windows, so with every window
 # closed nothing could ring. Each change is sent to the desktop, which wakes up when one is due.
-export interface AlertList { source: 'reminders' | 'clock'; items: { id: string; at: number; title: string }[]; quiet: number }
-/** Open reminders with a time. `quiet`: when Focus ends in seconds, -1 for "until turned off", 0 for not on. */
-export fn reminderAlerts(now = Date.now()): AlertList {
-  const quiet = isSilenced('reminder', now, focus.get(), 'reminders')
+export interface AlertList { source: 'reminders' | 'clock' | 'calendar'; items: { id: string; at: number; title: string }[]; quiet: number }
+# When Focus ends in seconds, -1 for "until turned off", 0 for not on.
+fn quietFor(appId: string, now: number): number {
   const until = focus.get().until
+  return not isSilenced('reminder', now, focus.get(), appId) ? 0 : until ? until / 1000 : -1
+}
+/** Open reminders with a time. */
+export fn reminderAlerts(now = Date.now()): AlertList {
   return {
     source: 'reminders',
     items: remindersStore.get().items.filter(r => not r.done and r.at != null and r.notified == null).map(r => ({ id: r.id, at: (r.at ?? 0) / 1000, title: r.title })),
-    quiet: not quiet ? 0 : until ? until / 1000 : -1,
+    quiet: quietFor('reminders', now),
   }
+}
+/** The next 200 calendar alerts. The title says when the event is, because the alert can come a day before it.
+ * veynor-alerts drops the thin space some systems put in "3:00 PM", so it is sent as a plain one. */
+export fn calendarAlerts(now = Date.now()): AlertList {
+  return {
+    source: 'calendar',
+    items: waitingAlerts(now).slice(0, 200).map(({ event, at }) => ({ id: event.id, at: at / 1000, title: `${startText(event)} · ${event.title}`.replace(/\s/g, ' ') })),
+    quiet: quietFor('calendar', now),
+  }
+}
+/** Takes the due calendar alerts for this window. Windows take turns and read what the last one saved, so one alert
+ * never rings in two of them. In Focus nothing is taken: it rings when Focus ends, even after a restart. */
+export async fn takeCalendarAlerts(late = 0, now = Date.now()): Promise<CalendarEvent[]> {
+  const due = () => vaultOpen() and not isSilenced('reminder', now, focus.get(), 'calendar') and waitingAlerts(now).some(a => a.at <= now - late)
+  if not due() {
+    return []
+  }
+  const take = async () => {
+    await syncFromOtherWindow('calendar')
+    const taken = due() ? checkCalendar(now, late) : []
+    await flushVault()
+    return taken
+  }
+  return 'locks' in navigator ? navigator.locks.request('veynor-calendar-alert', take) : take()
 }
 export fn clockAlerts(): AlertList {
   const s = clockState.get()
@@ -47,9 +75,16 @@ export fn startDesktopAlerts(post: (message: string) => void) {
       send(reminderAlerts())
     }
   }
+  const sendCalendar = () => {
+    if vaultOpen() and calendarStore.get().loaded {
+      send(calendarAlerts())
+    }
+  }
   remindersStore.subscribe(sendReminders)
+  calendarStore.subscribe(sendCalendar)
+  focus.subscribe(sendCalendar)
   focus.subscribe(sendReminders)
   clockState.subscribe(() => send(clockAlerts()))
-  onVaultOpen(() => queueMicrotask(sendReminders))
+  onVaultOpen(() => queueMicrotask(() => { sendReminders(); sendCalendar() }))
   send(clockAlerts())
 }

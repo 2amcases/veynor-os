@@ -1,0 +1,73 @@
+import { useEffect, useMemo } from 'react'
+import { calendar, calendarStore, ringing, startText, waitingAlerts } from '../kernel/calendar'
+import { playClockTone } from '../kernel/clock'
+import { takeCalendarAlerts } from '../kernel/desktopAlerts'
+import { focus, isSilenced } from '../kernel/focus'
+import { commands, system } from '../kernel/system'
+import { isLinuxLauncher } from './LinuxWorkspace'
+
+# Calendar alerts ring inside Veynor, like ReminderAlerts. App.vey runs once per open window, and an alert that one
+# window takes is gone from the others and from veynor-alerts (the desktop notification). So the window you are looking
+# at takes it at once; one behind other windows waits, which lets the desktop notification show it as well.
+const waitFor = () => document.hidden ? 10_000 : document.hasFocus() ? 0 : 3_000
+# Smart Search and other dialogs lie on top of everything, so an alert under them could not be seen or answered.
+const covered = () => isLinuxLauncher or document.querySelector('dialog[open]') != null
+export default fn CalendarAlerts() {
+  const state = calendarStore.use(s => s)
+  const locked = system.use(s => s.locked)
+  # Focus keeps alerts quiet. They are not marked as rung, so they ring when Focus ends, even after a restart.
+  const quiet = focus.use(s => isSilenced('reminder', Date.now(), s, 'calendar'))
+  useEffect(() => {
+    if locked {
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const check = () => {
+      clearTimeout(timer)
+      if not covered() {
+        void takeCalendarAlerts(waitFor())
+      }
+      # At the latest every 5 seconds, and exactly when the next one is due.
+      const next = waitingAlerts().find(a => a.at > Date.now())
+      timer = setTimeout(check, next ? Math.min(5_000, next.at - Date.now() + 20) : 5_000)
+    }
+    check()
+    document.addEventListener('visibilitychange', check)
+    window.addEventListener('focus', check)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', check)
+      window.removeEventListener('focus', check)
+    }
+  }, [locked])
+  const due = useMemo(() => ringing(state), [state])
+  const ring = due.length > 0 and not quiet and not locked
+  useEffect(() => {
+    if not ring {
+      return
+    }
+    playClockTone()
+    const tone = setInterval(playClockTone, 2000)
+    return () => clearInterval(tone)
+  }, [ring])
+  if not ring {
+    return null
+  }
+  const first = due[0]
+  # A key that was already held down when the alert appeared must not answer it.
+  return (<div className="scrim calendar-alert" role="alertdialog" aria-modal="true" aria-labelledby="calendar-alert-title" onKeyDown={e => {
+    if e.repeat {
+      e.preventDefault()
+    }
+  }}><div className="alert" key={first.id}>
+    <h3 id="calendar-alert-title">{first.title}</h3>
+    <p className="muted small">{startText(first)}{first.place ? ` · ${first.place}` : ''}{due.length > 1 ? ` · ${due.length - 1} more` : ''}</p>
+    <div className="alert-actions">
+      <button onClick={() => {
+        calendar.dismiss(first.id)
+        commands.openApp('calendar', { id: first.id })
+      }}>Open</button>
+      <button className="strong" autoFocus onClick={() => calendar.dismiss(first.id)}>OK</button>
+    </div>
+  </div></div>)
+}

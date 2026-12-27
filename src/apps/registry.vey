@@ -4,6 +4,7 @@ import type { AppDef } from '../kernel/system'
 # Each app's code loads the first time it's opened, not at boot, so the lock
 # screen appears fast no matter how many apps are installed.
 const Browser = lazy(() => import('./Browser'))
+const Calendar = lazy(() => import('./Calendar'))
 const Camera = lazy(() => import('./Camera'))
 const GestureLab = lazy(() => import('./GestureLab'))
 const CreativeSuite = lazy(() => import('./CreativeSuite'))
@@ -82,6 +83,7 @@ export const APPS: AppDef[] = [
   { id: 'journal', embeddedIn: 'notes', name: 'Journal', icon: '✦', tint: ['#ec4899', '#be185d'], component: Journal },
   { id: 'voice-journal', embeddedIn: 'notes', name: 'Voice Journal', icon: '◉', tint: ['#c084fc', '#9333ea'], component: VoiceJournal, permissions: ['microphone'] },
   { id: 'todo', name: 'Planner', icon: '✓', tint: ['#22d3ee', '#0e7490'], component: Todo },
+  { id: 'calendar', name: 'Calendar', icon: '▦', tint: ['#fb7185', '#be123c'], component: Calendar },
   { id: 'fitness', name: 'Fitness', icon: '⌁', tint: ['#4ade80', '#15803d'], component: Fitness },
   { id: 'media', name: 'Media', icon: '♫', tint: ['#c084fc', '#db2777'], component: Media },
   { id: 'music', embeddedIn: 'media', name: 'Music', icon: '♫', tint: ['#f472b6', '#db2777'], component: Music },

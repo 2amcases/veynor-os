@@ -22,6 +22,7 @@ import { checkShopStatus } from './kernel/shopApps'
 import ClockAlerts from './shell/ClockAlerts'
 import KeyboardHost from './shell/keyboard/KeyboardHost'
 import ReminderAlerts from './shell/ReminderAlerts'
+import CalendarAlerts from './shell/CalendarAlerts'
 import GestureOverlay from './shell/GestureOverlay'
 import WelcomeTour from './shell/WelcomeTour'
 import { deviceShortcut, sheetControls } from './kernel/homeScreen'
@@ -297,6 +298,7 @@ export default fn App() {
     <ClockAlerts />
     <KeyboardHost />
     {ready and not locked and <ReminderAlerts />}
+    {ready and not locked and <CalendarAlerts />}
     <div className="dimmer" style={{ opacity: dim }} aria-hidden="true" />
     {not boot.done and not hasLinuxDesktop and <BootSplash leaving={boot.leaving} />}
     {ready and not locked and searchOpen and <Suspense fallback={null}><SmartSearch /></Suspense>}

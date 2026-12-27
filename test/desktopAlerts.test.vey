@@ -22,8 +22,9 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   setItem: (key: string, value: string) => values.set(key, String(value)),
   removeItem: (key: string) => values.delete(key),
 } })
-const { reminderAlerts, clockAlerts, startDesktopAlerts } = await import('../src/kernel/desktopAlerts.vey')
+const { reminderAlerts, calendarAlerts, clockAlerts, startDesktopAlerts, takeCalendarAlerts } = await import('../src/kernel/desktopAlerts.vey')
 const { reminders } = await import('../src/kernel/reminders.vey')
+const { calendar, calendarStore, checkCalendar } = await import('../src/kernel/calendar.vey')
 const { clock } = await import('../src/kernel/clock.vey')
 const { turnFocusOn, turnFocusOff } = await import('../src/kernel/focus.vey')
 const { assistantSettings } = await import('../src/kernel/assistant.vey')
@@ -60,6 +61,58 @@ test('Focus holds reminders until it ends', () => {
   assert.ok(until > Date.now() / 1000 + 1700 and until < Date.now() / 1000 + 1900)
   turnFocusOn({})
   assert.equal(reminderAlerts().quiet, -1)
+})
+
+test('calendar alerts are sent on every change, held by Focus, and never sent while locked', async () => {
+  const event = { title: 'Dentist', allDay: false, startDate: '2033-05-18', startTime: '15:00', endDate: '2033-05-18', endTime: '16:00', place: 'Secret place', notes: 'Secret note', alert: '10min' as const }
+  const due = new Date(2033, 4, 18, 14, 50).getTime()
+  const last = () => posts.filter(p => p.source == 'calendar').at(-1) as unknown as { items: { id: string; at: number; title: string }[]; quiet: number }
+  const id = await calendar.add(event)
+  assert.deepEqual(last().items.map(i => [i.id, i.at]), [[id, due / 1000]])
+  assert.match(last().items[0].title, /May 18, 3:00 PM · Dentist$/)
+  assert.ok(not JSON.stringify(posts).includes('Secret'), 'only the title and time leave the vault')
+  turnFocusOn({})
+  assert.equal(last().quiet, -1)
+  turnFocusOff()
+  assert.equal(last().quiet, 0)
+  const count = posts.length
+  await vault.closeVault()
+  turnFocusOn({ minutes: 5 })
+  turnFocusOff()
+  assert.equal(posts.length, count, 'an empty list while locked would cancel real alerts')
+  await vault.openVault('1234')
+  assert.equal(last().items.length, 1)
+  await calendar.remove(id)
+  assert.deepEqual(last().items, [], 'deleting the last event cancels its alert')
+  await calendar.add(event)
+  assert.equal(checkCalendar(due).length, 1)
+  assert.deepEqual(last().items, [], 'one that rang here is taken back')
+  await calendar.add(event)
+  assert.equal(last().items.length, 1)
+  vault.clearAppVault('calendar')
+  assert.deepEqual([last().items, calendarStore.get().events], [[], []], 'clearing the app cancels them all')
+})
+test('Focus takes no calendar alert; it rings once when Focus ends, also when asked twice at the same moment', async () => {
+  const due = new Date(2033, 4, 18, 14, 50).getTime()
+  await calendar.add({ title: 'Dentist', allDay: false, startDate: '2033-05-18', startTime: '15:00', endDate: '2033-05-18', endTime: '16:00', place: '', notes: '', alert: '10min' })
+  turnFocusOn({})
+  assert.deepEqual(await takeCalendarAlerts(0, due), [])
+  await vault.closeVault()
+  assert.deepEqual(await takeCalendarAlerts(0, due), [], 'nothing while locked')
+  await vault.openVault('1234')
+  turnFocusOff()
+  const rang = await Promise.all([takeCalendarAlerts(0, due + 9_000), takeCalendarAlerts(0, due + 9_000)])
+  assert.deepEqual(rang.map(r => r.length).sort(), [0, 1])
+  vault.clearAppVault('calendar')
+})
+test('only the next 200 calendar alerts are sent, soonest first', async () => {
+  const day = (i: number) => `20${30 + Math.floor(i / 28)}-01-${String(i % 28 + 1).padStart(2, '0')}`
+  vault.secureStorageFor('calendar').set('events', Array.from({ length: 250 }, (_, i) => 249 - i).map(i => ({ id: `e${i}`, title: `E${i}`, allDay: true, startDate: day(i), endDate: day(i), alert: 'morning' })))
+  await vault.closeVault()
+  await vault.openVault('1234')
+  const items = calendarAlerts().items
+  assert.deepEqual([items.length, items[0].id, items[199].id], [200, 'e0', 'e199'])
+  vault.clearAppVault('calendar')
 })
 
 test('a running timer is sent, a stopped one is taken back', () => {

@@ -2,6 +2,7 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { getNativeSearchDocuments, openNative } from '../kernel/linuxApps'
 import { commands, getRegisteredApps, system } from '../kernel/system'
 import { secureStorageFor, vaultOpen } from '../kernel/vault'
+import { calendarStore } from '../kernel/calendar'
 import { filesStore } from '../kernel/files'
 import { hasLinuxDesktop } from './LinuxWorkspace'
 import { pagesStore } from '../kernel/pagesStore'
@@ -19,6 +20,7 @@ fn readCatalog() {
     entries: privateContentAvailable ? secureStorageFor('journal').get('entries', []) : [],
     tasks: privateContentAvailable ? secureStorageFor('todo').get('items', []) : [],
     reminders: privateContentAvailable ? secureStorageFor('reminders').get('items', []) : [],
+    events: privateContentAvailable ? calendarStore.get().events : [],
     files: privateContentAvailable ? filesStore.get().files.map(({ id, file }) => ({ id, name: file.name, type: file.type, size: file.size, modified: file.lastModified, path: file.webkitRelativePath })) : [],
   }), ...(unlocked ? getNativeSearchDocuments() : [])]
 }
@@ -79,10 +81,12 @@ export default fn SmartSearch() {
     const timer = setInterval(() => setCatalog(readCatalog()), 1500)
     const refresh = () => setCatalog(readCatalog())
     const unsubscribeFiles = filesStore.subscribe(refresh)
+    const unsubscribeEvents = calendarStore.subscribe(refresh)
     const unsubscribePages = pagesStore.subscribe(refresh)
     return () => {
       clearInterval(timer)
       unsubscribeFiles()
+      unsubscribeEvents()
       unsubscribePages()
     }
   }, [])
@@ -141,6 +145,6 @@ export default fn SmartSearch() {
 
 # Apps show their own icon, everything else the icon of what it is.
 fn resultIcon(result: SearchResult) {
-  const name = result.category == 'apps' ? result.appId : result.category == 'tasks' ? 'todo' : result.category == 'files' ? (result.icon == '▧' ? 'photo' : result.icon == '▷' ? 'video' : 'file') : result.category
+  const name = result.category == 'apps' ? result.appId : result.category == 'tasks' ? 'todo' : result.category == 'events' ? 'calendar' : result.category == 'files' ? (result.icon == '▧' ? 'photo' : result.icon == '▷' ? 'video' : 'file') : result.category
   return hasIcon(name) ? <Icon name={name} size={20} /> : result.icon
 }

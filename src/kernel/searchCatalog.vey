@@ -1,4 +1,5 @@
 import type { SearchDocument } from './search.vey'
+import { startText, type CalendarEvent } from './calendar.vey'
 import { fileKind, formatFileSize } from './fileFinder.vey'
 export const SEARCH_SETTINGS = [['Emergency SOS', 'sos emergency contact help safety number connection rescue'], ['Bluetooth', 'bluetooth ble wireless connect accessories devices battery'], ['Appearance', 'appearance light dark automatic theme'], ['Accent color', 'accent color custom colours buttons'], ['Wallpaper', 'background theme aurora ember tide midnight'], ['Music-reactive wallpaper', 'music reactive wallpaper microphone audio pulse equalizer sound visualization'], ['App appearance', 'color colour picker tint icons appearance'], ['Home layout', 'custom layout grid dense list homescreen'], ['Home folders', 'folders organize apps homescreen'], ['App volume', 'sound audio per app volume mixer'], ['Startup apps', 'startup boot launch automatic apps'], ['Keyboard', 'keyboard typing type suggestions autocorrect spelling glide swipe text shortcuts replacement learned words'], ['Passcode', 'password security unlock pin'], ['Accessibility', 'accessibility subtitles captions motion transparency eink'], ['Performance', 'battery optimize power motion transparency'], ['Refresh rate', 'display screen hz refresh auto rate'], ['E-ink display', 'eink e-ink paper kindle grayscale high contrast display reader'], ['Performance limits', 'performance limits tuning laptop pc profile battery saver balanced windows threads cpu'], ['Bottleneck check', 'bottleneck slow lag diagnose fps cpu memory check speed'], ['Software update', 'software system os over the air ota update restart install new version veynor'], ['Driver updates', 'drivers update graphics audio runtime firmware hardware'], ['Home cloud sync', 'sync cloud home server backup devices passphrase'], ['Computer sync', 'computer computers multi device work across handoff merge desktop displays usb c usb-c thunderbolt'], ['Ecosystem', 'ecosystem handoff continuity devices links bridge presence trusted origins'], ['Assistant', 'assistant ai online answers voice server endpoint streaming'], ['Veynor Plus', 'membership subscription premium billing upgrade plans square'], ['Storage', 'space disk cleanup cache files memory'], ['Backup & restore', 'backup restore file export import passphrase encrypted save copy everything'], ['Auto-lock', 'timeout idle lock security'], ['Privacy · analytics', 'privacy analytics tracking telemetry'], ['Privacy · app permissions', 'privacy permissions camera microphone location'], ['About this device', 'device version platform information']] as const
 const APP_KEYWORDS: Record<string, string> = {
@@ -8,6 +9,7 @@ const APP_KEYWORDS: Record<string, string> = {
   clock: 'time alarm timer stopwatch',
   calculator: 'math calculate arithmetic',
   chess: 'chess game board pieces play two player strategy checkmate',
+  calendar: 'calendar events appointments schedule agenda day week month dates birthday',
   todo: 'planner todo to do tasks routines calendar work focus blocks reminders clock alarm timer calculator',
   notes: 'write writing memo tags journal diary voice entries',
   'gesture-lab': 'hand gestures tracking calibration pinch camera pointer scroll settings',
@@ -48,6 +50,7 @@ interface CatalogInput {
   entries?: unknown;
   tasks?: unknown;
   reminders?: unknown;
+  events?: CalendarEvent[];
   files?: { id: string; name: string; type: string; size: number; modified: number; path?: string }[];
 }
 const records = (value: unknown): Record<string, unknown>[] => Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => !!item and typeof item == 'object' and typeof item.id == 'string') : []
@@ -152,6 +155,22 @@ export fn buildSearchCatalog(input: CatalogInput): SearchDocument[] {
         appId: 'reminders',
         targetId: text(r.id),
         updated: timestamp(r.at),
+      })
+    }
+  }
+  if available.has('calendar') {
+    for e in input.events ?? [] {
+      documents.push({
+        id: `event:${e.id}`,
+        category: 'events',
+        title: e.title,
+        subtitle: `Calendar · ${startText(e)}`,
+        body: [e.place, e.notes].filter(Boolean).join(' · '),
+        keywords: 'event calendar',
+        icon: '▦',
+        appId: 'calendar',
+        targetId: e.id,
+        updated: e.created,
       })
     }
   }

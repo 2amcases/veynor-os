@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
+import { after, beforeEach, test } from 'node:test'
+
+# Calendar: dates and times, what each day shows, saving in the vault, search, and alerts. No browser, no network.
+process.env.TZ = 'America/New_York'
+const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+  try {
+    return nextResolve(specifier, context)
+  } catch (error) {
+    if specifier.startsWith('.') and not /\.[a-z]+$/i.test(specifier) {
+      return nextResolve(`${specifier}.ts`, context)
+    }
+    throw error
+  }
+} })
+const values = new Map<string, string>()
+let full = false
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (index: number) => [...values.keys()][index] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => {
+    if full {
+      throw new Error('full')
+    }
+    values.set(key, String(value))
+  },
+  removeItem: (key: string) => values.delete(key),
+} })
+const vault = await import('../src/kernel/vault.vey')
+const C = await import('../src/kernel/calendar.vey')
+const { calendar, calendarStore, checkCalendar, ringing } = C
+const { buildSearchCatalog } = await import('../src/kernel/searchCatalog.vey')
+const { searchDocuments } = await import('../src/kernel/search.vey')
+type Input = Parameters<typeof calendar.add>[0]
+after(async () => {
+  await vault.closeVault()
+  hooks.deregister()
+})
+const at = (y: number, m: number, d: number, h = 0, min = 0) => new Date(y, m - 1, d, h, min).getTime()
+const LONG_AGO = at(2026, 1, 1)
+const input = (patch: Partial<Input> = {}): Input => ({ title: 'Dentist', allDay: false, startDate: '2027-03-10', startTime: '15:00', endDate: '2027-03-10', endTime: '16:00', place: 'Main Street 5', notes: 'Bring the card', alert: '10min', ...patch })
+const titles = () => calendarStore.get().events.map(e => e.title)
+const reopen = async () => {
+  await vault.closeVault()
+  assert.deepEqual(calendarStore.get().events, [], 'locking clears the events from memory')
+  assert.equal(await vault.openVault('1234'), true)
+}
+beforeEach(async () => {
+  full = false
+  await vault.closeVault()
+  values.clear()
+  await vault.createVault('1234')
+  assert.equal(await vault.openVault('1234'), true)
+  assert.deepEqual(titles(), [], 'every test starts from empty storage')
+})
+
+test('an added, an edited and a deleted event are the same after closing and opening again', async () => {
+  const id = await calendar.add(input(), LONG_AGO)
+  await calendar.add(input({ title: 'Stays' }), LONG_AGO)
+  await reopen()
+  const saved = calendarStore.get().events.find(e => e.id == id)!
+  assert.deepEqual({ ...input(), id, created: LONG_AGO, rung: null }, saved)
+  await calendar.update(id, input({ title: 'Dentist, moved', startTime: '16:30', endTime: '17:30' }), LONG_AGO)
+  await reopen()
+  assert.deepEqual(calendarStore.get().events.filter(e => e.id == id).map(e => [e.title, e.startTime, e.created]), [['Dentist, moved', '16:30', LONG_AGO]])
+  await calendar.remove(id)
+  await reopen()
+  assert.deepEqual(titles(), ['Stays'])
+})
+test('nothing readable is stored, and a locked vault refuses to save', async () => {
+  const id = await calendar.add(input(), LONG_AGO)
+  const stored = JSON.stringify([...values])
+  for word in ['Dentist', 'Main Street', 'Bring the card', '2027-03-10'] {
+    assert.ok(not stored.includes(word), `${word} is readable`)
+  }
+  await vault.closeVault()
+  await assert.rejects(calendar.add(input({ title: 'Lost' })), /Unlock/)
+  await assert.rejects(calendar.update(id, input({ title: 'Lost' })), /Unlock/)
+  await assert.rejects(calendar.remove(id), /Unlock/)
+  assert.deepEqual(checkCalendar(at(2027, 3, 10, 15)), [])
+  await vault.openVault('1234')
+  assert.deepEqual(titles(), ['Dentist'])
+})
+test('a full disk is an error, and the calendar stays as it was', async () => {
+  const id = await calendar.add(input(), LONG_AGO)
+  full = true
+  await assert.rejects(calendar.add(input({ title: 'Lost' })), /no room/)
+  await assert.rejects(calendar.remove(id), /no room/)
+  assert.deepEqual(titles(), ['Dentist'])
+  full = false
+  await reopen()
+  assert.deepEqual(titles(), ['Dentist'])
+})
+test('a broken record is not shown, and is kept when another event is saved or deleted', async () => {
+  const good = { ...input(), id: 'ok', created: 1, rung: null, later: 'a field from a newer version' }
+  const broken = [null, 7, { id: 'x' }, { ...good, id: 'y', startDate: '2027-02-30' }, { ...good, id: 'z', endDate: '2027-03-09' }, { ...good, id: 'w', startTime: '25:00' }, { ...good, id: 'i'.repeat(81) }]
+  vault.secureStorageFor('calendar').set('events', [...broken, good])
+  await reopen()
+  assert.deepEqual(titles(), ['Dentist'])
+  const id = await calendar.add(input({ title: 'New' }), LONG_AGO)
+  await calendar.update('ok', input({ title: 'Renamed' }), LONG_AGO)
+  await calendar.remove(id)
+  await reopen()
+  const raw = vault.secureStorageFor('calendar').get<unknown[]>('events', [])
+  assert.deepEqual(raw.slice(0, 7), broken)
+  assert.deepEqual([raw.length, (raw[7] as { title: string }).title, (raw[7] as { later: string }).later], [8, 'Renamed', good.later])
+  await assert.rejects(calendar.update('gone', input()), /deleted in another window/)
+})
+test('what cannot be saved says why', async () => {
+  for [patch, why] in [[{ title: '  ' }, /title/], [{ endTime: '14:59' }, /before the start/], [{ endDate: '2027-03-09' }, /before the start/], [{ allDay: true, endDate: '2027-03-09' }, /before the start/], [{ startDate: '' }, /start date/], [{ endTime: '' }, /end time/], [{ startDate: '2027-02-29' }, /start date/]] as [Partial<Input>, RegExp][] {
+    await assert.rejects(calendar.add(input(patch)), why)
+  }
+  assert.equal(C.eventProblem(input({ endTime: '15:00' })), '', 'an end equal to the start is fine')
+  assert.equal(C.eventProblem(input({ allDay: true, startTime: '15:00', endTime: '09:00' })), '', 'all day has no times to compare')
+  const id = await calendar.add(input({ title: 't'.repeat(200), notes: 'n'.repeat(3000) }), LONG_AGO)
+  const e = calendarStore.get().events.find(x => x.id == id)!
+  assert.deepEqual([e.title.length, e.notes.length], [120, 2000])
+})
+test('search finds title, place and notes, and opens that event; nothing while locked', async () => {
+  const id = await calendar.add(input(), LONG_AGO)
+  const find = (q: string, unlocked = true) => searchDocuments(buildSearchCatalog({ unlocked, apps: [{ id: 'calendar', name: 'Calendar', icon: '' }], events: calendarStore.get().events }), q, 'events').map(r => [r.appId, r.targetId])
+  for q in ['dentist', 'main street', 'bring card'] {
+    assert.deepEqual(find(q), [['calendar', id]], q)
+  }
+  assert.deepEqual(find('dentist', false), [])
+  await vault.closeVault()
+  assert.deepEqual(find('dentist'), [])
+})
+
+test('past midnight an event shows on both days, and one that ends at 12:00 AM only on its own', () => {
+  const party = input({ startDate: '2026-12-31', startTime: '23:00', endDate: '2027-01-01', endTime: '01:00' })
+  const label = (e: Input, day: string) => C.isOn(e, day) ? C.timeOn(e, day).replace(/\s/g, ' ') : null
+  assert.deepEqual(['2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02'].map(d => label(party, d)), [null, 'from 11:00 PM', 'until 1:00 AM', null])
+  assert.deepEqual(['2026-12-31', '2027-01-01'].map(d => label({ ...party, endTime: '00:00' }, d)), ['11:00 PM – 12:00 AM', null])
+  assert.equal(label(input({ startTime: '00:00', endTime: '00:00' }), '2027-03-10'), '12:00 AM')
+  const trip = input({ startDate: '2027-03-01', startTime: '08:00', endDate: '2027-03-04', endTime: '00:00' })
+  assert.deepEqual(['2027-03-01', '2027-03-02', '2027-03-03', '2027-03-04'].map(d => label(trip, d)), ['from 8:00 AM', 'All day', 'All day', null])
+  const camp = { ...trip, allDay: true }
+  assert.deepEqual(['2027-03-01', '2027-03-04', '2027-03-05'].map(d => label(camp, d)), ['All day', 'All day', null], 'the end date is included')
+})
+test('a day lists all-day events first, then by start time', async () => {
+  await calendar.add(input({ title: 'late', startTime: '18:00', endTime: '19:00' }), LONG_AGO)
+  await calendar.add(input({ title: 'early', startTime: '08:00', endTime: '19:00' }), LONG_AGO)
+  await calendar.add(input({ title: 'since yesterday', startDate: '2027-03-09', startTime: '22:00', endTime: '02:00' }), LONG_AGO)
+  await calendar.add(input({ title: 'all day', allDay: true, alert: 'none' }), LONG_AGO)
+  assert.deepEqual(C.eventsOn(calendarStore.get().events, '2027-03-10').map(e => e.title), ['all day', 'since yesterday', 'early', 'late'])
+})
+test('months, weeks and days', () => {
+  assert.equal(C.addMonths('2027-01-31', 1), '2027-02-28')
+  assert.equal(C.addMonths('2028-01-31', 1), '2028-02-29')
+  assert.equal(C.addMonths('2026-12-15', 1), '2027-01-15')
+  assert.equal(C.addMonths('2027-01-15', -1), '2026-12-15')
+  assert.equal(C.addMonths('2028-02-29', 12), '2029-02-28')
+  assert.equal(C.addDays('2028-02-28', 1), '2028-02-29')
+  assert.equal(C.addDays('2026-12-31', 1), '2027-01-01')
+  assert.deepEqual(C.weekOf('2027-01-01'), ['2026-12-27', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02'])
+  # May 2027 starts on a Saturday and needs all six weeks.
+  const may = C.monthGrid('2027-05-20')
+  assert.deepEqual([may.length, new Set(may).size, may[0], may[6], may[36], may[41]], [42, 42, '2027-04-25', '2027-05-01', '2027-05-31', '2027-06-05'])
+  for (let month = '2026-01-01'; month < '2030-01-01'; month = C.addMonths(month, 1)) {
+    const grid = C.monthGrid(month)
+    assert.ok(grid.includes(month) and grid.includes(C.addDays(C.addMonths(month, 1), -1)) and C.dateOf(grid[0]).getDay() == 0, month)
+  }
+  for bad in ['2027-2-3', '2027-02-29', '0027-02-03', '2027-13-01', '', null] {
+    assert.equal(C.isDay(bad), false, String(bad))
+  }
+})
+test('on both clock-change days every day follows the last, and 2:30 AM stays as typed', async () => {
+  assert.deepEqual([C.addDays('2027-03-13', 1), C.addDays('2027-03-14', 1), C.addDays('2027-11-07', 1), C.addDays('2027-11-08', -1)], ['2027-03-14', '2027-03-15', '2027-11-08', '2027-11-07'])
+  assert.equal(new Set(C.monthGrid('2027-03-01')).size + new Set(C.monthGrid('2027-11-01')).size, 84)
+  await calendar.add(input({ startDate: '2027-03-14', startTime: '02:30', endDate: '2027-03-14', endTime: '03:30', alert: 'start' }), LONG_AGO)
+  const e = calendarStore.get().events[0]
+  assert.deepEqual([e.startTime, C.timeOn(e, '2027-03-14').replace(/\s/g, ' ')], ['02:30', '2:30 AM – 3:30 AM'])
+  assert.ok(Number.isFinite(C.alertAt(e)))
+  const moved = C.moveStart(input({ startDate: '2027-03-13', startTime: '22:00', endDate: '2027-03-13', endTime: '23:00' }), '2027-03-14', '01:30')
+  assert.deepEqual([moved.endDate, moved.endTime], ['2027-03-14', '02:30'], 'one hour on the clock')
+  # One day before a 9 AM event is 9 AM, although only 23 hours lie between them.
+  assert.equal(C.alertAt(input({ startDate: '2027-03-14', startTime: '09:00', alert: '1day' })), at(2027, 3, 13, 9))
+})
+test('3:00 PM stays 3:00 PM when the computer changes time zone', async () => {
+  await calendar.add(input(), LONG_AGO)
+  const before = C.alertAt(calendarStore.get().events[0])
+  try {
+    process.env.TZ = 'Pacific/Auckland'
+    await reopen()
+    const e = calendarStore.get().events[0]
+    assert.deepEqual([e.startDate, C.timeOn(e, '2027-03-10').replace(/\s/g, ' ')], ['2027-03-10', '3:00 PM – 4:00 PM'])
+    assert.deepEqual(C.eventsOn([e], '2027-03-09').length + C.eventsOn([e], '2027-03-11').length, 0)
+    assert.notEqual(C.alertAt(e), before)
+    assert.equal(C.alertAt(e), at(2027, 3, 10, 14, 50), 'it rings by the clock on the wall')
+  } finally {
+    process.env.TZ = 'America/New_York'
+  }
+})
+test('a new event starts at the next full hour, and its end moves with its start', () => {
+  const when = (e: Input) => [e.startDate, e.startTime, e.endDate, e.endTime]
+  assert.deepEqual(when(C.newEvent('2027-03-10', new Date(at(2027, 3, 1, 14, 20)))), ['2027-03-10', '15:00', '2027-03-10', '16:00'])
+  assert.deepEqual(when(C.newEvent('2027-03-10', new Date(at(2027, 3, 1, 22, 20)))), ['2027-03-10', '23:00', '2027-03-11', '00:00'])
+  assert.deepEqual(when(C.newEvent('2027-03-01', new Date(at(2027, 3, 1, 23, 20)))), ['2027-03-02', '00:00', '2027-03-02', '01:00'])
+  assert.deepEqual(when(C.newEvent('2027-03-10', new Date(at(2027, 3, 1, 23, 20)))), ['2027-03-10', '23:00', '2027-03-11', '00:00'])
+  assert.equal(C.newEvent('2027-03-10').alert, '10min')
+  assert.deepEqual(when(C.moveStart(input(), '2027-03-12', '23:30')), ['2027-03-12', '23:30', '2027-03-13', '00:30'])
+  assert.deepEqual(when(C.moveStart(input(), '', '15:00')), ['', '15:00', '2027-03-10', '16:00'])
+  for [typed, time] in [['4:57 PM', '16:57'], ['4:57\u202fPM', '16:57'], ['4:57 pm', '16:57'], ['457pm', '16:57'], ['457 p.m.', '16:57'], ['4pm', '16:00'], ['16:57', '16:57'], ['1657', '16:57'], ['0457', '04:57'], ['1157p', '23:57'], ['1200am', '00:00'], ['457', ''], ['16', ''], ['1660', ''], ['2457', ''], ['16:57 pm', ''], ['4:5 pm', ''], ['soon', ''], ['4:57 PM PM', ''], ['3:00 PM', '15:00'], ['3pm', '15:00'], ['12:05 am', '00:05'], ['12 pm', '12:00'], ['15:00', '15:00'], ['3', ''], ['25:00', ''], ['13 pm', ''], ['', '']] {
+    assert.equal(C.readTime(typed), time, typed)
+  }
+  for [typed, time] in [['4:00', ''], ['12:30', ''], ['1030', ''], ['4:00 pm', '16:00'], ['04:00', '04:00'], ['0400', '04:00'], ['16:57', '16:57'], ['1657', '16:57'], ['00:30', '00:30']] {
+    assert.equal(C.readTime(typed, true), time, `${typed}: morning or afternoon is not guessed`)
+  }
+  for time in ['00:00', '00:05', '09:30', '12:00', '16:57', '23:59'] {
+    assert.equal(C.readTime(C.timeText(time), true), time, 'what the box shows can be read back')
+  }
+})
+test('a typed date is read in this computer\'s order, and what the box shows can be read back', () => {
+  for [typed, day] in [['12/31/2026', '2026-12-31'], ['12312026', '2026-12-31'], ['12-31-26', '2026-12-31'], ['12 31 2026', '2026-12-31'], ['1/2/2027', '2027-01-02'], ['01022027', '2027-01-02'], ['2026-12-31', '2026-12-31'], ['20261231', '2026-12-31'], ['12/31', ''], ['1231', ''], ['31/12/2026', ''], ['2/29/2027', ''], ['12/31/202', ''], ['tomorrow', ''], ['', '']] {
+    assert.equal(C.readDay(typed), day, typed)
+  }
+  for day in ['2026-12-31', '2027-01-02', '2028-02-29'] {
+    assert.equal(C.readDay(C.dayNumbers(day)), day)
+  }
+  assert.match(C.eventProblem(input({ startTime: '' })), /can't read the start time.*4:57\sPM/)
+  assert.match(C.eventProblem(input({ endDate: '' })), /can't read the end date.*12\/31\/2026/)
+})
+test('all day on and off keeps an event that ends at 12:00 AM on its own day', () => {
+  const late = input({ startTime: '23:00', endDate: '2027-03-11', endTime: '00:00' })
+  const allDay = C.switchAllDay(late)
+  assert.deepEqual([allDay.allDay, allDay.startDate, allDay.endDate, C.eventProblem(allDay)], [true, '2027-03-10', '2027-03-10', ''])
+  assert.deepEqual(C.switchAllDay(allDay), late)
+  assert.deepEqual(C.switchAllDay(C.switchAllDay(input())), input())
+  assert.equal(C.switchAllDay(input({ endDate: '2027-03-11', endTime: '01:00' })).endDate, '2027-03-11', 'one that runs into the night covers both days')
+})
+test('an event being written survives a restart, encrypted, and is not in backup or sync', async () => {
+  const draft = { id: null, event: input({ title: '' }), typed: input({ title: 'Half typed' }) }
+  C.keepDraft(draft)
+  await reopen()
+  assert.deepEqual(C.readDraft(), draft)
+  assert.ok(not JSON.stringify([...values]).includes('Half typed'))
+  assert.ok(not JSON.stringify(vault.exportVaultData()).includes('Half typed'))
+  const from = { startDate: '2027-03-12', startTime: '15:00' }
+  C.keepDraft({ ...draft, from })
+  assert.deepEqual(C.readDraft(), { ...draft, from })
+  C.dropDraft()
+  await reopen()
+  assert.equal(C.readDraft(), null)
+  C.keepDraft(draft)
+  vault.clearAppVault('calendar')
+  assert.equal(C.readDraft(), null, 'clearing the app clears it too')
+  vault.secureStorageFor('system.calendar-draft').set('open', { typed: { title: 4 } })
+  assert.equal(C.readDraft(), null)
+})
+
+test('each alert choice rings once, at its time, and not again after OK or a restart', async () => {
+  const start = at(2027, 3, 10, 15)
+  for [alert, due] in [['start', start], ['10min', start - 600_000], ['1hour', start - 3_600_000], ['1day', at(2027, 3, 9, 15)], ['morning', at(2027, 3, 10, 9)]] as const {
+    const id = await calendar.add(input({ alert, allDay: alert == 'morning' }), LONG_AGO)
+    assert.deepEqual(checkCalendar(due - 1), [], alert)
+    assert.deepEqual(checkCalendar(due).map(e => e.id), [id], alert)
+    assert.deepEqual(ringing(calendarStore.get()).map(e => e.id), [id])
+    assert.deepEqual(checkCalendar(due + 5_000), [], 'not twice')
+    calendar.dismiss(id)
+    assert.deepEqual(ringing(calendarStore.get()), [])
+    await reopen()
+    assert.deepEqual(checkCalendar(due + 60_000), [], `${alert}: not again after a restart`)
+    await calendar.remove(id)
+  }
+  await calendar.add(input({ alert: 'none' }), LONG_AGO)
+  assert.deepEqual(checkCalendar(start), [])
+})
+test('a new time or choice arms it again, a new title does not, and delete stops it', async () => {
+  const id = await calendar.add(input(), LONG_AGO)
+  const due = at(2027, 3, 10, 14, 50)
+  assert.equal(checkCalendar(due).length, 1)
+  await calendar.update(id, input({ title: 'New name' }), due)
+  assert.deepEqual([checkCalendar(due + 1).length, ringing(calendarStore.get()).length], [0, 1])
+  await calendar.update(id, input({ alert: 'start' }), due)
+  assert.deepEqual(ringing(calendarStore.get()), [], 'the alert on screen was for the old choice')
+  assert.equal(checkCalendar(at(2027, 3, 10, 15)).length, 1)
+  await calendar.update(id, input({ startTime: '17:00', endTime: '18:00' }), due)
+  assert.equal(checkCalendar(at(2027, 3, 10, 16, 50)).length, 1)
+  await calendar.remove(id)
+  assert.deepEqual(ringing(calendarStore.get()), [], 'deleting takes the alert off the screen')
+  await calendar.remove(await calendar.add(input(), LONG_AGO))
+  assert.deepEqual(checkCalendar(at(2027, 3, 10, 15)), [])
+})
+test('it rings up to a week late, not later, and not for a time that was past when it was saved', async () => {
+  const due = at(2027, 3, 10, 14, 50)
+  await calendar.add(input(), LONG_AGO)
+  assert.deepEqual(checkCalendar(due + 7 * 86_400_000 + 1), [])
+  assert.equal(checkCalendar(due + 6 * 86_400_000).length, 1)
+  await calendar.add(input({ title: 'Typed in afterwards' }), due + 60_000)
+  assert.deepEqual(checkCalendar(due + 120_000), [])
+  await calendar.add(input({ title: 'Later' }), LONG_AGO)
+  assert.deepEqual([checkCalendar(due + 2_000, 3_000).length, checkCalendar(due + 3_000, 3_000).length], [0, 1], 'a window behind others waits')
+})

@@ -1,0 +1,338 @@
+import { createStore } from './store'
+import { flushVault, onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+
+# Calendar events, in the encrypted vault. A date is "YYYY-MM-DD" and a time is "HH:MM", exactly as typed, never a
+# moment in UTC: 3:00 PM stays 3:00 PM when the computer moves to another time zone or the clocks change.
+export type AlertChoice = 'none' | 'start' | '10min' | '1hour' | '1day' | 'morning'
+export interface EventInput { title: string; allDay: boolean; startDate: string; startTime: string; endDate: string; endTime: string; place: string; notes: string; alert: AlertChoice }
+/** `rung` names the alert that already rang (or was already past when the event was saved), so it never rings twice. */
+export interface CalendarEvent extends EventInput { id: string; created: number; rung: string | null }
+interface State { events: CalendarEvent[]; alerts: string[]; loaded: boolean }
+
+export const MAX_TITLE = 120
+export const MAX_TEXT = 2000
+export const TIMED_ALERTS: { id: AlertChoice; label: string }[] = [{ id: 'none', label: 'None' }, { id: 'start', label: 'At start' }, { id: '10min', label: '10 minutes before' }, { id: '1hour', label: '1 hour before' }, { id: '1day', label: '1 day before' }]
+export const DAY_ALERTS: { id: AlertChoice; label: string }[] = [{ id: 'none', label: 'None' }, { id: 'morning', label: '9:00 AM that day' }]
+export const alertChoices = (allDay: boolean) => allDay ? DAY_ALERTS : TIMED_ALERTS
+
+# ── Dates ───────────────────────────────────────────────────────────────────
+const two = (n: number) => String(n).padStart(2, '0')
+export const dayOf = (d: Date) => `${String(d.getFullYear()).padStart(4, '0')}-${two(d.getMonth() + 1)}-${two(d.getDate())}`
+const timeOf = (d: Date) => `${two(d.getHours())}:${two(d.getMinutes())}`
+# Noon, because in some places the clocks change at midnight and that hour does not exist.
+export fn dateOf(day: string): Date {
+  const [y, m, d] = day.split('-').map(Number)
+  return new Date(y, m - 1, d, 12)
+}
+export const isDay = (value: unknown): value is string => typeof value == 'string' and /^(19|[2-9]\d)\d\d-\d\d-\d\d$/.test(value) and dayOf(dateOf(value)) == value
+export const isTime = (value: unknown): value is string => typeof value == 'string' and /^([01]\d|2[0-3]):[0-5]\d$/.test(value)
+export fn addDays(day: string, days: number): string {
+  const d = dateOf(day)
+  d.setDate(d.getDate() + days)
+  return dayOf(d)
+}
+/** The same day of another month, or that month's last day: January 31 becomes February 28. */
+export fn addMonths(day: string, months: number): string {
+  const d = dateOf(day)
+  const last = new Date(d.getFullYear(), d.getMonth() + months + 1, 0, 12)
+  last.setDate(Math.min(d.getDate(), last.getDate()))
+  return dayOf(last)
+}
+export const weekOf = (day: string): string[] => {
+  const sunday = addDays(day, -dateOf(day).getDay())
+  return Array.from({ length: 7 }, (_, i) => addDays(sunday, i))
+}
+/** Six weeks, Sunday first, that hold the whole month of `day`. */
+export const monthGrid = (day: string): string[] => {
+  const sunday = weekOf(day.slice(0, 8) + '01')[0]
+  return Array.from({ length: 42 }, (_, i) => addDays(sunday, i))
+}
+/** A typed time as "HH:MM", or '' when it is not clear: 4:57 PM, 4:57 pm, 457pm, 4pm, 16:57 and 1657 all work.
+ * `strict`, for a box where people type on a computer that says AM and PM: 4:00 could be either, so it is not guessed. */
+export fn readTime(value: string, strict = false): string {
+  const m = value.trim().match(/^(\d{1,2}?)(?::?(\d{2}))?\s*(?:([ap])\.?(?:m\.?)?)?$/i)
+  # "4" or "457" alone could be morning or afternoon, so it is not guessed.
+  if not m or (not m[3] and not /:|^\d{4}$/.test(value.trim())) {
+    return ''
+  }
+  let hour = Number(m[1])
+  if strict and not m[3] and hour >= 1 and hour <= 12 and not m[1].startsWith('0') {
+    return ''
+  }
+  if m[3] {
+    if hour < 1 or hour > 12 {
+      return ''
+    }
+    hour = hour % 12 + (m[3].toLowerCase() == 'p' ? 12 : 0)
+  }
+  const time = `${two(hour)}:${m[2] ?? '00'}`
+  return isTime(time) ? time : ''
+}
+/** The date in numbers, the way this computer writes it: 12/31/2026. */
+export const dayNumbers = (day: string) => dateOf(day).toLocaleDateString([], { year: 'numeric', month: 'numeric', day: 'numeric' })
+/** A typed date as "YYYY-MM-DD", or '': 12/31/2026, 12-31-26, 12312026 and 2026-12-31, in this computer's order. */
+export fn readDay(value: string): string {
+  const text = value.trim()
+  const order = new Intl.DateTimeFormat([], { year: 'numeric', month: 'numeric', day: 'numeric' }).formatToParts(new Date()).map(p => p.type[0]).filter(t => 'ymd'.includes(t)).join('')
+  const read = (parts: string[], as: string) => {
+    const [y, m, d] = ['y', 'm', 'd'].map(t => parts[as.indexOf(t)] ?? '')
+    const day = `${y.length == 2 ? '20' + y : y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`
+    return isDay(day) ? day : ''
+  }
+  const parts = text.match(/^(\d+)[^\d]+(\d+)[^\d]+(\d+)[^\d]*$/)?.slice(1)
+  if parts {
+    return read(parts, parts[0].length == 4 ? 'ymd' : order)
+  }
+  if not /^\d{8}$/.test(text) {
+    return ''
+  }
+  const cut = (as: string) => {
+    let at = 0
+    return [...as].map(t => text.slice(at, at += t == 'y' ? 4 : 2))
+  }
+  return read(cut(order), order) or read(cut('ymd'), 'ymd')
+}
+# Minutes on the wall clock. No time zone is involved, so a clock change cannot stretch or shorten an event.
+const wall = (day: string, time: string) => {
+  const [y, m, d] = day.split('-').map(Number)
+  const [h, min] = time.split(':').map(Number)
+  return Date.UTC(y, m - 1, d, h, min) / 60_000
+}
+const fromWall = (minutes: number): [string, string] => {
+  const d = new Date(minutes * 60_000)
+  return [`${String(d.getUTCFullYear()).padStart(4, '0')}-${two(d.getUTCMonth() + 1)}-${two(d.getUTCDate())}`, `${two(d.getUTCHours())}:${two(d.getUTCMinutes())}`]
+}
+
+# ── One event ───────────────────────────────────────────────────────────────
+/** Starts on that day at the next full hour and lasts one hour. After 11 PM the next full hour of today is tomorrow's first. */
+export fn newEvent(day: string, now = new Date()): EventInput {
+  const next = now.getHours() + 1
+  const [startDate, startTime] = next < 24 ? [day, `${two(next)}:00`] : day == dayOf(now) ? [addDays(day, 1), '00:00'] : [day, '23:00']
+  const [endDate, endTime] = fromWall(wall(startDate, startTime) + 60)
+  return { title: '', allDay: false, startDate, startTime, endDate, endTime, place: '', notes: '', alert: '10min' }
+}
+/** Moves the start, and the end with it, so the event keeps its length. */
+export fn moveStart<T extends EventInput>(event: T, startDate: string, startTime: string): T {
+  const known = isDay(event.startDate) and isTime(event.startTime) and isDay(event.endDate) and isTime(event.endTime)
+  if not known or not isDay(startDate) or not isTime(startTime) {
+    return { ...event, startDate, startTime }
+  }
+  const [endDate, endTime] = fromWall(wall(event.endDate, event.endTime) + wall(startDate, startTime) - wall(event.startDate, event.startTime))
+  return { ...event, startDate, startTime, endDate, endTime }
+}
+/** All day includes the end date, so an event until 12:00 AM must not reach into the next day. Off gives that end back. */
+export fn switchAllDay<T extends EventInput>(e: T): T {
+  if e.endTime != '00:00' or not isDay(e.startDate) or not isDay(e.endDate) or (not e.allDay and e.endDate <= e.startDate) {
+    return { ...e, allDay: not e.allDay }
+  }
+  return { ...e, allDay: not e.allDay, endDate: addDays(e.endDate, e.allDay ? 1 : -1) }
+}
+/** Why this event cannot be saved, or ''. */
+export fn eventProblem(e: EventInput): string {
+  if not e.title.trim() {
+    return 'Give the event a title.'
+  }
+  if not isDay(e.startDate) or not isDay(e.endDate) {
+    return `Veynor can't read the ${isDay(e.startDate) ? 'end' : 'start'} date. Write it like ${dayNumbers('2026-12-31')}.`
+  }
+  if not e.allDay and (not isTime(e.startTime) or not isTime(e.endTime)) {
+    return `Veynor can't read the ${isTime(e.startTime) ? 'end' : 'start'} time. Write it like ${timeText('16:57')}.`
+  }
+  if e.endDate < e.startDate or (not e.allDay and e.endDate == e.startDate and e.endTime < e.startTime) {
+    return 'The end is before the start.'
+  }
+  return ''
+}
+fn clean(e: EventInput): EventInput {
+  return {
+    title: e.title.trim().slice(0, MAX_TITLE), allDay: e.allDay, startDate: e.startDate, startTime: e.startTime, endDate: e.endDate, endTime: e.endTime,
+    place: e.place.trim().slice(0, MAX_TEXT), notes: e.notes.trim().slice(0, MAX_TEXT), alert: alertChoices(e.allDay).some(a => a.id == e.alert) ? e.alert : 'none',
+  }
+}
+const text = (value: unknown) => typeof value == 'string' ? value : ''
+/** A stored record as an event, or null when it is broken. Broken records stay in storage, untouched. */
+export fn readEvent(raw: unknown): CalendarEvent | null {
+  if not raw or typeof raw != 'object' {
+    return null
+  }
+  const r = raw as Record<string, unknown>
+  if typeof r.id != 'string' or not r.id or r.id.length > 80 {
+    return null
+  }
+  const e = clean({ title: text(r.title), allDay: r.allDay == true, startDate: text(r.startDate), startTime: text(r.startTime), endDate: text(r.endDate), endTime: text(r.endTime), place: text(r.place), notes: text(r.notes), alert: r.alert as AlertChoice })
+  return eventProblem(e) ? null : { ...e, id: r.id, created: typeof r.created == 'number' ? r.created : 0, rung: typeof r.rung == 'string' ? r.rung : null }
+}
+
+# ── What a day shows ────────────────────────────────────────────────────────
+const runsPast = (e: EventInput) => not e.allDay and e.endDate > e.startDate
+/** An event that ends at exactly 12:00 AM is over before that day begins. */
+export fn isOn(e: EventInput, day: string): boolean {
+  return e.startDate <= day and day <= e.endDate and not (runsPast(e) and e.endTime == '00:00' and day == e.endDate)
+}
+/** All-day events first, then by the time they start on this day. */
+export fn eventsOn(events: CalendarEvent[], day: string): CalendarEvent[] {
+  const key = (e: CalendarEvent) => e.allDay ? '' : e.startDate < day ? '00:00' : e.startTime
+  return events.filter(e => isOn(e, day)).sort((a, b) => key(a).localeCompare(key(b)) or a.created - b.created or a.id.localeCompare(b.id))
+}
+# Shown on a day without a clock change, so 2:30 AM stays 2:30 AM on every day.
+export const timeText = (time: string) => {
+  const [h, m] = time.split(':').map(Number)
+  return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+}
+export const dayText = (day: string, options: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }) => dateOf(day).toLocaleDateString([], options)
+/** The time as this day's list says it: "from 11:00 PM" today, "until 1:00 AM" tomorrow. */
+export fn timeOn(e: EventInput, day: string): string {
+  const firstDay = e.startDate == day
+  const lastDay = not isOn(e, addDays(day, 1))
+  if e.allDay or (not firstDay and not lastDay) {
+    return 'All day'
+  }
+  if firstDay and lastDay {
+    return e.startDate == e.endDate and e.startTime == e.endTime ? timeText(e.startTime) : `${timeText(e.startTime)} – ${timeText(e.endTime)}`
+  }
+  if firstDay {
+    return `from ${timeText(e.startTime)}`
+  }
+  return e.endTime == '00:00' ? 'All day' : `until ${timeText(e.endTime)}`
+}
+export const startText = (e: EventInput) => e.allDay ? `${dayText(e.startDate)}, all day` : `${dayText(e.startDate)}, ${timeText(e.startTime)}`
+
+# ── Storage ─────────────────────────────────────────────────────────────────
+const store = secureStorageFor('calendar')
+export const calendarStore = createStore<State>({ events: [], alerts: [], loaded: false })
+# Everything that is stored, broken records too, so that saving one event never throws another away.
+fn stored(): unknown[] {
+  const value = store.get<unknown>('events', [])
+  return Array.isArray(value) ? value : [value]
+}
+const readable = (raw: unknown[]) => raw.map(readEvent).filter((e): e is CalendarEvent => e != null)
+onVaultOpen(() => calendarStore.set({ events: readable(stored()), loaded: true }))
+onVaultClose(() => calendarStore.set({ events: [], alerts: [], loaded: false }))
+onAppDataCleared('calendar', () => calendarStore.set({ events: [], alerts: [] }))
+fn put(raw: unknown[]) {
+  store.set('events', raw)
+  calendarStore.set({ events: readable(raw) })
+}
+const onDisk = () => localStorage.getItem('veynor-vault:data:calendar')
+/** Saves and waits until it is really stored. A full disk or a locked vault is an error the person sees. */
+async fn save(change: (raw: unknown[]) => unknown[]) {
+  if not vaultOpen() {
+    throw new Error('Unlock Veynor first. Nothing was saved.')
+  }
+  const before = stored()
+  const disk = onDisk()
+  const next = change(before)
+  put(next)
+  await flushVault()
+  # Every save is encrypted anew, so the stored text changes each time unless writing it failed.
+  if onDisk() == disk {
+    if vaultOpen() and stored() == next {
+      put(before)
+    }
+    throw new Error('This computer has no room left. Nothing was saved.')
+  }
+}
+const isEvent = (raw: unknown, id: string) => readEvent(raw)?.id == id
+fn mustExist(id: string) {
+  if vaultOpen() and not stored().some(raw => isEvent(raw, id)) {
+    throw new Error('This event was deleted in another window.')
+  }
+}
+# An alert whose time is already past when you save would ring at once, for something you just typed. It stays quiet.
+fn withAlert(e: EventInput, rung: string | null, now: number): EventInput & { rung: string | null } {
+  const at = alertAt(e)
+  return { ...e, rung: at != null and at <= now ? alertKey(e) : rung }
+}
+export const calendar = {
+  async add(input: EventInput, now = Date.now()): Promise<string> {
+    const problem = eventProblem(input)
+    if problem {
+      throw new Error(problem)
+    }
+    const id = crypto.randomUUID()
+    await save(raw => [...raw, { ...withAlert(clean(input), null, now), id, created: now }])
+    return id
+  },
+  async update(id: string, input: EventInput, now = Date.now()) {
+    const problem = eventProblem(input)
+    if problem {
+      throw new Error(problem)
+    }
+    mustExist(id)
+    const before = calendarStore.get().events.find(e => e.id == id)
+    await save(raw => raw.map(r => {
+      if not isEvent(r, id) {
+        return r
+      }
+      const old = readEvent(r)!
+      const e = clean(input)
+      # Same time and same choice: whether it already rang stays as it was. Anything else arms it again.
+      return { ...(r as object), ...(alertKey(e) == alertKey(old) ? { ...e, rung: old.rung } : withAlert(e, null, now)) }
+    }))
+    if before and alertKey(before) != alertKey(clean(input)) {
+      calendar.dismiss(id)   # an alert on screen was for the old time
+    }
+  },
+  async remove(id: string) {
+    await save(raw => raw.filter(r => not isEvent(r, id)))
+  },
+  dismiss(id: string) {
+    calendarStore.set({ alerts: calendarStore.get().alerts.filter(a => a != id) })
+  },
+}
+
+# ── The event being written ──────────────────────────────────────────────────
+# On Linux, opening an event from Smart Search or from another window's alert loads the Calendar window anew. What was
+# typed is kept here, encrypted, until it is saved or discarded. A system name, so backup and sync leave it out.
+/** The last start that could be read: the end moves by the difference to it. */
+export interface StartTime { startDate: string; startTime: string }
+export interface Draft { id: string | null; event: EventInput; typed: EventInput; from?: StartTime }
+const drafts = secureStorageFor('system.calendar-draft')
+export const keepDraft = (draft: Draft) => drafts.set('open', draft)
+export const dropDraft = () => drafts.remove('open')
+export fn readDraft(): Draft | null {
+  const d = drafts.get<Partial<Draft> | null>('open', null)
+  const isInput = (e: unknown) => !!e and typeof e == 'object' and ['title', 'startDate', 'startTime', 'endDate', 'endTime', 'place', 'notes', 'alert'].every(k => typeof (e as Record<string, unknown>)[k] == 'string')
+  return d and isInput(d.event) and isInput(d.typed) ? { id: typeof d.id == 'string' ? d.id : null, event: d.event!, typed: d.typed!, ...(isDay(d.from?.startDate) and isTime(d.from?.startTime) ? { from: d.from } : {}) } : null
+}
+onAppDataCleared('calendar', dropDraft)
+
+# ── Alerts ──────────────────────────────────────────────────────────────────
+const WEEK = 7 * 86_400_000
+/** The moment this event's alert rings, on this computer's clock now, or null. */
+export fn alertAt(e: EventInput): number | null {
+  if e.alert == 'none' {
+    return null
+  }
+  const [y, m, d] = e.startDate.split('-').map(Number)
+  const [h, min] = (e.allDay ? '09:00' : e.startTime).split(':').map(Number)
+  const at = new Date(y, m - 1, e.alert == '1day' ? d - 1 : d, h, min).getTime()
+  return e.alert == '10min' ? at - 600_000 : e.alert == '1hour' ? at - 3_600_000 : at
+}
+export const alertKey = (e: EventInput) => `${e.alert} ${e.startDate} ${e.allDay ? 'all day' : e.startTime}`
+/** Events whose alert has not rung yet, soonest first. An alert more than a week late never rings. */
+export fn waitingAlerts(now = Date.now()): { event: CalendarEvent; at: number }[] {
+  return calendarStore.get().events
+    .map(event => ({ event, at: alertAt(event) }))
+    .filter((a): a is { event: CalendarEvent; at: number } => a.at != null and a.at >= now - WEEK and a.event.rung != alertKey(a.event))
+    .sort((a, b) => a.at - b.at)
+}
+/** Marks the alerts that are due as rung and shows them. Returns the new ones. `late`: only those due this long ago. */
+export fn checkCalendar(now = Date.now(), late = 0): CalendarEvent[] {
+  if not vaultOpen() or not calendarStore.get().loaded {
+    return []
+  }
+  const due = waitingAlerts(now).filter(a => a.at <= now - late).map(a => a.event)
+  if not due.length {
+    return []
+  }
+  # If this cannot be written (full disk) it still rings now, and once more after a restart. Better twice than never.
+  put(stored().map(r => {
+    const e = due.find(x => isEvent(r, x.id))
+    return e ? { ...(r as object), rung: alertKey(e) } : r
+  }))
+  calendarStore.set({ alerts: [...new Set([...calendarStore.get().alerts, ...due.map(e => e.id)])] })
+  return due
+}
+/** The events to show in the alert: not those deleted, or moved to a later time, since they rang. */
+export const ringing = (s: State): CalendarEvent[] => s.alerts.map(id => s.events.find(e => e.id == id)).filter((e): e is CalendarEvent => !!e and e.rung == alertKey(e))
