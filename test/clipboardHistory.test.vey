@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict'
+import { after, beforeEach, test } from 'node:test'
+
+# Clipboard history: what is kept, what is never kept, and that it is encrypted. A small stand-in page plays the browser.
+const values = new Map<string, string>()
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem: (key: string, value: string) => { values.set(key, String(value)) },
+  removeItem: (key: string) => values.delete(key),
+  clear: () => values.clear(),
+} })
+class Element {
+  hidden = false
+  closest(selector: string) { return this.hidden and selector.includes('[data-no-learn]') ? this : null }
+}
+class HTMLTextAreaElement extends Element {
+  value = ''
+  selectionStart = 0
+  selectionEnd = 0
+}
+class HTMLInputElement extends HTMLTextAreaElement {}
+const secret = () => Object.assign(new Element(), { hidden: true })
+const page = new Element()
+const nothing = { isCollapsed: true, anchorNode: null as Element | null, focusNode: null as Element | null, containsNode: (_: unknown) => false, toString: () => '' }
+let selection = nothing
+let privateParts: Element[] = []
+let onStorage: (e: { key: string }) => void = () => {}
+const listeners: { kind: string; run: () => void; capture: boolean }[] = []
+const doc = {
+  activeElement: page as Element,
+  querySelectorAll: () => privateParts,
+  addEventListener: (kind: string, run: () => void, capture: boolean) => { listeners.push({ kind, run, capture }) },
+}
+Object.assign(globalThis, { Element, HTMLTextAreaElement, HTMLInputElement, document: doc, window: {
+  addEventListener: (kind: string, l: typeof onStorage) => { if kind == 'storage' { onStorage = l } },
+  getSelection: () => selection,
+} })
+const vault = await import('../src/kernel/vault.vey')
+const clip = await import('../src/kernel/clipboardHistory.vey')
+const BLOB = 'veynor-vault:data:system.clipboard'
+const settle = () => new Promise(r => setTimeout(r, 60))
+const texts = () => clip.clipboardHistory.get().items.map(i => i.text)
+const press = (kind: string) => listeners.filter(l => l.kind == kind).forEach(l => l.run())
+const select = (text: string, at = page) => { selection = { ...nothing, isCollapsed: false, anchorNode: at, focusNode: at, toString: () => text } }
+
+await vault.createVault('1234')
+await vault.openVault('1234')
+clip.startClipboardHistory()
+clip.startClipboardHistory()
+beforeEach(() => {
+  clip.clearClipboardHistory()
+  doc.activeElement = page
+  selection = nothing
+  privateParts = []
+})
+after(() => vault.closeVault())
+
+test('copy and cut in a text box are both kept, newest first', () => {
+  doc.activeElement = Object.assign(new HTMLTextAreaElement(), { value: 'hello big world', selectionStart: 0, selectionEnd: 5 })
+  press('copy')
+  doc.activeElement = Object.assign(new HTMLInputElement(), { value: 'hello big world', selectionStart: 6, selectionEnd: 9 })
+  press('cut')
+  assert.deepEqual(texts(), ['big', 'hello'])
+  assert.ok(listeners.every(l => l.capture))   // a cut must be read before the text is gone
+  assert.equal(listeners.length, 2)            // starting twice does not save twice
+})
+test('text selected on the page is kept, and nothing selected keeps nothing', () => {
+  press('copy')
+  assert.deepEqual(texts(), [])
+  select('from a page')
+  press('copy')
+  assert.deepEqual(texts(), ['from a page'])
+})
+test('nothing from a private box or page is kept', () => {
+  doc.activeElement = Object.assign(new HTMLInputElement(), { value: 'hunter2', selectionEnd: 7, hidden: true })
+  press('copy')
+  press('cut')
+  doc.activeElement = page
+  select('card number', secret())
+  press('copy')
+  # Select all: starts and ends outside, with a private part in the middle.
+  select('everything with a password in it')
+  privateParts = [secret()]
+  selection = { ...selection, containsNode: (el: unknown) => el == privateParts[0] }
+  press('copy')
+  assert.deepEqual(texts(), [])
+})
+test('keeps 20, moves a repeat to the top, and skips blank or very long text', () => {
+  for (let i = 0; i < 25; i++) { clip.rememberCopy(`copy ${i}`) }
+  assert.equal(texts().length, 20)
+  assert.equal(texts()[0], 'copy 24')
+  clip.rememberCopy('copy 10')
+  assert.equal(texts()[0], 'copy 10')
+  assert.equal(texts().filter(t => t == 'copy 10').length, 1)
+  assert.equal(texts().length, 20)
+  clip.rememberCopy('  \n ')
+  clip.rememberCopy('x'.repeat(clip.MAX_CHARS + 1))
+  assert.equal(texts()[0], 'copy 10')
+})
+test('the list is encrypted on disk, gone while locked, and back after unlocking', async () => {
+  clip.rememberCopy('my secret plan')
+  await vault.closeVault()
+  assert.ok(values.has(BLOB))
+  assert.equal([...values.values()].some(v => v.includes('secret plan')), false)
+  assert.deepEqual(texts(), [])
+  clip.rememberCopy('while locked')
+  assert.deepEqual(texts(), [])
+  await vault.openVault('1234')
+  assert.deepEqual(texts(), ['my secret plan'])
+})
+test('a copy made in another window shows up here, and Clear there clears here', async () => {
+  clip.rememberCopy('theirs')
+  await settle()
+  const theirs = values.get(BLOB)!
+  clip.clearClipboardHistory()
+  await settle()
+  const empty = values.get(BLOB)!
+  values.set(BLOB, theirs)
+  onStorage({ key: BLOB })
+  await settle()
+  assert.deepEqual(texts(), ['theirs'])
+  values.set(BLOB, empty)
+  onStorage({ key: BLOB })
+  await settle()
+  assert.deepEqual(texts(), [])
+})
+test('copied text stays out of backups and sync', () => {
+  clip.rememberCopy('not in a backup')
+  assert.equal(JSON.stringify(vault.exportVaultData(['system.sos', 'system.assistant', 'system.secondbrain', 'system.keyboard'])).includes('not in a backup'), false)
+  assert.equal(JSON.stringify(vault.exportVaultData()).includes('not in a backup'), false)
+})

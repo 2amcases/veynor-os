@@ -6,6 +6,7 @@ const sections: WorkspaceSection[] = [
   { id: 'focus', label: 'Focus', component: lazy(() => import('./FocusSettings')) },
   { id: 'vpn', label: 'VPN', component: lazy(() => import('./VpnSettings')) },
   { id: 'passwords', label: 'Passwords', component: lazy(() => import('./Passwords')) },
+  { id: 'clipboard', label: 'Clipboard', component: lazy(() => import('./ClipboardHistory')) },
   { id: 'subtitles', label: 'Accessibility', component: lazy(() => import('./Subtitles')) },
   { id: 'screen-recorder', label: 'Screen recording', component: lazy(() => import('./ScreenRecorder')) },
   { id: 'maintenance', label: 'Maintenance', component: lazy(() => import('./Maintenance')) },

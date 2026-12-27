@@ -98,7 +98,7 @@ fn money(n: number) {
 }
 export default fn Wallet() {
   const [tab, setTab] = useState<'cards' | 'finance' | 'requests'>('finance')
-  return (<AppPage title="Wallet">
+  return (<AppPage noLearn title="Wallet">
     <div className="segmented">
       <button className={tab == 'finance' ? 'on' : ''} onClick={() => setTab('finance')}>Finance</button>
       <button className={tab == 'cards' ? 'on' : ''} onClick={() => setTab('cards')}>Cards & Passes</button>

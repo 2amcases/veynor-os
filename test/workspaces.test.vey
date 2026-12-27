@@ -46,9 +46,9 @@ after(async () => {
   }
 })
 test('launcher lists shared apps while retaining every embedded utility registration', () => {
-  assert.equal(getRegisteredApps().length, 47)
+  assert.equal(getRegisteredApps().length, 48)
   assert.equal(getApps().length, 23)
-  for id in ['background-remover', 'large-photos', 'screenshot-cleaner', 'finder', 'unzipper', 'markdown-pdf', 'focus', 'vpn', 'duplicates', 'maintenance', 'screen-recorder', 'music', 'podcasts', 'audiobooks', 'steps', 'live-translate', 'subtitles', 'automation', 'voice-journal'] {
+  for id in ['background-remover', 'large-photos', 'screenshot-cleaner', 'finder', 'unzipper', 'markdown-pdf', 'focus', 'vpn', 'clipboard', 'duplicates', 'maintenance', 'screen-recorder', 'music', 'podcasts', 'audiobooks', 'steps', 'live-translate', 'subtitles', 'automation', 'voice-journal'] {
     assert.ok(getApp(id), `${id} still exists for data and shortcuts`)
     assert.equal(getApps().some(app => app.id == id), false)
   }

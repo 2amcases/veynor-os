@@ -5,7 +5,8 @@ export const WorkspaceContext = createContext<{ title: string; navigation: React
 # The large title collapses to a compact bar once the content scrolls, so a
 # phone keeps its room without losing the app name.
 export const titleCollapsed = (scrollTop: number) => scrollTop > 8
-# `noLearn` marks a whole screen as private: the on-screen keyboard offers and remembers nothing on it.
+# `noLearn` marks a whole screen as private: the on-screen keyboard offers and remembers nothing on it,
+# and nothing copied from it goes into the clipboard history.
 export fn AppPage({ title, children, actions, reveal, noLearn }: { title: string; children: ReactNode; actions?: ReactNode; reveal?: AppTarget; noLearn?: boolean }) {
   const body = useRef<HTMLDivElement>(null)
   const workspace = useContext(WorkspaceContext)

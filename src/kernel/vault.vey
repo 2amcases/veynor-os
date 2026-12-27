@@ -93,7 +93,7 @@ export fn syncFromOtherWindow(appId: string): Promise<void> {
   const seen = changes.get(appId)
   const next = (writes.get(appId) ?? Promise.resolve()).then(async () => {
     const key = dataKey
-    if not key or appId.startsWith('system.') {
+    if not key or (appId.startsWith('system.') and appId != 'system.clipboard') {
       return
     }
     const raw = localStorage.getItem(BLOB(appId))

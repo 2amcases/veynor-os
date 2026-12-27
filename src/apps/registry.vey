@@ -41,6 +41,7 @@ const Files = lazy(() => import('./Files'))
 const Finder = lazy(() => import('./Finder'))
 const Automation = lazy(() => import('./Automation'))
 const Passwords = lazy(() => import('./Passwords'))
+const ClipboardHistory = lazy(() => import('./ClipboardHistory'))
 const Translate = lazy(() => import('./Translate'))
 const LiveTranslate = lazy(() => import('./LiveTranslate'))
 const Subtitles = lazy(() => import('./Subtitles'))
@@ -91,6 +92,7 @@ export const APPS: AppDef[] = [
   { id: 'finder', embeddedIn: 'files', name: 'Finder', icon: '⌕', tint: ['#38bdf8', '#6366f1'], component: Finder },
   { id: 'automation', embeddedIn: 'todo', name: 'Routines', icon: '⚡', tint: ['#facc15', '#ea580c'], component: Automation },
   { id: 'passwords', embeddedIn: 'settings', name: 'Passwords', icon: '⚿', tint: ['#60a5fa', '#1d4ed8'], component: Passwords, permissions: ['network'] },
+  { id: 'clipboard', embeddedIn: 'settings', name: 'Clipboard', icon: '▤', tint: ['#94a3b8', '#334155'], component: ClipboardHistory },
   { id: 'translate', name: 'Translate', icon: '文', tint: ['#38bdf8', '#0369a1'], component: Translate, permissions: ['network', 'microphone'] },
   { id: 'live-translate', embeddedIn: 'translate', name: 'Live Translate', icon: '⇄', tint: ['#2dd4bf', '#0f766e'], component: LiveTranslate, permissions: ['network', 'microphone'] },
   { id: 'subtitles', embeddedIn: 'settings', name: 'Subtitles', icon: '㏄', tint: ['#fbbf24', '#b45309'], component: Subtitles, permissions: ['network'] },

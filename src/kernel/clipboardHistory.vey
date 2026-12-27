@@ -1,0 +1,74 @@
+# Clipboard history (#6 on the list of 50): the last text copied or cut in Veynor's own apps.
+# Other Linux programs, and websites and Shop apps (they run in their own frame), are never seen.
+# The list is encrypted with the passcode like notes are. The 'system.' name keeps it out of backups and Home Cloud Sync.
+import { createStore } from './store'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+
+export interface ClipEntry { id: string; text: string; at: number }
+export const MAX_ENTRIES = 20
+export const MAX_CHARS = 20_000
+# Private screens and boxes. Passwords, Wallet and VPN mark their whole page with this (AppPage noLearn).
+const PRIVATE = '[data-no-learn], input[type="password"]'
+const disk = secureStorageFor('system.clipboard')
+export const clipboardHistory = createStore<{ items: ClipEntry[] }>({ items: [] })
+
+const isEntry = (x: unknown): x is ClipEntry => !!x and typeof x == 'object' and typeof (x as ClipEntry).id == 'string' and typeof (x as ClipEntry).text == 'string' and typeof (x as ClipEntry).at == 'number'
+const reset = () => clipboardHistory.set({ items: [] })
+# Runs on unlock, and again when another Veynor window saves the list.
+onVaultOpen(() => {
+  const raw = disk.get<unknown>('items', [])
+  clipboardHistory.set({ items: (Array.isArray(raw) ? raw.filter(isEntry) : []).slice(0, MAX_ENTRIES) })
+})
+onVaultClose(reset)
+onAppDataCleared('system.clipboard', reset)
+
+fn save(items: ClipEntry[]) {
+  disk.set('items', items)
+  clipboardHistory.set({ items })
+}
+
+/** Puts text at the top of the list. The same text again moves up instead of filling the list. */
+export fn rememberCopy(text: string, at = Date.now()) {
+  if not vaultOpen() or not text.trim() or text.length > MAX_CHARS {
+    return
+  }
+  const others = clipboardHistory.get().items.filter(i => i.text != text)
+  save([{ id: crypto.randomUUID(), text, at }, ...others].slice(0, MAX_ENTRIES))
+}
+
+/** The selected text, or '' when nothing is selected or any of it is on a private screen. */
+export fn copyableSelection(): string {
+  # Text selected inside a box is not part of the page's own selection, so look at the box first.
+  const box = document.activeElement
+  if box?.closest(PRIVATE) {
+    return ''
+  }
+  if (box instanceof HTMLTextAreaElement or box instanceof HTMLInputElement) and box.selectionStart != box.selectionEnd {
+    return box.value.slice(box.selectionStart ?? 0, box.selectionEnd ?? 0)
+  }
+  const selection = window.getSelection()
+  if not selection or selection.isCollapsed {
+    return ''
+  }
+  const inside = [selection.anchorNode, selection.focusNode].some(n => (n instanceof Element ? n : n?.parentElement)?.closest(PRIVATE))
+  const across = [...document.querySelectorAll(PRIVATE)].some(el => selection.containsNode(el, true))
+  return inside or across ? '' : selection.toString()
+}
+
+let started = false
+/** Watches copy and cut in this window. The clipboard itself is not read: Veynor's Linux window does not allow that. */
+export fn startClipboardHistory() {
+  if started or typeof document == 'undefined' {
+    return
+  }
+  started = true
+  # Capture, so a cut is read before the text is gone and an app that handles the event itself cannot hide it.
+  for kind in ['copy', 'cut'] {
+    document.addEventListener(kind, () => rememberCopy(copyableSelection()), true)
+  }
+}
+
+/** Empties the list at once, in every open window. */
+export fn clearClipboardHistory() {
+  save([])
+}

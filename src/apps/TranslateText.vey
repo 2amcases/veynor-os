@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createStore } from '../kernel/store'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
+import { rememberCopy } from '../kernel/clipboardHistory'
 import { commands, type AppProps } from '../kernel/system'
 import { LANGUAGES, langName, onDeviceAvailable, translate, type Engine } from '../kernel/translate'
 import { canListen, canSpeak, listen, speak } from '../kernel/speech'
@@ -121,7 +122,10 @@ export default fn Translate({ appId }: AppProps) {
       {info and <p className="muted small" role="status">{info}</p>}
       {result and <div className="row gap">
         {canSpeak() and <button className="btn ghost" onClick={() => speak(result, to, appId)}>🔊 Listen</button>}
-        <button className="btn ghost" onClick={() => navigator.clipboard.writeText(result).then(() => commands.toast('Copied'), () => {
+        <button className="btn ghost" onClick={() => navigator.clipboard.writeText(result).then(() => {
+          rememberCopy(result)
+          commands.toast('Copied')
+        }, () => {
 
         })}>Copy</button>
       </div>}

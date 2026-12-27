@@ -15,7 +15,7 @@ export default fn VpnSettings() {
   const [open, setOpen] = useState<string | null>(null)
   const [mode, setMode] = useState<'' | 'server' | 'import'>('')
   const live = status.state != 'off'
-  return <AppPage title="VPN">
+  return <AppPage noLearn title="VPN">
     <Section label="Status">
       {supported
         ? <p role="status"><strong>{status.state == 'on' ? 'VPN is on' : status.state == 'connecting' ? 'Connecting…' : status.state == 'error' ? 'VPN problem' : 'VPN is off'}</strong>{status.state == 'on' and status.profileId ? ` · ${profiles.find(p => p.id == status.profileId)?.name ?? 'a profile'}` : ''}</p>

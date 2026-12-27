@@ -37,10 +37,12 @@ import { startEcosystem } from './kernel/ecosystem'
 import { softwareUpdates, startSoftwareUpdates } from './kernel/softwareUpdates'
 import { startInstallApp } from './kernel/installApp'
 import { startReleaseChecks } from './kernel/releaseCheck'
+import { startClipboardHistory } from './kernel/clipboardHistory'
 import type { TuningProfile } from './kernel/system'
 registerApps(APPS)
 startAutomation()
 startAntiSpy()
+startClipboardHistory()
 # The old App Garden kept its list of website shortcuts here. It is gone, so clear what it left behind.
 try { localStorage.removeItem('veynor:system.web-apps:installed') } catch {}
 void syncDevLink()

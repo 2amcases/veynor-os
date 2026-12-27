@@ -1,0 +1,34 @@
+import { clearClipboardHistory, clipboardHistory, MAX_ENTRIES, rememberCopy } from '../kernel/clipboardHistory'
+import { commands, type AppProps } from '../kernel/system'
+import { AppPage, Section } from './ui'
+
+export default fn ClipboardHistory({ target }: AppProps) {
+  const items = clipboardHistory.use(s => s.items)
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {
+      commands.toast('Could not copy. Try again.')
+      return
+    }
+    rememberCopy(text)
+    commands.toast('Copied. Paste it where you want it.')
+  }
+  return (<AppPage title="Clipboard" reveal={target} actions={<button className="btn ghost" disabled={not items.length} onClick={clearClipboardHistory}>Clear</button>}>
+    <Section label="Clipboard history">
+      {not items.length and <p className="muted small">Nothing copied yet. Copy or cut text in a Veynor app and it shows up here.</p>}
+      <div className="list">{items.map(i => (
+        <div className="list-row" key={i.id}>
+          <div className="list-title ellipsis">{i.text.trim().slice(0, 200)}</div>
+          <div className="row between">
+            <span className="muted small">{new Date(i.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>
+            <button className="btn ghost" aria-label={`Copy ${i.text.trim().slice(0, 40)}`} onClick={() => void copy(i.text)}>Copy</button>
+          </div>
+        </div>
+      ))}</div>
+    </Section>
+    <Section label="What is kept">
+      <p className="muted small">The last {MAX_ENTRIES} pieces of text you copied or cut in Veynor's own apps, encrypted on this device. Websites and other Linux programs are not seen. Nothing from Passwords, Wallet or VPN is kept.</p>
+    </Section>
+  </AppPage>)
+}

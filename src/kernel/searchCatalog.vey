@@ -28,6 +28,7 @@ const APP_KEYWORDS: Record<string, string> = {
   reminders: 'reminders remind alerts due nudges todo',
   automation: 'routines automation shortcuts automate schedule triggers',
   passwords: 'passwords logins keychain vault security accounts',
+  clipboard: 'clipboard history copy cut paste copied text',
   vpn: 'vpn wireguard private network tunnel privacy secure connection server kill switch',
   translate: 'translation language translator live call meeting interpreter',
   'live-translate': 'call meeting interpreter captions conversation translation',
