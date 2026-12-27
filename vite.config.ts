@@ -49,16 +49,23 @@ export default defineConfig({
     VitePWA({
       // Keep a downloaded update waiting until the user approves its restart.
       registerType: 'prompt',
-      includeAssets: ['icon.svg'],
+      includeAssets: ['icon.svg', 'apple-touch-icon.png'],
       manifest: {
+        id: '/',
         name: 'Veynor OS',
         short_name: 'Veynor',
-        description: 'The universal Veynor operating system shell.',
+        description: 'Your apps, notes and files in one calm place. Works offline.',
         display: 'fullscreen',
         orientation: 'any',
         background_color: '#050507',
         theme_color: '#050507',
-        icons: [{ src: 'icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+        // Phones ignore SVG icons, so they get real pictures. Android cuts the maskable one into its own shape.
+        icons: [
+          { src: 'icon-192.png', sizes: '192x192', type: 'image/png' },
+          { src: 'icon-512.png', sizes: '512x512', type: 'image/png' },
+          { src: 'icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+          { src: 'icon.svg', sizes: 'any', type: 'image/svg+xml' },
+        ],
       },
       // Whisper's 27 MB runtime (.wasm) isn't precached; only Subtitles needs
       // it, and the browser caches it the first time it's used.

@@ -154,7 +154,7 @@ echo "── first login"
 # Overlapping "xfce4-panel -r" calls pop up "Failed to restart the panel", so there must be exactly one.
 newhome 11; P="$T/bin11"; REL11="$T/rel11"; mkdir -p "$P" "$REL11" "$H/.config/autostart"; : > "$T/restarts11"
 W="$ROOT/linux/desktop/workspace"
-cp "$W/veynor-dock" "$W/veynor-fullscreen" "$LIN/"
+cp "$W/veynor-dock" "$W/veynor-fullscreen" "$W/veynor-keys" "$LIN/"
 printf 'import os, subprocess\nif os.environ.get("VEYNOR_PANEL_RESTART") != "no": subprocess.run(["xfce4-panel", "-r"])\n' > "$REL11/install-launchers.py"
 fake11() { printf '#!/bin/bash\n%s\n' "$2" > "$P/$1"; chmod +x "$P/$1"; }
 fake11 sleep 'exit 0'
@@ -213,6 +213,26 @@ for f in veynor-ai veynor-alerts; do check "$f is in the download and gets insta
 check "with no other desktop, the login screen starts Xfce (only then)" bash -c 'grep -A3 "^if \[ -z \"\$OTHER\" \]" "$1" | grep -q "user-session=xfce"' _ "$HERE/veynor-install.sh"
 
 check "the file Settings runs as admin is installed for root only, and the old copy goes" bash -c 'grep -q "sudo install -o root -g root -m 755 .*veynor-password-policy\" /usr/local/lib/veynor/" "$1" && grep -q "rm -f \"\$LIN/veynor-password-policy\"" "$1"' _ "$HERE/veynor-install.sh"
+
+echo "── Half-screen window keys"
+newhome 12; K="$T/bin12"; D12="$T/xf12"; mkdir -p "$K" "$D12"
+# A pretend xfconf that keeps each setting in a file.
+cat > "$K/xfconf-query" <<'X'
+#!/bin/bash
+while [ $# -gt 0 ]; do case "$1" in -p) p=${2//\//_}; shift;; -s) v=$2; shift;; -r) r=1;; -c|-t) shift;; esac; shift; done
+if [ -n "${r:-}" ]; then rm -f "$STORE/$p"; elif [ -n "${v:-}" ]; then echo "$v" > "$STORE/$p"; else cat "$STORE/$p" 2>/dev/null; fi
+X
+chmod +x "$K/xfconf-query"
+keys() { HOME="$H" XDG_CONFIG_HOME= STORE="$D12" PATH="$K:$PATH" sh "$ROOT/linux/desktop/workspace/veynor-keys" "$@"; }
+key12() { cat "$D12/_$1" 2>/dev/null; }
+keys >/dev/null; keys >/dev/null
+check "Windows key + arrows put a window on half the screen" [ "$(key12 'xfwm4_custom_<Super>Left') $(key12 'xfwm4_custom_<Super>Right')" = "tile_left_key tile_right_key" ]
+check "running it twice notes each key once" [ "$(wc -l < "$H/.config/veynor/keys" | tr -d ' ')" = 2 ]
+echo close_window_key > "$D12/_xfwm4_custom_<Super>Right"; keys --undo >/dev/null
+check "undo takes only Veynor's own key away" [ ! -e "$D12/_xfwm4_custom_<Super>Left" -a "$(key12 'xfwm4_custom_<Super>Right')" = close_window_key ]
+rm -f "$D12"/*; echo firefox > "$D12/_commands_custom_<Super>Left"; keys >/dev/null
+check "a key someone already uses stays theirs" [ ! -e "$D12/_xfwm4_custom_<Super>Left" -a "$(key12 'xfwm4_custom_<Super>Right')" = tile_right_key ]
+check "the keys are in the download, set at first login and removed again" bash -c 'grep -q veynor-keys "$1/build-release.sh" && grep -q "veynor-keys\"$" "$1/veynor-first-login" && grep -q "veynor-keys\" --undo" "$1/veynor-install.sh"' _ "$HERE"
 
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"

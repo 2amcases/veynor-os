@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 
 # Linux desktop: the vault moves from the passcode to a host device key, and keeps opening.
 const values = new Map<string, string>()
@@ -61,4 +62,25 @@ test('rollback needs an open vault', async () => {
   await security.ensurePasscode()
   await vault.closeVault()
   assert.equal(await security.restorePasscodeVault(security.DEFAULT_PASSCODE), false)
+})
+
+test('a new phone or browser starts with no passcode, and the person chooses it', async () => {
+  values.clear()
+  await vault.closeVault()
+  assert.equal(security.needsPasscode(), true)
+  assert.equal(await security.choosePasscode('12'), false)
+  assert.equal(security.needsPasscode(), true)
+  assert.equal(await security.choosePasscode('7391'), true)
+  assert.equal(vault.vaultOpen(), true)
+  await vault.closeVault()
+  assert.equal(await security.verifyPasscode(security.DEFAULT_PASSCODE), false)
+  assert.equal(await security.verifyPasscode('7391'), true)
+  # It can't be replaced this way later: that needs the old passcode in Settings.
+  assert.equal(await security.choosePasscode('1111'), false)
+})
+
+test('the browser version never gives someone a passcode they were not told', () => {
+  const app = readFileSync('src/App.vey', 'utf8')
+  assert.ok(app.includes('hasLinuxDesktop or not needsPasscode() ? ensurePasscode() : Promise.resolve()'))
+  assert.ok(readFileSync('src/shell/LockScreen.vey', 'utf8').includes('Choose a passcode'))
 })

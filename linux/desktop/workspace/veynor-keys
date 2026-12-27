@@ -1,0 +1,36 @@
+#!/bin/sh
+# Veynor: half-screen windows from the keyboard, for every program and not only Veynor's.
+#   Windows key + Left / Right    that half of the screen; the same keys again put the window back
+#   veynor-keys          apply      veynor-keys --undo   take only these keys away again
+# Xfce can already do this, but only on number pad keys that most laptops don't have.
+# A key you already use for something else is left alone. No admin needed.
+set -eu
+command -v xfconf-query >/dev/null || { echo "xfconf-query not found; nothing changed."; exit 1; }
+CH=xfce4-keyboard-shortcuts
+LIST="${XDG_CONFIG_HOME:-$HOME/.config}/veynor/keys"   # the keys Veynor set, so undo touches no others
+
+if [ "${1:-}" = --undo ]; then
+  [ -f "$LIST" ] || { echo "No Veynor keys to take away."; exit 0; }
+  while read -r key action; do
+    # Changed since then? Then it is yours now, and stays.
+    [ "$(xfconf-query -c $CH -p "/xfwm4/custom/$key" 2>/dev/null || true)" = "$action" ] && xfconf-query -c $CH -p "/xfwm4/custom/$key" -r || true
+  done < "$LIST"
+  rm -f "$LIST"
+  echo "Veynor's window keys are gone."
+  exit 0
+fi
+
+mkdir -p "$(dirname "$LIST")"
+set_key() {
+  now=$(xfconf-query -c $CH -p "/xfwm4/custom/$1" 2>/dev/null || true)
+  [ "$now" = "$2" ] && return 0
+  if [ -n "$now" ] || xfconf-query -c $CH -p "/commands/custom/$1" >/dev/null 2>&1; then
+    echo "You already use $1, so it stays as it is."
+    return 0
+  fi
+  xfconf-query -c $CH -p "/xfwm4/custom/$1" -n -t string -s "$2"
+  grep -qxF "$1 $2" "$LIST" 2>/dev/null || echo "$1 $2" >> "$LIST"
+}
+set_key '<Super>Left' tile_left_key
+set_key '<Super>Right' tile_right_key
+echo "Windows key + Left or Right puts a window on half the screen."

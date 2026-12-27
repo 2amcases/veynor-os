@@ -30,6 +30,17 @@ export async fn ensurePasscode() {
     }
   }
 }
+/** A brand-new phone or browser has no passcode yet, so the lock screen asks the person to choose one. */
+export const needsPasscode = () => not sec.get<unknown>('passcode', null) and not vaultExists()
+/** Saves the first passcode and opens the new, empty vault with it. */
+export async fn choosePasscode(passcode: string): Promise<boolean> {
+  if not needsPasscode() or not /^\d{4,8}$/.test(passcode) {
+    return false
+  }
+  await createVault(passcode)
+  await setPasscode(passcode)
+  return verifyPasscode(passcode)
+}
 export const passcodeLength = () => sec.get<{ length?: number } | null>('passcode', null)?.length ?? 4
 
 # Lockout after repeated failures, like a phone: 5 misses → 30s, then doubling.

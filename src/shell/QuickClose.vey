@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { commands, getApp, system } from '../kernel/system'
 import { AppGlyph } from './icons'
+import { hasLinuxDesktop } from './LinuxWorkspace'
 
 # #74 Quick tab closer. One place to see everything that's open and close it
 # in one tap: a single app, everything but this one, the minimized ones, or
@@ -27,7 +28,7 @@ export fn QuickCloseList({ onDone }: { onDone?: () => void }) {
       <button className="btn ghost" disabled={not minimized} onClick={() => run(() => commands.closeMinimized())}>Close minimized{minimized ? ` (${minimized})` : ''}</button>
       <button className="btn danger" onClick={() => run(() => commands.closeAll())}>Close all</button>
     </div>)}
-    <p className="muted small quick-close-hint">Alt+W closes the app in front, Alt+Shift+W twice closes everything, Alt+M closes minimized apps. Undo from the toast.</p>
+    <p className="muted small quick-close-hint">Alt+W closes the app in front, Alt+Shift+W twice closes everything, Alt+M closes minimized apps. Undo from the toast. {hasLinuxDesktop ? 'Windows key' : 'Alt'}+Left or Right puts a window on half the screen.</p>
   </div>)
 }
 

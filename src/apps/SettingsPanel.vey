@@ -20,7 +20,7 @@ import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
 import { OS_VERSION } from '../kernel/releaseCheck'
 import { openWelcomeTour } from '../kernel/welcomeTour'
-import { AssistantSection, BackupSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
+import { AssistantSection, BackupSection, BottleneckSection, DeveloperRows, ComputerSyncSection, DriversSection, EcosystemSection, InstallSection, EinkSection, HomeCloudSection, MusicGlowSection, MusicReactiveSection, PremiumSection, SoftwareUpdatesSection, TuningSection } from './SettingsExtras'
 export default fn Settings({ target }: AppProps) {
   const wallpaper = system.use(s => s.wallpaper)
   const appTint = system.use(s => s.appTint)
@@ -332,6 +332,7 @@ export default fn Settings({ target }: AppProps) {
     <DriversSection />
     </SettingsGroup>
     <SettingsGroup category="about">
+    {not hasLinuxDesktop and <InstallSection />}
     <SoftwareUpdatesSection />
     <Section label="About this device">
       <div className="kv"><span>System</span><span>Veynor OS {OS_VERSION}</span></div>

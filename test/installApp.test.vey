@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { existsSync, readFileSync } from 'node:fs'
+import { installWay } from '../src/kernel/installApp'
+
+const device = { ua: '', touch: 0, canAsk: false, installed: false }
+const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+const steps = (d: Partial<typeof device>) => {
+  const way = installWay({ ...device, ...d })
+  return way.kind == 'steps' ? way.steps : way.kind
+}
+
+test('each device gets the install steps it really has', () => {
+  assert.match(steps({ ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) Safari/604.1' }), /Add to Home Screen/)
+  assert.match(steps({ ua: MAC, touch: 5 }), /Add to Home Screen/)
+  assert.match(steps({ ua: MAC }), /Add to Dock/)
+  assert.match(steps({ ua: 'Mozilla/5.0 (Linux; Android 16; Pixel 10) Chrome/150.0 Mobile Safari/537.36' }), /Install app/)
+  assert.match(steps({ ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0' }), /Chrome or Edge/)
+  assert.match(steps({ ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0 Safari/537.36' }), /Install Veynor OS/)
+})
+
+test('a browser that can ask shows a button, and an installed Veynor stops offering', () => {
+  assert.equal(steps({ ua: MAC, canAsk: true }), 'button')
+  assert.equal(steps({ ua: MAC, canAsk: true, installed: true }), 'installed')
+})
+
+test('phones get real picture icons, and every icon exists', () => {
+  const config = readFileSync('vite.config.ts', 'utf8')
+  const icons = [...config.matchAll(/src: '([^']+)'/g)].map(m => m[1])
+  assert.ok(icons.includes('icon-192.png') and icons.includes('icon-512.png') and icons.includes('icon-maskable-512.png'))
+  assert.ok(readFileSync('index.html', 'utf8').includes('rel="apple-touch-icon" href="/apple-touch-icon.png"'))
+  for icon in [...icons, 'apple-touch-icon.png'] {
+    assert.ok(existsSync(`public/${icon}`), icon)
+  }
+})
+
+test('only the Linux desktop is told to run the installer', () => {
+  const settings = readFileSync('src/apps/SettingsExtras.vey', 'utf8')
+  assert.ok(settings.includes('const newer = hasLinuxDesktop and isNewer(release.newest)'))
+})

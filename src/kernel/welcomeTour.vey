@@ -10,7 +10,7 @@ export interface TourStep { title: string; body: string }
 # own window, started from the dock or the Applications menu.
 export const LINUX_STEPS: TourStep[] = [
   { title: 'Find anything', body: 'Click the V in the dock at the bottom of the screen. Type what you want, like Notes or Wallpaper, and press Enter.' },
-  { title: 'Every app is a window', body: 'Veynor apps open next to your other programs. You can also find them in the Applications menu at the top left.' },
+  { title: 'Every app is a window', body: 'Veynor apps open next to your other programs. You can also find them in the Applications menu at the top left. The Windows key with the left or right arrow puts a window on half the screen.' },
   { title: 'Make it yours', body: 'Click the gear in the dock for Settings: Wi-Fi, Bluetooth, colors and more. The search box at the top finds the rest.' },
   { title: 'Keep your things safe', body: 'Settings, then Storage, can back up your settings, notes and passwords in one encrypted file. To see this tour again, open Settings, then About.' },
 ]

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettingsLayout, SettingsGroup, isCompactWidth } from '../src/apps/SettingsLayout'
 import { AppPage, StatusNotice, titleCollapsed } from '../src/apps/ui'
@@ -84,4 +85,14 @@ test('a newer version shows on every Settings page, and never when up to date', 
   } finally {
     releases.set({ newest: null })
   }
+})
+
+test('light mode on the Linux desktop has the same control colours as in the browser', () => {
+  const css = readFileSync('src/styles.vey', 'utf8')
+  const tokens = (rule: string) => new Map([...css.slice(css.indexOf(rule)).split('}')[0].matchAll(/(--[\w-]+): ([^;]+);/g)].map(m => [m[1], m[2]] as const))
+  const linux = tokens('.os.scheme-light .linux-tool {')
+  const browser = tokens('.os.scheme-light :is(.app-full, .window')
+  assert.equal(linux.get('--seg-on'), '#ffffff')
+  assert.ok(linux.size > 15)
+  for [name, value] in linux { assert.equal(value, browser.get(name), name) }
 })

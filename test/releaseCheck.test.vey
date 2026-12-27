@@ -73,5 +73,5 @@ test('the web updater shows in a browser and never in the Linux heading', () => 
   assert.equal(updateHeading({ ...fine, checking: true }, null), 'Checking…')
   assert.equal(updateHeading({ ...fine, failed: true }, null), 'Could not check')
   const settings = readFileSync('src/apps/SettingsExtras.vey', 'utf8')
-  assert.ok(settings.includes('updateHeading(release, hasLinuxDesktop ? null : state)'))
+  assert.ok(settings.includes('hasLinuxDesktop ? updateHeading(release, null) : updateHeading({ checking: false, failed: false, newest: null, checkedAt }, state)'))
 })

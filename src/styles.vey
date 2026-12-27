@@ -1225,6 +1225,7 @@ button:active:not(:disabled) { transform: scale(0.97); }
 .pad-key { background: var(--w18); font-weight: 300; font-size: 34px; transition: background-color 0.4s ease, transform 0.22s var(--ease); }
 .pad-key:active { background: var(--w55); transition: none; }
 .passcode-title { font-size: 21px; font-weight: 600; }
+.passcode > p { max-width: 300px; margin: -8px 24px 0; text-align: center; }
 .dots span { transition: background-color 0.12s ease, transform 0.2s var(--spring); }
 .dots span.on { transform: scale(1.1); }
 
@@ -1293,6 +1294,14 @@ button:active:not(:disabled) { transform: scale(0.97); }
   --glass: rgba(255, 255, 255, 0.7); --glass-strong: rgba(255, 255, 255, 0.9);
   --mat-window: rgba(246,246,248,0.86); --mat-pop: rgba(255,255,255,0.88); --mat-bar: rgba(246,246,248,0.72); --mat-menu: rgba(246,246,248,0.62); --mat-sheet: rgba(250,250,252,0.92);
   --seg-on: #ffffff; --light-off: #c8c8cd; --placeholder: rgba(60, 60, 67, 0.5);
+  --sky: #0369a1; --sky-soft: #075985; --sky-hi: #0c4a6e; --violet-soft: #5b21b6; --violet-hi: #4c1d95;
+  --ink-2: #48484a; --ink-3: #3a3a3c; --ok: #15803d; --ok-strong: #15803d; --err: #c62828; --err-soft: #b91c1c;
+  --cyan: #0e7490; --pink-t: #be185d; --amber-t: #b45309;
+  --w04: rgba(0, 0, 0, 0.029); --w05: rgba(0, 0, 0, 0.036); --w06: rgba(0, 0, 0, 0.043); --w07: rgba(0, 0, 0, 0.05); --w08: rgba(0, 0, 0, 0.058); --w09: rgba(0, 0, 0, 0.065); --w10: rgba(0, 0, 0, 0.072); --w12: rgba(0, 0, 0, 0.086); --w14: rgba(0, 0, 0, 0.101); --w15: rgba(0, 0, 0, 0.108); --w16: rgba(0, 0, 0, 0.115); --w17: rgba(0, 0, 0, 0.122); --w18: rgba(0, 0, 0, 0.13); --w20: rgba(0, 0, 0, 0.144); --w22: rgba(0, 0, 0, 0.158); --w35: rgba(0, 0, 0, 0.252); --w40: rgba(0, 0, 0, 0.288); --w55: rgba(0, 0, 0, 0.396); --w70: rgba(0, 0, 0, 0.504); --w75: rgba(0, 0, 0, 0.54); --w92: rgba(0, 0, 0, 0.662);
+}
+/* On the Linux desktop an app is not inside a .window or .app-full, so it needs the light text and control colours here. */
+.os.scheme-light .linux-tool {
+  --seg-on: #ffffff;
   --sky: #0369a1; --sky-soft: #075985; --sky-hi: #0c4a6e; --violet-soft: #5b21b6; --violet-hi: #4c1d95;
   --ink-2: #48484a; --ink-3: #3a3a3c; --ok: #15803d; --ok-strong: #15803d; --err: #c62828; --err-soft: #b91c1c;
   --cyan: #0e7490; --pink-t: #be185d; --amber-t: #b45309;
@@ -2421,6 +2430,8 @@ body { background: #d7d8d1; letter-spacing: 0; line-height: 1.35; }
 .window:not(.focused) .light.green { background: var(--light-off); }
 .window:not(.focused) .lights:hover .light.green { background: #28c840; }
 .window.maximized { left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; border-radius: 0; }
+.window.snapped-left, .window.snapped-right { left: 0 !important; top: 0 !important; width: 50% !important; height: 100% !important; border-radius: 0; }
+.window.snapped-right { left: 50% !important; }
 .os.eink .light.green { background: #fff !important; }
 .battery .bolt { position: absolute; left: 50%; top: 50%; width: 11px; height: 11px; transform: translate(-50%, -50%); fill: #fff; stroke: rgba(0,0,0,0.7); stroke-width: 1.4; paint-order: stroke; pointer-events: none; }
 .os.eink .battery .bolt { fill: #fff; stroke: #000; }
@@ -2669,4 +2680,11 @@ body { background: #d7d8d1; letter-spacing: 0; line-height: 1.35; }
 .workflow-goal .field { flex: 1; min-width: 0; margin: 0; }
 .workflow-step { display: flex; align-items: center; gap: 12px; cursor: pointer; }
 .workflow-step input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
+/* An installed iPhone app is told its screen ends early, which leaves a strip at the bottom. 100vh is the real height. */
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone), (display-mode: fullscreen) {
+    html { height: 100vh; }
+    .os { bottom: auto; height: 100vh; }
+  }
+}
 }

@@ -1,0 +1,58 @@
+import { createStore } from './store'
+
+# Putting the browser version of Veynor OS on a device: its own icon, its own window, and it works offline.
+# Chromium browsers hand us a question to show; Safari and Firefox only have a menu, so there we explain the steps.
+interface InstallQuestion extends Event { prompt: () => Promise<unknown>; userChoice: Promise<{ outcome: string }> }
+export interface InstallDevice { ua: string; touch: number; canAsk: boolean; installed: boolean }
+export type InstallWay = { kind: 'installed' } | { kind: 'button' } | { kind: 'steps'; steps: string }
+
+/** How this device installs Veynor. iPads say they are Macs, so touch tells them apart. */
+export fn installWay({ ua, touch, canAsk, installed }: InstallDevice): InstallWay {
+  if installed { return { kind: 'installed' } }
+  if canAsk { return { kind: 'button' } }
+  if /iPhone|iPod|iPad/.test(ua) or (/Macintosh/.test(ua) and touch > 1) {
+    return { kind: 'steps', steps: 'Tap Share, then Add to Home Screen. On newer iPhones, Share is in the ••• menu and Add to Home Screen is under More. Do this before you write anything: the installed Veynor starts empty.' }
+  }
+  if /Android/.test(ua) {
+    return { kind: 'steps', steps: 'Open the browser menu, then tap Install app or Add to Home screen.' }
+  }
+  if /Macintosh/.test(ua) and /Safari\//.test(ua) and not /Chrome|Chromium|Edg|OPR/.test(ua) {
+    return { kind: 'steps', steps: 'In Safari, open the File menu and choose Add to Dock.' }
+  }
+  if /Firefox\//.test(ua) {
+    return { kind: 'steps', steps: 'Bookmark this page, or open it in Chrome or Edge to install it as an app.' }
+  }
+  return { kind: 'steps', steps: 'Open the browser menu and look for Install Veynor OS.' }
+}
+
+let question: InstallQuestion | null = null
+export const installApp = createStore<{ canAsk: boolean; installed: boolean }>({ canAsk: false, installed: false })
+let started = false
+
+export fn startInstallApp() {
+  if started or typeof window == 'undefined' { return }
+  started = true
+  const standalone = ['standalone', 'fullscreen'].some(mode => window.matchMedia(`(display-mode: ${mode})`).matches)
+  installApp.set({ installed: standalone or (navigator as Navigator & { standalone?: boolean }).standalone == true })
+  window.addEventListener('beforeinstallprompt', event => {
+    event.preventDefault()
+    question = event as InstallQuestion
+    installApp.set({ canAsk: true })
+  })
+  window.addEventListener('appinstalled', () => {
+    question = null
+    installApp.set({ canAsk: false, installed: true })
+  })
+}
+
+/** Shows the browser's own install question. It can be shown once; the browser sends a new one if it may ask again. */
+export async fn askInstall(): Promise<void> {
+  const asking = question
+  if not asking { return }
+  question = null
+  installApp.set({ canAsk: false })
+  try {
+    await asking.prompt()
+  } catch {
+  }
+}

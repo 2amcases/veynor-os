@@ -28,6 +28,7 @@ BK="$HOME/veynor-backups/install-$TS"
 WEBCAM=ask
 AI=ask
 CHECK_ONLY=no
+USER_ONLY=no
 OSR=${VEYNOR_OS_RELEASE:-/etc/os-release}
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\nVeynor install stopped: %s\nNothing else was changed.\n' "$*" >&2; exit 1; }
@@ -38,6 +39,9 @@ case "${1:-}" in
   --webcam) WEBCAM=yes ;;
   --ai) AI=yes ;;
   --check) CHECK_ONLY=yes ;;
+  # Used by the Veynor USB image (linux/image), where the packages are already in the system.
+  # It only fills in this user's home folder: no internet, no password, no questions.
+  --user-files) USER_ONLY=yes; WEBCAM=no; AI=no ;;
   --uninstall)
     say "Removing Veynor from this desktop (your files, notes and settings stay)."
     [ -x "$LIN/veynor-make-default" ] && bash "$LIN/veynor-make-default" --undo || true
@@ -56,6 +60,7 @@ case "${1:-}" in
     export VEYNOR_PANEL_RESTART=no   # several panel changes, one restart at the end
     [ -x "$LIN/veynor-dock" ] && sh "$LIN/veynor-dock" --undo || true
     [ -x "$LIN/veynor-fullscreen" ] && sh "$LIN/veynor-fullscreen" --undo || true
+    [ -x "$LIN/veynor-keys" ] && sh "$LIN/veynor-keys" --undo || true
     L=$(ls -d "$HOME"/veynor-backups/launchers-* 2>/dev/null | sort | tail -1 || true)
     [ -n "$L" ] && [ -f "$REL/rollback-launchers.py" ] && python3 "$REL/rollback-launchers.py" "$L" || true
     if pgrep -u "$(id -u)" -x xfce4-panel >/dev/null; then xfce4-panel -r || true; fi
@@ -78,6 +83,7 @@ case "$ID" in
   debian) [[ "${VERSION_ID:-0}" =~ ^(12|13)$ ]] && SUPPORTED=yes ;;
   ubuntu) [ "${VERSION_ID%%.*}" -ge 22 ] 2>/dev/null && SUPPORTED=yes ;;
 esac
+if [ "$USER_ONLY" = no ]; then
 command -v sudo >/dev/null || die "sudo is missing. As root run: apt install sudo && adduser $USER sudo, then log in again."
 (cd "$HERE" && sha256sum -c --quiet SHA256SUMS) || die "the download is damaged (checksums do not match). Download it again."
 # Connection test before touching anything: packages come from the internet.
@@ -155,6 +161,8 @@ sudo systemctl enable --now NetworkManager >/dev/null 2>&1 || true
 sudo systemctl enable --now bluetooth >/dev/null 2>&1 || true
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
 
+fi   # end of the steps --user-files skips
+
 # ── 3. Veynor files (backed up first) ──
 say "Installing Veynor"
 umask 022
@@ -176,7 +184,7 @@ install -m 755 "$FILES/veynor-workspace" "$HOME/.local/bin/veynor-workspace"
 # Ubuntu 24.04+ blocks user namespaces, which WebKit's sandbox needs, unless an AppArmor profile
 # names the program (Ubuntu does the same for its own WebKit browser). The profile names a
 # root-owned copy, so nothing running as you can borrow it; the sandbox itself stays on.
-if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+if [ "$USER_ONLY" = no ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
   sudo install -d -m 755 /usr/local/lib/veynor
   sudo install -m 755 -o root -g root "$FILES/veynor-workspace" /usr/local/lib/veynor/veynor-workspace
   sudo tee /etc/apparmor.d/veynor-workspace >/dev/null <<'AA'
@@ -198,12 +206,14 @@ exec /usr/local/lib/veynor/veynor-workspace "$@"'
   chmod 755 "$HOME/.local/bin/veynor-workspace"
   printf '%s\n' "$WRAP" > "$REL/veynor-workspace"   # install-launchers.py copies this one
 fi
-for f in veynor-dock veynor-fullscreen veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
+for f in veynor-dock veynor-fullscreen veynor-keys veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
   install -m 755 "$FILES/$f" "$LIN/$f"
 done
 # Settings runs this one as admin, so it lives where only an admin can change it (not in your home folder).
-sudo install -d -o root -g root -m 755 /usr/local/lib/veynor
-sudo install -o root -g root -m 755 "$FILES/veynor-password-policy" /usr/local/lib/veynor/veynor-password-policy
+if [ "$USER_ONLY" = no ]; then
+  sudo install -d -o root -g root -m 755 /usr/local/lib/veynor
+  sudo install -o root -g root -m 755 "$FILES/veynor-password-policy" /usr/local/lib/veynor/veynor-password-policy
+fi
 rm -f "$LIN/veynor-password-policy"
 ln -sfn "$LIN/veynor-selftest" "$HOME/.local/bin/veynor-selftest"
 ln -sfn "$LIN/veynor-make-default" "$HOME/.local/bin/veynor-make-default"
@@ -263,6 +273,8 @@ Exec=$LIN/veynor-alerts next
 OnlyShowIn=XFCE;
 NoDisplay=true
 EOF
+
+[ "$USER_ONLY" = no ] || { echo "Veynor OS $VER is set up for $USER."; exit 0; }
 
 # ── 4. Webcam hand tracking (optional) ──
 if [ "$WEBCAM" = yes ]; then

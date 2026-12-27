@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { commands } from '../kernel/system'
 import { antiTheft } from '../kernel/antiTheft'
-import { lockoutRemainingMs, passcodeLength, verifyPasscode } from '../kernel/security'
+import { choosePasscode, lockoutRemainingMs, needsPasscode, passcodeLength, verifyPasscode } from '../kernel/security'
 import { useNow } from '../kernel/platform'
 import { SOSButton } from './SOS'
 import { media, player } from '../kernel/media'
@@ -29,6 +29,12 @@ export default fn LockScreen() {
   const [shake, setShake] = useState(false)
   const [wait, setWait] = useState(lockoutRemainingMs())
   const len = passcodeLength()
+  # First start: choose a passcode, then type it once more so a slip can't lock someone out.
+  const [fresh] = useState(needsPasscode)
+  const [first, setFirst] = useState('')
+  const [mismatch, setMismatch] = useState(false)
+  const saving = useRef(false)
+  const title = not fresh ? 'Enter Passcode' : mismatch ? 'They did not match. Choose again' : first ? 'Type it again' : 'Choose a passcode'
   useEffect(() => {
     if wait <= 0 {
       return
@@ -37,7 +43,7 @@ export default fn LockScreen() {
     return () => clearInterval(t)
   }, [wait])
   const press = async (k: string) => {
-    if wait > 0 or not k {
+    if wait > 0 or saving.current or not k {
       return
     }
     if k == '⌫' {
@@ -46,6 +52,28 @@ export default fn LockScreen() {
     const next = entry + k
     setEntry(next)
     if next.length < len {
+      return
+    }
+    if fresh {
+      if not first {
+        setFirst(next)
+        setMismatch(false)
+        setTimeout(() => setEntry(''), 150)
+        return
+      }
+      if next != first {
+        setFirst('')
+        setMismatch(true)
+        setShake(true)
+        setTimeout(() => {
+          setShake(false)
+          setEntry('')
+        }, 450)
+        return
+      }
+      saving.current = true
+      if await choosePasscode(next) { commands.unlock() }
+      saving.current = false
       return
     }
     if await verifyPasscode(next) {
@@ -71,6 +99,8 @@ export default fn LockScreen() {
         press('⌫')
       } elif open and e.key == 'Escape' {
         setOpen(false)
+        setFirst('')
+        setMismatch(false)
         setEntry('')
       }
     }
@@ -84,7 +114,8 @@ export default fn LockScreen() {
     <LockNowPlaying />
     <div className="lock-hint">Tap or press Enter to unlock</div>
   </div>) : (<div className="passcode">
-    <div className="passcode-title">{wait > 0 ? `Try again in ${Math.ceil(wait / 1000)}s` : 'Enter Passcode'}</div>
+    <div className="passcode-title">{wait > 0 ? `Try again in ${Math.ceil(wait / 1000)}s` : title}</div>
+    {fresh and <p className="muted small" role="status">It locks your notes and passwords on this device. If you forget it, nobody can get them back.</p>}
     <div className={`dots ${shake ? 'shake' : ''}`}>{Array.from({ length: len }).map((_, i) => <span key={i} className={i < entry.length ? 'on' : ''} />)}</div>
     <div className="pad">{PAD.map((k, i) => (<button key={i} className={`pad-key ${k ? '' : 'blank'}`} aria-label={k == '⌫' ? 'Delete' : undefined} disabled={not k or wait > 0} onClick={e => {
       e.stopPropagation()
@@ -93,6 +124,8 @@ export default fn LockScreen() {
     <button className="text-btn" onClick={e => {
       e.stopPropagation()
       setOpen(false)
+      setFirst('')
+      setMismatch(false)
       setEntry('')
     }}>Cancel</button>
   </div>)}<div className="lock-sos"><SOSButton /></div></div>)

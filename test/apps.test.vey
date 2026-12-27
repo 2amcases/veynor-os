@@ -109,6 +109,34 @@ test('Alt+Shift+W asks first and closes everything only on a second press', () =
   assert.equal(system.get().windows.length, 0)
   setCloseOthersRouter(null)
 })
+test('a window goes to half the screen and back to exactly where it was', () => {
+  commands.unlock()
+  commands.closeAll()
+  commands.openApp('notes')
+  commands.openApp('clock')
+  const id = system.get().focused!
+  const win = () => system.get().windows.find(w => w.id == id)!
+  const other = JSON.stringify(system.get().windows.filter(w => w.id != id))
+  const before = { ...win().rect }
+  commands.snap(id, 'left')
+  assert.equal(win().snapped, 'left')
+  commands.snap(id, 'right')
+  assert.equal(win().snapped, 'right', 'straight from one half to the other')
+  commands.snap(id, 'right')
+  assert.equal(win().snapped, undefined)
+  assert.deepEqual(win().rect, before, 'the same key puts it back')
+  commands.toggleMaximize(id)
+  commands.snap(id, 'left')
+  assert.equal(win().maximized, false, 'a full-frame window can go to half')
+  commands.toggleMaximize(id)
+  assert.equal(win().snapped, undefined, 'and back to full frame')
+  commands.toggleMaximize(id)
+  commands.snap(id, 'left')
+  commands.moveWindow(id, { x: 5 })
+  assert.equal(win().snapped, undefined, 'dragging it lets go of the half')
+  assert.equal(JSON.stringify(system.get().windows.filter(w => w.id != id)), other, 'the other window never moved')
+  commands.closeAll()
+})
 const base = new Date(2026, 9, 8, 14, 30).getTime()  # Thursday 8 Oct 2026, 2:30 pm
 const at = (y: number, mo: number, d: number, h: number, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime()
 test('reminders: natural language covers relative times, clock times, days, repeats and bare titles', () => {

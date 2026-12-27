@@ -16,6 +16,7 @@ export VEYNOR_PANEL_RESTART=no
   python3 "$REL/install-launchers.py" "$REL/linux-launchers.json" "$HOME/veynor-backups/launchers-$(date +%Y%m%d-%H%M%S)"
   sh "$LIN/veynor-dock"
   sh "$LIN/veynor-fullscreen"
+  sh "$LIN/veynor-keys"
   xfce4-panel -r
   sleep 2; i=0
   while ! pgrep -u "$(id -u)" -x xfce4-panel >/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done

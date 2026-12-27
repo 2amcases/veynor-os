@@ -28,6 +28,7 @@ export interface Win {
   minimized: boolean;
   minimizedAt?: number;
   maximized?: boolean;   // fills the whole desktop area; its normal rect is kept for restoring
+  snapped?: 'left' | 'right';   // fills that half; its normal rect is kept for restoring
   z: number;
   rect: { x: number; y: number; w: number; h: number };
 }
@@ -392,10 +393,15 @@ export const commands = {
     system.set({ switcherOpen: false })
   },
   toggleMaximize(id: string) {
-    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, maximized: not w.maximized, z: ++zCounter } : w)), focused: id }))
+    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, maximized: not w.maximized, snapped: undefined, z: ++zCounter } : w)), focused: id }))
+  },
+  # Alt+Left and Alt+Right: that half of the screen. The same key again puts the window back.
+  # Only for windows Veynor draws. On the Linux desktop Xfce moves them (linux/desktop/workspace/veynor-keys).
+  snap(id: string, side: 'left' | 'right') {
+    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, maximized: false, snapped: w.snapped == side ? undefined : side } : w)) }))
   },
   moveWindow(id: string, rect: Partial<Win['rect']>) {
-    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, rect: { ...w.rect, ...rect } } : w)) }))
+    system.set(s => ({ windows: s.windows.map(w => (w.id == id ? { ...w, snapped: undefined, rect: { ...w.rect, ...rect } } : w)) }))
   },
   toggleSwitcher(open?: boolean) {
     system.set(s => ({ switcherOpen: open ?? not s.switcherOpen }))

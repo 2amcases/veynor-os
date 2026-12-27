@@ -3,10 +3,10 @@ import { commands, hasPermission, registerApps, system } from './kernel/system'
 import { isSilenced, refreshFocus, startFocusAutoReply } from './kernel/focus'
 import { watchVpn } from './kernel/vpn'
 import { device, refreshDevice } from './kernel/quickControls'
-import { ensurePasscode } from './kernel/security'
+import { ensurePasscode, needsPasscode } from './kernel/security'
 import { antiTheft } from './kernel/antiTheft'
 import { track } from './kernel/analytics'
-import { setBatteryInterval, useBattery, useFormFactor } from './kernel/platform'
+import { formFactorFor, setBatteryInterval, useBattery, useFormFactor } from './kernel/platform'
 import { APPS } from './apps/registry'
 import { WALLPAPERS, LIGHT_WALLPAPERS } from './shell/wallpapers'
 import { accentTokens, resolveScheme, useDeviceDark } from './kernel/theme'
@@ -35,6 +35,7 @@ import { startDriverChecks } from './kernel/drivers'
 import { startHomeCloud } from './kernel/homeCloud'
 import { startEcosystem } from './kernel/ecosystem'
 import { softwareUpdates, startSoftwareUpdates } from './kernel/softwareUpdates'
+import { startInstallApp } from './kernel/installApp'
 import { startReleaseChecks } from './kernel/releaseCheck'
 import type { TuningProfile } from './kernel/system'
 registerApps(APPS)
@@ -49,8 +50,12 @@ startDriverChecks()
 startHomeCloud()
 startEcosystem()
 # On Linux the installer updates Veynor. The web updater there only caches local files, which is not an update.
-if not hasLinuxDesktop { startSoftwareUpdates() }
-startReleaseChecks()
+if not hasLinuxDesktop {
+  startSoftwareUpdates()
+  startInstallApp()
+}
+# Only the Linux desktop is updated from GitHub.
+if hasLinuxDesktop { startReleaseChecks() }
 const SmartSearch = lazy(() => import('./shell/SmartSearch'))
 export default fn App() {
   const [ready, setReady] = useState(false)
@@ -129,7 +134,9 @@ export default fn App() {
     wasLocked.current = locked
   }, [locked, startupApps])
   useEffect(() => {
-    ensurePasscode().then(() => {
+    # Linux has its own login. Everywhere else a new person chooses a passcode on the lock screen.
+    const start = hasLinuxDesktop or not needsPasscode() ? ensurePasscode() : Promise.resolve()
+    start.then(() => {
       setReady(true)
       track('launch')
     })
@@ -209,6 +216,15 @@ export default fn App() {
       if event.altKey and not event.ctrlKey and not event.metaKey and event.code == 'KeyM' {
         event.preventDefault()
         commands.closeMinimized()
+      }
+      # One press, one move: a held key must not send the window back and forth. Linux has its own keys for this.
+      if not hasLinuxDesktop and event.altKey and not event.shiftKey and not event.ctrlKey and not event.metaKey and (event.code == 'ArrowLeft' or event.code == 'ArrowRight') {
+        const { focused } = system.get()
+        const typing = event.target instanceof Element and event.target.closest('input, textarea, [contenteditable="true"]')
+        if focused and formFactorFor(window.innerWidth) == 'desktop' and not typing {
+          event.preventDefault()
+          if not event.repeat { commands.snap(focused, event.code == 'ArrowLeft' ? 'left' : 'right') }
+        }
       }
     }
     window.addEventListener('keydown', shortcut)

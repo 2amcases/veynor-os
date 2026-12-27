@@ -17,6 +17,6 @@ const GROUPS: Record<string, SettingsCategory> = {
   'Storage': 'storage', 'Backup & restore': 'storage',
   'Bluetooth': 'connected', 'Wi-Fi & Bluetooth': 'connected', 'Assistant': 'connected', 'Home cloud sync': 'connected', 'Computer sync': 'connected', 'Ecosystem': 'connected',
   'Veynor Plus': 'membership', 'Membership & billing': 'membership',
-  'About this device': 'about', 'Software update': 'about',
+  'About this device': 'about', 'Software update': 'about', 'Install Veynor OS': 'about',
 }
 export const settingsCategoryFor = (label: string): SettingsCategory => GROUPS[label] ?? 'appearance'
