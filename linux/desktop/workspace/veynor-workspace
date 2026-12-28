@@ -12,6 +12,7 @@ context, so they share the same origin storage and encrypted vault.
 """
 import fcntl
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -695,6 +697,11 @@ class Workspace(Gtk.Application):
         self.style = None
         self.ai_started = False
         self.alerts_lock = threading.Lock()
+        self.printers_lock = threading.Lock()
+        self.printers_found = {}
+        self.printers_busy = ''
+        self.printers_asked = 0
+        self.printers_told = 0
         self.engine_crashes = {}
         self.gpu = True
         self.context = None
@@ -1059,6 +1066,10 @@ class Workspace(Gtk.Application):
             self.host_status()
         elif tool == 'settings' and message.startswith('host-action:'):
             self.host_action(message[len('host-action:'):])
+        elif tool == 'settings' and message == 'printers-status':
+            self.printers_status()
+        elif tool == 'settings' and message.startswith('printers-action:'):
+            self.printers_action(message[len('printers-action:'):])
         elif message.startswith('app:'):
             name, _, target = message[4:].partition('?')
             if TOOL_ID.match(name) and len(target) <= 2000:
@@ -1185,6 +1196,58 @@ class Workspace(Gtk.Application):
                         f"window.dispatchEvent(new CustomEvent('veynor-host', {{detail: {json.dumps(data)}}}))", -1, None, None, None, None, None)
                 return False
             GLib.idle_add(deliver)
+        threading.Thread(target=work, daemon=True).start()
+
+    # ── Printers (Settings → Connected services) ──
+    # The page gets names, addresses to read and random ids. It never sends an address: only an id from the last
+    # search, or the name of a printer or job that exists right now.
+    def printers_status(self, reply=None):
+        """Looks at the printers and tells Settings. With a reply this always reaches the page, whatever goes wrong."""
+        self.printers_asked += 1
+        number = self.printers_asked
+        def work():
+            try:
+                with self.printers_lock:
+                    data = printers_state(self.printers_found) if LOCAL_HOST else {'mode': 'mac'}
+            except Exception as error:   # noqa: BLE001 - without an answer the buttons would stay off
+                data = {'mode': 'local', 'service': 'error', 'detail': plain(error, 120)}
+            GLib.idle_add(self.printers_tell, number, data, reply)
+        threading.Thread(target=work, daemon=True).start()
+
+    def printers_tell(self, number, data, reply):
+        if number < self.printers_told and reply is None:
+            return False   # something newer was already shown
+        self.printers_told = max(number, self.printers_told)
+        win = self.windows.get('settings')
+        if win is not None:
+            detail = json.dumps({**data, 'busy': self.printers_busy, 'reply': reply})
+            win.get_child().evaluate_javascript(
+                f"window.dispatchEvent(new CustomEvent('veynor-printers', {{detail: {detail}}}))", -1, None, None, None, None, None)
+        return False
+
+    def printers_action(self, raw):
+        try:
+            req = json.loads(raw) if len(raw) <= 1000 else None
+        except ValueError:
+            req = None
+        action = req.get('do') if isinstance(req, dict) else None
+        if not LOCAL_HOST or action not in PRINTER_ACTIONS:
+            self.printers_status({'ok': False, 'action': '', 'code': 'refused', 'detail': ''})
+            return
+        if self.printers_busy:
+            self.printers_status({'ok': False, 'action': action, 'code': 'busy', 'detail': ''})
+            return
+        self.printers_busy = action
+        def work():
+            try:
+                code, detail = run_printer_action(req, self.printers_found)
+            except Exception as error:   # noqa: BLE001 - see above
+                code, detail = 'failed', plain(error, 120)
+            def done():
+                self.printers_busy = ''
+                self.printers_status({'ok': code in PRINTER_DONE, 'action': action, 'code': code, 'detail': detail})
+                return False
+            GLib.idle_add(done)
         threading.Thread(target=work, daemon=True).start()
 
     # ── On-device AI for workflows (optional; see veynor-ai) ──
@@ -1958,6 +2021,341 @@ def run_host_action(req):
         code, _, _ = run_cmd(['bluetoothctl', '--timeout', '15', verb, mac], 20)
         return code == 0, {'connect': 'Connected.', 'disconnect': 'Disconnected.', 'remove': 'Removed.'}[verb] if code == 0 else f'Could not {verb}.'
     return False, 'That action is not allowed.'
+
+
+# ── Printers ──
+# Reading, printing and cancelling your own jobs use the plain CUPS commands. Adding, removing, resuming and the default
+# go through cups-pk-helper, which asks for the admin password in the system's own window. Never around it.
+PRINTER_TOOLS = ('lpstat', 'lp', 'cancel', 'ippfind')
+PRINTER_ACTIONS = ('find', 'add', 'test', 'default', 'resume', 'remove', 'cancel')
+PRINTER_DONE = ('found', 'added', 'sent', 'default', 'resumed', 'removed', 'cancelled')
+CUPS_HELPER = 'org.opensuse.CupsPkHelper.Mechanism'
+TEST_PAGES = ('/usr/share/cups/data/default-testpage.pdf', '/usr/share/cups/data/testprint')
+PASSWORD_WAIT = 300   # seconds to type the admin password
+PRINTER_HOST = re.compile(r'[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?\.?|[0-9A-Fa-f:.]{2,45}(%[A-Za-z0-9._-]{1,16})?')
+
+
+def printer_cmd(args, timeout=10, stdin=None):
+    """Runs one command, without a shell and without a terminal it could ask a password on. (code, output, errors)"""
+    import subprocess
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=timeout, start_new_session=True,
+                           input=(stdin or '').encode(), env={**os.environ, 'LC_ALL': 'C.UTF-8', 'LANGUAGE': 'C'})
+        return r.returncode, r.stdout.decode('utf-8', 'replace'), r.stderr.decode('utf-8', 'replace')
+    except subprocess.TimeoutExpired:
+        return 124, '', 'It did not answer in time.'
+    except OSError as error:
+        return 127, '', str(error)
+
+
+def plain(text, limit=80):
+    """One line to read: no control, invisible or text-direction characters, and not longer than the limit."""
+    text = ''.join(' ' if c.isspace() else c for c in str(text) if c.isspace() or unicodedata.category(c) not in ('Cc', 'Cf', 'Cs', 'Co', 'Cn'))
+    text = ' '.join(text.split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
+
+
+def printer_address(uri):
+    """(host, port, path) of an ipp or ipps address, or None for anything else."""
+    if not uri.isascii() or not uri.isprintable() or ' ' in uri or len(uri) > 500:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(uri)
+        host, port = parts.hostname or '', parts.port or 631
+    except ValueError:
+        return None
+    if parts.scheme not in ('ipp', 'ipps') or parts.username is not None or parts.password is not None or not PRINTER_HOST.fullmatch(host):
+        return None
+    return host.rstrip('.').lower(), port, parts.path or '/'
+
+
+def on_this_computer(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:   # a name. "127.local" is one too, and any device on the network can call itself that
+        return host == 'localhost' or host.removesuffix('.local') == socket.gethostname().lower().removesuffix('.local')
+
+
+def queue_name(name, taken=()):
+    """A name CUPS accepts, made here: letters, digits and _, and not one that is taken."""
+    base = re.sub(r'[^A-Za-z0-9]+', '_', unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode()).strip('_')[:40].strip('_') or 'Printer'
+    used = {t.lower() for t in taken}
+    return next(n for n in (base if i == 1 else f'{base}_{i}' for i in range(1, len(used) + 3)) if n.lower() not in used)
+
+
+def printer_queues():
+    """The printers CUPS has: {queue name: device address}."""
+    _, out, _ = printer_cmd(['lpstat', '-v'])
+    found = (re.fullmatch(r'device for ([^\s/#]+): (.*)', line) for line in out.splitlines())
+    return dict([(m[1], m[2].strip()) for m in found if m and not m[1].startswith('-')][:40])
+
+
+UNREACHABLE = re.compile(r'may not exist or is unavailable|not responding|unable to (connect|locate|find)|unreachable|no route|connection refused|network host|offline', re.I)
+PAPER = {'media-empty', 'media-needed'}
+INK_EMPTY = {'toner-empty', 'marker-supply-empty', 'developer-empty'}
+INK_LOW = {'toner-low', 'marker-supply-low', 'developer-low'}
+QUIET = {'none', 'paused', 'moving-to-paused', 'connecting-to-device', 'cups-waiting-for-job-completed', 'media-low'}
+
+
+def printer_state(text, queue):
+    """What "lpstat -l -p QUEUE" says: name, state and at most one problem, the most important one."""
+    first, _, rest = text.partition('\n')
+    if not first.startswith(f'printer {queue} '):
+        return None
+    head = first[len(f'printer {queue} '):]
+    said, _, more = rest.partition('\tForm mounted:')
+    about, alerts = '', []
+    for line in more.splitlines():
+        key, _, value = line.strip().partition(':')
+        if key == 'Description' and not about:
+            about = plain(value)
+        elif key == 'Alerts' and not alerts:
+            alerts = re.split(r'[\s,]+', value.strip())[:20]
+    said = plain(said, 120)
+    reasons = [(re.sub(r'-(error|warning|report)$', '', a), a.endswith('-report')) for a in alerts]
+    names = {r for r, _ in reasons}
+    others = [r for r, report in reasons if not report and r not in PAPER | INK_EMPTY | INK_LOW | QUIET and not r.startswith('cups-remote-')]
+    problem, detail = '', ''
+    if names & {'offline', 'timed-out', 'shutdown'} or UNREACHABLE.search(said):
+        problem = 'unreachable'
+    elif names & PAPER:
+        problem = 'paper'
+    elif [r for r in others if r != 'other']:
+        problem, detail = 'attention', plain(next(r for r in others if r != 'other').replace('-', ' '), 60)
+    elif 'other' in others:
+        problem, detail = 'attention', said or 'it gives no reason'
+    elif names & INK_EMPTY:
+        problem = 'ink-empty'
+    elif names & INK_LOW:
+        problem = 'ink-low'
+    paused = head.startswith('disabled') or 'paused' in names
+    return {'name': about or queue, 'state': 'paused' if paused else 'printing' if head.startswith('now printing') else 'ready',
+            'problem': problem, 'detail': detail}
+
+
+def queue_address(uri):
+    """Where a printer is, to read. A password inside an address is never shown."""
+    scheme, _, _ = uri.partition(':')
+    if scheme == 'implicitclass':
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(uri)
+        host = parts.hostname or ''
+        port = parts.port
+    except ValueError:
+        return plain(scheme, 20)
+    if scheme in ('usb', 'hp', 'hpfax') or on_this_computer(host):
+        return 'USB cable' if scheme in ('usb', 'hp', 'hpfax') else f'This computer or USB cable, {plain(host)}:{port or 631}'
+    if scheme == 'dnssd':
+        return plain(urllib.parse.unquote(uri[len('dnssd://'):].split('/')[0]))
+    return plain(f'{host}:{port}' if port else host) or plain(scheme, 20)
+
+
+def my_jobs(queues):
+    """My own waiting jobs: [{'id': 'QUEUE-12', 'printer': 'QUEUE'}]."""
+    import getpass
+    _, out, _ = printer_cmd(['lpstat', '-o'])
+    me, jobs = getpass.getuser(), []
+    for line in out.splitlines():
+        m = re.match(r'(\S+)-(\d{1,9})\s+(\S+)\s+\d+\s', line)
+        if m and m[1] in queues and m[3] == me:
+            jobs.append({'id': f'{m[1]}-{m[2]}', 'printer': m[1]})
+    return jobs[:50]
+
+
+def printing_service():
+    """'' when printing works here, or 'missing' or 'stopped'."""
+    if not all(shutil.which(tool) for tool in PRINTER_TOOLS):
+        return 'missing'
+    # "lpstat -e" says it too when the service is stopped, but still ends as if all was well.
+    return '' if 'scheduler is running' in printer_cmd(['lpstat', '-r'])[1] else 'stopped'
+
+
+def printers_state(found):
+    """Everything Settings shows."""
+    problem = printing_service()
+    if problem:
+        return {'mode': 'local', 'service': problem, 'printers': [], 'jobs': [], 'found': []}
+    queues = printer_queues()
+    default = re.search(r'^system default destination: (\S+)', printer_cmd(['lpstat', '-d'])[1], re.M)
+    printers = []
+    for queue, uri in queues.items():
+        # One question per printer: a name with a line break in it can then only spoil its own row.
+        state = printer_state(printer_cmd(['lpstat', '-l', '-p', queue])[1], queue)
+        if state:
+            if not takes_jobs(queue):
+                state['state'] = 'paused'   # it refuses new jobs, and Resume is what helps
+            printers.append({'queue': queue, 'address': queue_address(uri), 'automatic': uri.startswith('implicitclass:'),
+                             'default': bool(default) and default[1] == queue, **state})
+    return {'mode': 'local', 'service': '', 'printers': printers, 'jobs': my_jobs(queues),
+            'found': [{'id': key, 'name': p['name'], 'address': queue_address(p['uri']), 'known': already_there(p, queues)} for key, p in list(found.items())]}
+
+
+def already_there(printer, queues):
+    """'added' when this very address has a printer, 'same-name' when only the name says so (a name can be copied)."""
+    here = printer_address(printer['uri'])
+    for uri in queues.values():
+        if printer_address(uri) == here or uri.startswith('dnssd://' + urllib.parse.quote(printer['name']) + '._ipp'):
+            return 'added'
+    own = queue_name(printer['name']).lower()
+    return 'same-name' if any(q.lower() == own and uri.startswith('implicitclass:') for q, uri in queues.items()) else ''
+
+
+def find_printers():
+    """Printers on this network and on a USB cable (ipp-usb) that speak IPP: {random id: {'name', 'uri'}}."""
+    answers = {}
+
+    def look(kind):
+        # printf ends every part with a zero byte. A printer's name can hold any other character, also "|" and line breaks.
+        answers[kind] = printer_cmd(['ippfind', '-T', '5', kind, '--exec', 'printf', r'%s\0%s\0', '{service_uri}', '{service_name}', ';'], 15)
+    threads = [threading.Thread(target=look, args=(kind,), daemon=True) for kind in ('_ipp._tcp', '_ipps._tcp')]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    found = {}
+    for kind in ('_ipp._tcp', '_ipps._tcp'):   # the same printer often offers both; the first one stays
+        parts = answers[kind][1].split('\0')
+        for uri, name in zip(parts[0::2], parts[1::2]):
+            where = printer_address(uri)
+            if where is None or (on_this_computer(where[0]) and where[1] == 631):
+                continue   # not a printer address, or a printer this computer itself shares
+            found.setdefault((where[0], plain(name).lower()), {'name': plain(name) or 'Printer without a name', 'uri': uri})
+            if len(found) >= 40:
+                break
+    trouble = plain(' '.join(err for _, _, err in answers.values()), 120)
+    if not found and trouble:
+        raise OSError(trouble)   # the search itself did not work, which is not the same as no printers
+    return {secrets.token_hex(8): p for p in sorted(found.values(), key=lambda p: p['name'].lower())}
+
+
+def can_add(uri):
+    """Asks the printer itself, before anyone types a password: '' (yes, or it does not say), 'unreachable' or 'driver'."""
+    if not shutil.which('ipptool'):
+        return ''
+    code, out, err = printer_cmd(['ipptool', '-tv', '-T', '10', uri, 'get-printer-attributes.test'], 25)
+    formats = re.search(r'^\s*document-format-supported \([^)]*\) = (.*)$', out, re.M)
+    if formats:
+        # CUPS makes its own driver ("everywhere") for a printer that takes one of these.
+        return '' if re.search(r'image/urf|image/pwg-raster|application/pdf', formats[1]) else 'driver'
+    return 'unreachable' if code == 124 or UNREACHABLE.search(out + err) else ''
+
+
+def cups_admin(method, kind, args):
+    """One change through cups-pk-helper. ('', '') when it worked, or (code, the system's reason)."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        answer = bus.call_sync(CUPS_HELPER, '/', CUPS_HELPER, method, GLib.Variant(kind, args), None,
+                               Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, PASSWORD_WAIT * 1000, None).unpack()
+    except GLib.Error as error:
+        text = str(getattr(error, 'message', error))
+        if re.search(r'NotPrivileged|AccessDenied|NotAuthorized|not authorized|Timeout|timed out', text, re.I):
+            return 'password', ''
+        if re.search(r'ServiceUnknown|not provided by any|Spawn', text):
+            return 'missing', ''
+        return 'failed', plain(re.sub(r'^GDBus\.Error:\S+:\s*', '', text), 120)
+    said = plain(answer[0] if answer else '', 120)   # an empty text means it worked; an error comes back as words
+    if not said:
+        return '', ''
+    if re.search(r'forbidden|not-authori[sz]ed|not-authenticated', said):
+        return 'password', ''
+    if re.search(r'does not support|document-format-not-supported', said, re.I):
+        return 'driver', ''
+    return ('unreachable' if UNREACHABLE.search(said) or 'device-error' in said else 'failed'), said
+
+
+def add_printer(printer, queues):
+    if already_there(printer, queues) == 'added':
+        return 'known', ''
+    problem = can_add(printer['uri'])
+    if problem:
+        return problem, ''
+    queue = queue_name(printer['name'], queues)
+    start_polkit_agent()
+    code, detail = cups_admin('PrinterAdd', '(sssss)', (queue, printer['uri'], 'everywhere', printer['name'], ''))
+    if code:
+        return code, detail
+    # CUPS says yes first and only then asks the printer for its sizes and colours, and turns it on. If that fails it
+    # tells nobody: the printer is in the list and never prints. So wait until it has options.
+    ready = 0
+    for _ in range(30):
+        ready += bool(printer_cmd(['lpoptions', '-p', queue, '-l'])[1].strip())
+        if ready and switched_off(queue) == []:
+            return 'added', printer['name']
+        if ready >= 3:
+            break
+        time.sleep(1)
+    if not ready:
+        return 'half-added', ''
+    # It has its options and is still off. This asks for the password again, because Linux keeps one per kind of change.
+    return ('added', printer['name']) if not switch_on(queue)[0] else ('added-off', '')
+
+
+def takes_jobs(queue):
+    """False only when CUPS says that this printer takes no new print jobs."""
+    return not printer_cmd(['lpstat', '-a', queue])[1].startswith(f'{queue} not accepting')
+
+
+def switched_off(queue):
+    """The steps that turn a printer on again: none when it is on, so nobody types a password for nothing.
+    None when Linux does not say how the printer is."""
+    state = printer_state(printer_cmd(['lpstat', '-l', '-p', queue])[1], queue)
+    if state is None:
+        return None
+    return ([('PrinterSetEnabled', '(sb)', (queue, True))] if state['state'] == 'paused' else []) + \
+        ([] if takes_jobs(queue) else [('PrinterSetAcceptJobs', '(sbs)', (queue, True, ''))])
+
+
+def switch_on(queue):
+    steps = switched_off(queue)
+    if steps is None:
+        return 'failed', 'Linux does not say how the printer is'
+    if steps:
+        start_polkit_agent()
+    return next((answer for answer in (cups_admin(*step) for step in steps) if answer[0]), ('', ''))
+
+
+def run_printer_action(req, found):
+    """One allowed printer action. Returns (code, detail); Settings turns the code into words."""
+    do = req.get('do')
+    given = req.get('id')
+    given = given if isinstance(given, str) else ''
+    problem = printing_service()
+    if problem:
+        return problem, ''
+    if do == 'find':
+        found.clear()
+        found.update(find_printers())
+        return ('found', str(len(found))) if found else ('none-found', '')
+    queues = printer_queues()
+    if do == 'add':
+        return add_printer(found[given], queues) if given in found else ('old', '')
+    if do == 'cancel':
+        if given not in {job['id'] for job in my_jobs(queues)}:
+            return 'cancelled', ''   # it finished, or was cancelled, a moment ago
+        code, out, err = printer_cmd(['cancel', given])
+        return ('cancelled', '') if code == 0 or re.search(r'already (canceled|completed|aborted)', out + err) else ('failed', plain(err or out, 120))
+    if given not in queues:
+        return 'old', ''
+    if do == 'test':
+        page = next((p for p in TEST_PAGES if os.path.isfile(p)), None)
+        code, out, err = printer_cmd(['lp', '-d', given, '-t', 'Veynor test page'] + ([page] if page else []), 20,
+                                     None if page else 'Veynor test page\n\nIf you can read this, your printer works.\n')
+        return ('sent', '') if code == 0 else ('failed', plain(err or out, 120))
+    if do == 'remove' and queues[given].startswith('implicitclass:'):
+        return 'automatic', ''
+    if do == 'resume':
+        code, detail = switch_on(given)
+        return code or 'resumed', detail
+    start_polkit_agent()
+    steps = {'default': [('PrinterSetDefault', '(s)', (given,))], 'remove': [('PrinterDelete', '(s)', (given,))]}[do]
+    for step in steps:
+        code, detail = cups_admin(*step)
+        if code:
+            return code, detail
+    if do == 'default' and not re.search(rf'^system default destination: {re.escape(given)}$', printer_cmd(['lpstat', '-d'])[1], re.M):
+        printer_cmd(['lpoptions', '-d', given])   # a default this person chose before, just for themselves, still counts more
+    return {'default': 'default', 'remove': 'removed'}[do], ''
 
 
 def fetch_host_status(url):

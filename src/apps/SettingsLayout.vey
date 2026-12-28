@@ -5,10 +5,11 @@ import { Icon } from '../shell/icons'
 import { SETTINGS_CATEGORIES, settingsCategoryFor, type SettingsCategory } from './settingsNavigation'
 import { searchDocuments, type SearchDocument } from '../kernel/search'
 import { settingsDocuments } from '../kernel/searchCatalog'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
 const CategoryContext = createContext<SettingsCategory>('appearance')
 
 # Each result says which category it is in; Accessibility has its own tab.
-const SETTINGS_DOCS: SearchDocument[] = settingsDocuments().map(item => ({ ...item, subtitle: item.targetTool ? 'Accessibility' : SETTINGS_CATEGORIES.find(c => c.id == settingsCategoryFor(item.title))?.name ?? 'Settings' }))
+const SETTINGS_DOCS: SearchDocument[] = settingsDocuments(hasLinuxDesktop).map(item => ({ ...item, subtitle: item.targetTool ? 'Accessibility' : SETTINGS_CATEGORIES.find(c => c.id == settingsCategoryFor(item.title))?.name ?? 'Settings' }))
 
 # The search box in Settings: finds a setting and goes to it.
 export fn SettingsSearch({ idPrefix = 'settings' }: { idPrefix?: string }) {

@@ -1,0 +1,164 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { parsePrinters, printerMessage, problemText, replyText, serviceText, stateText, waitingText, type Printer, type PrinterDo, type PrinterReply, type PrintersState } from '../kernel/printers'
+import { postDesktop } from '../shell/LinuxWorkspace'
+import { Section } from './ui'
+
+# Printers of this computer (Linux desktop only). Adding, removing, resuming and the default ask for the admin password
+# in Linux's own window; Veynor never sees it.
+export fn PrintersSection() {
+  const [state, setState] = useState<PrintersState | null>(null)
+  const [reply, setReply] = useState<PrinterReply | null>(null)
+  const [waiting, setWaiting] = useState<PrinterDo | null>(null)
+  const [removing, setRemoving] = useState<string | null>(null)
+  const [about, setAbout] = useState('')   # the printer whose button was pressed: the answer is shown there
+  const [silent, setSilent] = useState(false)
+  const held = useRef('')
+  const box = useRef<HTMLDivElement>(null)
+  const pressed = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    const heard = (e: Event) => {
+      const next = parsePrinters((e as CustomEvent<unknown>).detail)
+      if not next {
+        return
+      }
+      setState(next)
+      if next.reply {
+        setReply(next.reply)
+        # "busy" answers a second press; the first one is still running.
+        if next.reply.code != 'busy' { setWaiting(null) }
+      }
+    }
+    # Every group of Settings is mounted, so ask again only while this one is on the screen.
+    const ask = () => { if box.current?.offsetParent { postDesktop('printers-status') } }
+    window.addEventListener('veynor-printers', heard)
+    postDesktop('printers-status')
+    const timer = window.setInterval(ask, 5000)
+    # After an update the old desktop program runs until the next login, and does not know this question.
+    const quiet = window.setTimeout(() => setSilent(true), 12_000)
+    const released = () => { held.current = '' }
+    window.addEventListener('keyup', released)
+    window.addEventListener('blur', released)
+    return () => {
+      window.removeEventListener('veynor-printers', heard)
+      window.clearInterval(timer)
+      window.clearTimeout(quiet)
+      window.removeEventListener('keyup', released)
+      window.removeEventListener('blur', released)
+    }
+  }, [])
+  const running = waiting ?? state?.busy ?? ''
+  const busy = running != ''
+  # A button that is switched off loses the keyboard. Give it back when the work is done.
+  useEffect(() => {
+    if busy or not pressed.current {
+      return
+    }
+    const button = pressed.current
+    pressed.current = null
+    if document.activeElement == document.body or not document.activeElement {
+      # The button itself, or else one in the same row, or else Find printers.
+      const row = [...(box.current?.querySelectorAll<HTMLElement>('[data-queue]') ?? [])].find(r => r.dataset.queue == about)
+      ;(button.isConnected ? button : row?.querySelector<HTMLElement>('[data-remove]') ?? row?.querySelector<HTMLElement>('button') ?? box.current?.querySelector<HTMLElement>('[data-find]'))?.focus()
+    }
+  }, [busy])
+  const act = (action: PrinterDo, id?: string) => {
+    if busy {
+      return
+    }
+    pressed.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setReply(null)
+    setRemoving(null)
+    setWaiting(action)
+    setAbout(action == 'cancel' ? id?.replace(/-\d+$/, '') ?? '' : id ?? '')
+    postDesktop(printerMessage(action, id))
+  }
+  const problem = state ? serviceText(state) : ''
+  const calm = reply?.ok or reply?.code == 'none-found'
+  # "Sent" beside "Cannot reach the printer" would be two answers at once. The problem is the newer one. With little ink it still prints.
+  const outdated = reply?.code == 'sent' and state?.printers.some(p => p.queue == about and problemText(p) != '' and p.problem != 'ink-low') == true
+  useEffect(() => {
+    if outdated { setReply(null) }
+  }, [outdated])
+  const news = <>
+    {busy and <p className="small printer-reply" role="status">{waitingText(running)}</p>}
+    {reply and not outdated and (not busy or reply.code == 'busy') and <p className={`small printer-reply${calm ? '' : ' error'}`} role={calm ? 'status' : 'alert'}>{replyText(reply)}</p>}
+  </>
+  const here = (id: string) => about == id and (busy or reply) ? news : null
+  const placed = about != '' and (state?.printers.some(p => p.queue == about) or state?.found.some(f => f.id == about))
+  return (<Section label="Printers"><div className="printers" ref={box} onKeyDown={e => {
+    # A held key sends the same press again and again. It counts once.
+    if e.key != 'Enter' and e.key != ' ' and e.key != 'Escape' {
+      return
+    }
+    if e.repeat or held.current == e.key {
+      e.preventDefault()
+    }
+    held.current = e.key
+  }}>
+    {not state ? <p className={silent ? '' : 'muted small'} role="status">{silent ? 'The desktop does not answer yet. Log out and back in to finish the update.' : 'Checking...'}</p>
+      : state.mac ? <p className="muted small">Change printers on the Mac.</p>
+      : problem ? <p role="alert">{problem}</p>
+      : <>
+        <div className="printer-head">
+          <p className="muted small">{state.printers.length ? '' : 'No printers yet. '}For printers that need no driver, like most from about the last ten years. New: not yet tested on a real printer. No scanning yet.</p>
+          <button type="button" className="btn" data-find disabled={busy} onClick={() => act('find')}>{running == 'find' ? 'Looking...' : 'Find printers'}</button>
+        </div>
+        {not placed and news}
+        {state.found.length > 0 and <>
+          <h3 className="printer-sub">Found</h3>
+          {state.found.map(f => <div className="printer-row" key={f.id}>
+            <div className="printer-name"><strong>{f.name}</strong><span className="muted small">{f.address}</span>
+              {f.known == 'same-name' and <span className="muted small">Linux already found a printer with this name by itself. You can use that one.</span>}</div>
+            {f.known == 'added' ? <span className="badge">Added</span>
+              : <button type="button" className={f.known ? 'btn ghost' : 'btn'} disabled={busy} aria-label={`Add ${f.name}, ${f.address}`} onClick={() => act('add', f.id)}>{f.known ? 'Add anyway' : 'Add'}</button>}
+            {here(f.id)}
+          </div>)}
+          {state.printers.length > 0 and <h3 className="printer-sub">Your printers</h3>}
+        </>}
+        {state.printers.map(p => <PrinterRow key={p.queue} printer={p} jobs={state.jobs.filter(j => j.printer == p.queue).map(j => j.id)} busy={busy} asking={removing == p.queue} ask={setRemoving} act={act} news={here(p.queue)} />)}
+      </>}
+  </div></Section>)
+}
+
+interface RowProps { printer: Printer; jobs: string[]; busy: boolean; asking: boolean; ask: (queue: string | null) => void; act: (action: PrinterDo, id: string) => void; news: ReactNode }
+fn PrinterRow({ printer: p, jobs, busy, asking, ask, act, news }: RowProps) {
+  const row = useRef<HTMLDivElement>(null)
+  const wasAsking = useRef(false)
+  useEffect(() => {
+    if asking {
+      row.current?.querySelector<HTMLElement>('[data-cancel]')?.focus()
+    } elif wasAsking.current and (document.activeElement == document.body or not document.activeElement) {
+      row.current?.querySelector<HTMLElement>('[data-remove]')?.focus()
+    }
+    wasAsking.current = asking
+  }, [asking])
+  const problem = problemText(p)
+  const button = (action: PrinterDo, label: string, style = 'btn ghost') => <button type="button" className={style} disabled={busy} aria-label={`${label}, ${p.name}`} onClick={() => act(action, p.queue)}>{label}</button>
+  return (<div className="printer-row" ref={row} data-queue={p.queue} onKeyDown={e => {
+    if asking and e.key == 'Escape' and not e.repeat {
+      e.preventDefault()
+      e.stopPropagation()
+      ask(null)
+    }
+  }}>
+    <div className="printer-name">
+      <span><strong>{p.name}</strong>{p.isDefault and <span className="badge">Default</span>}</span>
+      <span className="muted small">{[stateText(p), p.address, p.automatic ? 'Found automatically, address not known' : ''].filter(Boolean).join(' · ')}</span>
+      {problem and <span className="printer-problem">{problem}</span>}
+      {jobs.map(id => <span className="printer-job" key={id}><span className="small">Your print job {id.slice(id.lastIndexOf('-') + 1)}</span>
+        <button type="button" className="btn ghost compact" disabled={busy} aria-label={`Cancel job ${id.slice(id.lastIndexOf('-') + 1)}`} onClick={() => act('cancel', id)}>Cancel job</button></span>)}
+    </div>
+    {asking ? <div className="printer-buttons" key="ask" role="group" aria-label={`Remove ${p.name}?`}>
+        <span>Remove this printer?{jobs.length ? ` ${jobs.length == 1 ? 'Your waiting print job' : `Your ${jobs.length} waiting print jobs`} will be cancelled.` : ''}</span>
+        <button type="button" className="btn ghost" data-cancel onClick={() => ask(null)}>Keep printer</button>
+        <button type="button" className="btn danger" disabled={busy} onClick={() => act('remove', p.queue)}>Remove printer</button>
+      </div>
+      : <div className="printer-buttons" key="buttons">
+        {p.state == 'paused' and button('resume', 'Resume', 'btn')}
+        {button('test', 'Print test page')}
+        {not p.isDefault and button('default', 'Make default')}
+        {not p.automatic and <button type="button" className="btn ghost" data-remove disabled={busy} aria-label={`Remove, ${p.name}`} onClick={() => ask(p.queue)}>Remove</button>}
+      </div>}
+    {news}
+  </div>)
+}

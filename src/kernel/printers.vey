@@ -1,0 +1,90 @@
+# Printers on the installed Linux desktop. The desktop (veynor-workspace) does the work and says what happened with a short
+# code; the words for the person are all here. The page never holds a printer's address as something it can use: it sends
+# back a random id from the last search, or the name of a printer or a job that is in the list.
+export type PrinterProblem = '' | 'unreachable' | 'paper' | 'ink-low' | 'ink-empty' | 'attention'
+export interface Printer { queue: string; name: string; address: string; automatic: boolean; isDefault: boolean; state: 'ready' | 'printing' | 'paused'; problem: PrinterProblem; detail: string }
+export interface FoundPrinter { id: string; name: string; address: string; known: '' | 'added' | 'same-name' }
+export interface PrintJob { id: string; printer: string }
+export type PrinterDo = 'find' | 'add' | 'test' | 'default' | 'resume' | 'remove' | 'cancel'
+export interface PrinterReply { ok: boolean; action: string; code: string; detail: string }
+export interface PrintersState { mac: boolean; service: '' | 'stopped' | 'missing' | 'error'; detail: string; printers: Printer[]; jobs: PrintJob[]; found: FoundPrinter[]; busy: string; reply: PrinterReply | null }
+
+fn rec(v: unknown): Record<string, unknown> | null {
+  return v and typeof v == 'object' and not Array.isArray(v) ? v as Record<string, unknown> : null
+}
+const list = (v: unknown) => Array.isArray(v) ? v.slice(0, 50).map(rec).filter((x): x is Record<string, unknown> => x != null) : []
+const text = (v: unknown, max = 120) => typeof v == 'string' ? v.slice(0, max) : ''
+const oneOf = <T extends string>(v: unknown, known: readonly T[], other: T): T => known.find(k => k == v) ?? other
+
+/** What the desktop sent, with only known plain fields. Null when it is not an answer at all. */
+export fn parsePrinters(raw: unknown): PrintersState | null {
+  const r = rec(raw)
+  if not r or (r.mode != 'local' and r.mode != 'mac') {
+    return null
+  }
+  const reply = rec(r.reply)
+  return {
+    mac: r.mode == 'mac',
+    service: oneOf(r.service, ['', 'stopped', 'missing', 'error'], ''),
+    detail: text(r.detail),
+    printers: list(r.printers).filter(p => text(p.queue)).map(p => ({
+      queue: text(p.queue, 200), name: text(p.name, 80) or text(p.queue, 80), address: text(p.address), automatic: p.automatic == true, isDefault: p.default == true,
+      state: oneOf(p.state, ['ready', 'printing', 'paused'], 'ready'),
+      problem: oneOf(p.problem, ['', 'unreachable', 'paper', 'ink-low', 'ink-empty', 'attention'], ''), detail: text(p.detail),
+    })),
+    jobs: list(r.jobs).filter(j => text(j.id)).map(j => ({ id: text(j.id, 220), printer: text(j.printer, 200) })),
+    found: list(r.found).filter(f => text(f.id)).map(f => ({ id: text(f.id, 40), name: text(f.name, 80) or 'Printer without a name', address: text(f.address), known: oneOf(f.known, ['', 'added', 'same-name'], '') })),
+    busy: text(r.busy, 20),
+    reply: reply ? { ok: reply.ok == true, action: text(reply.action, 20), code: text(reply.code, 20), detail: text(reply.detail) } : null,
+  }
+}
+export const printerMessage = (action: PrinterDo, id?: string) => 'printers-action:' + JSON.stringify(id == undefined ? { do: action } : { do: action, id })
+
+const UNREACHABLE = 'Cannot reach the printer. Turn it on, check Wi-Fi, then try again.'
+/** A printer that cannot be reached says "printing" as long as it has a job. */
+export const stateText = (p: Pick<Printer, 'problem' | 'state'>) => p.problem == 'unreachable' ? 'Not reachable' : { ready: 'Ready', printing: 'Printing', paused: 'Paused' }[p.state]
+/** What is wrong with a printer and what to do, or ''. */
+export fn problemText(p: Pick<Printer, 'problem' | 'detail' | 'state'>): string {
+  if p.problem == 'unreachable' { return UNREACHABLE }
+  if p.problem == 'paper' { return 'Out of paper. Add paper, then press Resume if it is still paused.' }
+  if p.problem == 'ink-low' { return 'Ink or toner is low. Replace it soon.' }
+  if p.problem == 'ink-empty' { return 'Ink or toner is empty. Replace it.' }
+  if p.problem == 'attention' { return `The printer needs attention: ${p.detail or 'it gives no reason'}.` }
+  return p.state == 'paused' ? 'Printer is paused. Press Resume.' : ''
+}
+export fn serviceText(s: Pick<PrintersState, 'service' | 'detail'>): string {
+  if s.service == 'stopped' { return 'The printing service is stopped. Restart the computer.' }
+  if s.service == 'missing' { return 'Printing is not installed. Run the Veynor installer again.' }
+  return s.service == 'error' ? `That did not work: ${s.detail or 'the system gave no reason'}` : ''
+}
+/** The answer to a button, in words. */
+export fn replyText(r: PrinterReply): string {
+  const words: Record<string, string> = {
+    found: r.detail == '1' ? 'Found 1 printer.' : `Found ${r.detail} printers.`,
+    'none-found': 'No printers found. Turn it on and use the same Wi-Fi, or plug in the USB cable. Older printers that need a driver do not work yet.',
+    added: `Added ${r.detail}. Print a test page to try it.`,
+    'half-added': 'Added, but it is still getting ready. Wait a minute, then print a test page. If that does not work, remove it here and add it again.',
+    'added-off': 'Added, but it is still off. Press Resume to turn it on.',
+    known: 'That printer is already added.',
+    sent: 'Sent to the printer.',
+    default: 'This is now the default printer.',
+    resumed: 'The printer is on again.',
+    removed: 'Printer removed.',
+    cancelled: 'Print job cancelled.',
+    driver: 'This printer needs a driver. Veynor cannot add it yet.',
+    unreachable: UNREACHABLE,
+    password: 'An admin password is needed. Nothing changed.',
+    old: 'That is no longer in the list. Press Find printers, then try again.',
+    automatic: 'Linux adds this printer by itself, so it cannot be removed here.',
+    busy: 'Something else is still running. Wait until it is done.',
+    refused: 'Veynor does not do that here.',
+    stopped: serviceText({ service: 'stopped', detail: '' }),
+    missing: serviceText({ service: 'missing', detail: '' }),
+  }
+  return words[r.code] ?? `That did not work: ${r.detail or 'the system gave no reason'}`
+}
+/** What the screen says while it waits. */
+export fn waitingText(action: string): string {
+  if action == 'find' { return 'Looking for printers. This takes about 5 seconds.' }
+  return ['add', 'default', 'resume', 'remove'].includes(action) ? 'Working... If Linux asks for the admin password, type it in that window. It can be behind this one.' : 'Working...'
+}

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Lock and window-closing tests for veynor-workspace, with a stand-in for GTK, WebKit and D-Bus.
+"""Lock, window-closing and printer tests for veynor-workspace, with a stand-in for GTK, WebKit and D-Bus.
 
   python3 linux/desktop/workspace/test_workspace.py
 """
 import gc
+import getpass
 import http.client
 import importlib.machinery
 import importlib.util
+import json
 import sys
 import tempfile
 import threading
@@ -495,6 +497,405 @@ class EngineTest(unittest.TestCase):
             self.assertFalse((Path(folder) / 'a.json').exists())
             self.assertIn('"ok": false', d.get_web_view.return_value.evaluate_javascript.call_args.args[0])
             self.assertEqual(d.get_web_view.return_value.evaluate_javascript.call_count, 1)
+
+
+def lpstat(queue, head='is idle.  enabled since Sun Dec 27 17:00:00 2026', said='', alerts='none', about='Test Printer'):
+    return (f'printer {queue} {head}\n' + (f'\t{said}\n' if said else '') + '\tForm mounted:\n\tContent types: any\n\tPrinter types: unknown\n'
+            f'\tDescription: {about}\n\tAlerts: {alerts}\n\tLocation: \n\tConnection: direct\n')
+
+
+class PrinterTest(unittest.TestCase):
+    """Settings → Printers, with pretend commands and a pretend cups-pk-helper."""
+    def setUp(self):
+        m = self.module = load()
+        m.LOCAL_HOST = True
+        m.shutil = mock.MagicMock()
+        m.shutil.which.side_effect = lambda tool: None if tool in self.missing else '/usr/bin/' + tool
+        m.start_polkit_agent = lambda: self.did.append('agent')
+        m.time = mock.MagicMock()
+        m.socket = mock.MagicMock()
+        m.socket.gethostname.return_value = 'mypc'
+        m.printer_cmd = self.run_fake
+        self.missing, self.did, self.ran, self.refuse = {'ipptool'}, [], [], None
+        self.queues = {'Test_Printer': 'ipp://printer.local:8631/ipp/print', 'Office': 'implicitclass://Office/'}
+        self.states, self.jobs, self.default, self.running = {}, '', 'Office', True
+        self.dns = {'_ipp._tcp': '', '_ipps._tcp': ''}
+        self.answers = {}
+        self.optionless = False
+        self.off, self.refusing, self.new_off, self.wakes = set(), set(), (False, False), 0
+        bus = mock.MagicMock()
+        bus.call_sync.side_effect = self.helper
+        m.Gio.bus_get_sync = lambda *_: bus
+
+    def run_fake(self, args, _timeout=10, _stdin=None):
+        self.ran.append(args)
+        if tuple(args[:1]) in self.answers:
+            return self.answers[tuple(args[:1])]
+        if args[0] == 'ippfind':
+            return 0, self.dns[args[3]], ''
+        if args[0] == 'lpoptions':
+            if args[1] == '-d':
+                self.default = args[2]
+                return 0, '', ''
+            return (1, '', 'lpoptions: Unable to get PPD file') if self.optionless else (0, 'PageSize/Media Size: *A4', '')
+        if args == ['lpstat', '-r']:
+            return 0, 'scheduler is running\n' if self.running else 'scheduler is not running\n', ''
+        if args == ['lpstat', '-v']:
+            return 0, ''.join(f'device for {q}: {u}\n' for q, u in self.queues.items()), ''
+        if args == ['lpstat', '-d']:
+            return 0, f'system default destination: {self.default}\n' if self.default else 'no system default destination\n', ''
+        if args == ['lpstat', '-o']:
+            return 0, self.jobs, ''
+        if args[:2] == ['lpstat', '-a']:
+            return 0, f'{args[2]} {"not " if args[2] in self.refusing else ""}accepting requests since Sun Dec 27 17:00:00 2026\n', ''
+        if args[:3] == ['lpstat', '-l', '-p'] and args[3] in self.off:
+            self.wakes -= 1
+            if self.wakes == 0:      # CUPS finished setting it up by itself
+                self.off.clear()
+                self.refusing.clear()
+            return 0, lpstat(args[3], 'disabled since Sun Dec 27 17:00:00 2026 -', 'Paused', 'paused'), ''
+        if args[:3] == ['lpstat', '-l', '-p']:
+            return 0, self.states.get(args[3], lpstat(args[3])), ''
+        return 0, '', ''
+
+    def helper(self, _name, _path, _iface, method, args, _reply, _flags, timeout, _cancel):
+        self.assertGreaterEqual(timeout, 60_000)   # a person has to type a password
+        if self.refuse and method in self.refuse:
+            answer = self.refuse[method]
+            if isinstance(answer, Exception):
+                raise answer
+            return Value((answer,))
+        self.did.append((method, *args))
+        if method == 'PrinterAdd':
+            self.queues[args[0]] = args[1]
+            self.off |= {args[0]} if self.new_off[0] else set()
+            self.refusing |= {args[0]} if self.new_off[1] else set()
+        if method == 'PrinterSetEnabled':
+            self.off.discard(args[0])
+        if method == 'PrinterSetAcceptJobs':
+            self.refusing.discard(args[0])
+        if method == 'PrinterDelete':
+            del self.queues[args[0]]
+        return Value(('',))
+
+    def act(self, found=None, **req):
+        return self.module.run_printer_action(req, {} if found is None else found)
+
+    def state(self, **kw):
+        return self.module.printer_state(lpstat('P', **kw), 'P')
+
+    # reading
+    def test_every_state_and_reason(self):
+        stopped = 'disabled since Sun Dec 27 17:00:00 2026 -'
+        for kw, state, problem in (
+                ({}, 'ready', ''), ({'head': 'now printing P-3.  enabled since x'}, 'printing', ''),
+                ({'head': 'is holding new jobs.  enabled since x'}, 'ready', ''),
+                ({'head': stopped, 'said': 'Paused', 'alerts': 'paused'}, 'paused', ''),
+                ({'head': 'now printing P-3.  enabled since x', 'said': 'The printer may not exist or is unavailable at this time.'}, 'printing', 'unreachable'),
+                ({'alerts': 'offline-report'}, 'ready', 'unreachable'),
+                ({'alerts': 'connecting-to-device'}, 'ready', ''), ({'alerts': 'media-low-report cups-waiting-for-job-completed'}, 'ready', ''),
+                ({'head': stopped, 'alerts': 'media-empty-error paused'}, 'paused', 'paper'), ({'alerts': 'media-needed'}, 'ready', 'paper'),
+                ({'alerts': 'toner-low-warning'}, 'ready', 'ink-low'), ({'alerts': 'marker-supply-low-report'}, 'ready', 'ink-low'),
+                ({'alerts': 'marker-supply-low-warning,marker-supply-empty-error'}, 'ready', 'ink-empty'),
+                ({'alerts': 'toner-low-warning media-jam-error'}, 'ready', 'attention'), ({'alerts': 'door-open'}, 'ready', 'attention'),
+                ({'alerts': 'other-error', 'said': 'Tray 2 is missing'}, 'ready', 'attention')):
+            got = self.state(**kw)
+            self.assertEqual((got['state'], got['problem']), (state, problem), kw)
+        self.assertEqual(self.state(alerts='media-jam-error')['detail'], 'media jam')
+        self.assertEqual(self.state(alerts='other', said='Tray 2 is missing')['detail'], 'Tray 2 is missing')
+
+    def test_empty_and_broken_answers(self):
+        for text in ('', 'printer', 'lpstat: Bad file descriptor\n', 'printer Other is idle.\n', '\n\n'):
+            self.assertIsNone(self.module.printer_state(text, 'P'), text)
+        self.assertEqual(self.module.printer_state('printer P is idle.', 'P')['name'], 'P')
+        self.queues, self.default = {}, ''
+        state = self.module.printers_state({})
+        self.assertEqual((state['service'], state['printers'], state['jobs']), ('', [], []))
+        with mock.patch.object(self.module, 'printer_queues', return_value={'Gone': 'ipp://a/'}):
+            self.states['Gone'] = ''
+            self.assertEqual(self.module.printers_state({})['printers'], [])
+
+    def test_commands_run_without_a_shell_and_odd_bytes_do_not_break_them(self):
+        run = load().printer_cmd
+        self.assertEqual(run(['printf', '%s', '$(id); `id` "x" \''])[:2], (0, '$(id); `id` "x" \''))
+        self.assertEqual(run(['printf', '\\377a'])[:2], (0, '\ufffda'))
+        self.assertEqual(run(['veynor-no-such-command'])[0], 127)
+        self.assertEqual(run(['sleep', '5'], 0.1)[0], 124)
+        self.assertEqual(run(['cat'], 5, 'hello')[1], 'hello')
+
+    def test_the_list(self):
+        me = getpass.getuser()
+        self.jobs = (f'Test_Printer-12          {me}             1024   Sun Dec 27 17:00:00 2026\n'
+                     'Test_Printer-13          someone          1024   Sun Dec 27 17:00:00 2026\n'
+                     f'Gone-14                  {me}             1024   Sun Dec 27 17:00:00 2026\nnonsense\n')
+        state = self.module.printers_state({})
+        self.assertEqual([(p['queue'], p['address'], p['automatic'], p['default']) for p in state['printers']],
+                         [('Test_Printer', 'printer.local:8631', False, False), ('Office', '', True, True)])
+        self.assertEqual(state['jobs'], [{'id': 'Test_Printer-12', 'printer': 'Test_Printer'}])
+
+    def test_a_password_in_an_address_is_never_shown(self):
+        show = self.module.queue_address
+        self.assertEqual(show('smb://chris:secret@server/printer'), 'server')
+        self.assertEqual(show('ipp://chris:secret@10.0.0.5:631/x'), '10.0.0.5:631')
+        self.assertEqual(show('usb://HP/LaserJet?serial=123'), 'USB cable')
+        for here in ('localhost', '127.0.0.1', '[::1]', 'mypc.local', 'mypc'):
+            self.assertIn('USB cable', show(f'ipp://{here}:60000/ipp/print'), here)
+        for elsewhere in ('127.local', '127.0.0.1.local', 'localhost.local', '10.0.0.7', 'mypc.evil.local'):
+            self.assertNotIn('USB', show(f'ipp://{elsewhere}:60000/ipp/print'), elsewhere)
+        self.assertEqual(show('dnssd://Living%20Room._ipp._tcp.local/?uuid=1'), 'Living Room._ipp._tcp.local')
+        self.assertEqual(show('ipp://[bad'), 'ipp')
+
+    def test_stopped_or_missing_printing(self):
+        self.running = False
+        self.assertEqual(self.module.printers_state({})['service'], 'stopped')
+        self.assertEqual(self.act(do='find'), ('stopped', ''))
+        self.missing = {'ippfind'}
+        self.assertEqual(self.module.printers_state({})['service'], 'missing')
+        self.assertEqual(self.act(do='test', id='Test_Printer'), ('missing', ''))
+
+    # searching
+    def test_search_shows_twins_once_and_keeps_addresses_to_itself(self):
+        one = 'ipp://hp.local:631/ipp/print\0HP | Living Room\0'
+        self.dns = {'_ipp._tcp': one + 'ipp://b.local:631/ipp/print\0HP | Living Room\0', '_ipps._tcp': one.replace('ipp://', 'ipps://') + 'ipps://c.local:443/ipp\0Zed\0'}
+        found = {}
+        self.assertEqual(self.act(found, do='find'), ('found', '3'))
+        self.assertEqual(sorted(p['uri'] for p in found.values()), ['ipp://b.local:631/ipp/print', 'ipp://hp.local:631/ipp/print', 'ipps://c.local:443/ipp'])
+        self.assertTrue(all(len(key) == 16 for key in found))
+        shown = self.module.printers_state(found)['found']
+        self.assertEqual({tuple(sorted(f)) for f in shown}, {('address', 'id', 'known', 'name')})
+        self.assertNotIn('://', json.dumps(shown))
+        self.assertIsNotNone(self.module.printer_address('ipp://HP_Office.local/ipp'))
+        old = next(iter(found))
+        self.dns = {'_ipp._tcp': '', '_ipps._tcp': ''}
+        self.assertEqual(self.act(found, do='find'), ('none-found', ''))
+        self.assertEqual(self.act(found, do='add', id=old), ('old', ''))
+        self.assertEqual([c for c in self.ran if c[0] not in ('lpstat', 'ippfind')], [])
+
+    def test_a_search_that_did_not_work_is_not_called_empty(self):
+        self.answers[('ippfind',)] = (1, '', 'ippfind: Unable to use mDNS\n')
+        app, _page, said = self.window()
+        app.printers_action('{"do":"find"}')
+        self.assertEqual(said[-1]['reply']['code'], 'failed')
+        self.assertIn('mDNS', said[-1]['reply']['detail'])
+
+    def test_hostile_names_and_addresses(self):
+        rlo, name = '\u202e', 'Real\nprinter Office disabled since\t\x1b[31m\u202e\u200b<img src=x onerror=alert(1)>' + 'x' * 200
+        bad = ['file:///etc/passwd', 'http://a.local/', 'socket://a.local', 'ipp://user:pw@a.local/', 'ipp://a.local:99999/', 'ipp:///x', 'ipp://a b/', 'ipp://-o/',
+               'ipp://a.local/\n--exec', 'ipp://\u0430.local/', 'ipp://a.local/' + 'x' * 600, 'ipp://mypc.local:631/printers/Mine', '', '-T']
+        self.dns['_ipp._tcp'] = ''.join(f'{uri}\0Bad\0' for uri in bad) + f'ipp://ok.local/ipp\0{name}\0' + 'half'
+        found = {}
+        self.act(found, do='find')
+        self.assertEqual([p['uri'] for p in found.values()], ['ipp://ok.local/ipp'])
+        shown = next(iter(found.values()))['name']
+        self.assertLessEqual(len(shown), 80)
+        self.assertTrue(shown.isprintable() and rlo not in shown and '\u200b' not in shown)
+        self.assertEqual(self.act(found, do='add', id=next(iter(found)))[0], 'added')
+        queue = next(d for d in self.did if d[0] == 'PrinterAdd')[1]
+        self.assertRegex(queue, r'^[A-Za-z0-9][A-Za-z0-9_]{0,40}$')
+        # In the list of printers a line break in one name cannot change or add another printer.
+        self.states[queue] = lpstat(queue, about='x\nprinter Office disabled since now -\n\tpaused')
+        rows = {p['queue']: p['state'] for p in self.module.printers_state({})['printers']}
+        self.assertEqual(rows, {'Test_Printer': 'ready', 'Office': 'ready', queue: 'ready'})
+
+    def test_queue_names(self):
+        make = self.module.queue_name
+        self.assertEqual(make('HP LaserJet (2nd floor)'), 'HP_LaserJet_2nd_floor')
+        self.assertEqual(make('Büro'), 'Buro')
+        self.assertEqual(make('プリンター'), 'Printer')
+        self.assertEqual(make('プリンター', ['printer', 'Printer_2']), 'Printer_3')
+        for name in ('-o raw', '--help', '../../x', '', '___', '#/ ?'):
+            self.assertRegex(make(name), r'^[A-Za-z0-9]')
+
+    # changing
+    def add(self, uri='ipp://new.local/ipp/print', name='New One'):
+        return self.act({'id1': {'name': name, 'uri': uri}}, do='add', id='id1')
+
+    def test_adding_uses_the_password_window_and_no_command(self):
+        self.assertEqual(self.add(), ('added', 'New One'))
+        self.assertEqual(self.did, ['agent', ('PrinterAdd', 'New_One', 'ipp://new.local/ipp/print', 'everywhere', 'New One', '')], 'one change, so one password')
+        self.assertFalse([c for c in self.ran if c[0] in ('pkexec', 'sudo', 'lpadmin')])
+        self.assertEqual(self.add(), ('known', ''))
+        self.assertEqual(self.add(name='New One', uri='ipp://other.local/')[0], 'added')
+        self.assertIn('New_One_2', self.queues)
+
+    def test_only_the_steps_that_are_needed(self):
+        on, take = ('PrinterSetEnabled', 'New_One', True), ('PrinterSetAcceptJobs', 'New_One', True, '')
+        for new_off, wakes, steps in (((False, False), 0, []), ((True, False), 0, [on]), ((False, True), 0, [take]), ((True, True), 0, [on, take]), ((True, True), 2, [])):
+            self.queues.pop('New_One', None)
+            self.did.clear()
+            self.off, self.refusing, self.new_off, self.wakes = set(), set(), new_off, wakes
+            self.assertEqual(self.add(), ('added', 'New One'))
+            self.assertEqual([d for d in self.did if d != 'agent'][1:], steps, (new_off, wakes))
+        name = 'Test_Printer'
+        for off, refusing, steps in ((0, 0, []), (1, 0, ['PrinterSetEnabled']), (0, 1, ['PrinterSetAcceptJobs']), (1, 1, ['PrinterSetEnabled', 'PrinterSetAcceptJobs'])):
+            self.did.clear()
+            self.wakes, self.off, self.refusing = 0, {name} if off else set(), {name} if refusing else set()
+            shown = next(p for p in self.module.printers_state({})['printers'] if p['queue'] == name)
+            self.assertEqual(shown['state'], 'paused' if off or refusing else 'ready', 'Resume is there when it helps')
+            self.assertEqual(self.act(do='resume', id=name), ('resumed', ''))
+            self.assertEqual(self.did, (['agent'] if steps else []) + [(s, name, True) + (('',) if 'Accept' in s else ()) for s in steps])
+
+    def test_no_answer_from_linux_is_not_called_on(self):
+        self.states = {'Test_Printer': '', 'New_One': ''}
+        self.assertEqual(self.act(do='resume', id='Test_Printer')[0], 'failed')
+        self.assertEqual(self.add()[0], 'added-off')
+        self.assertEqual([d[0] for d in self.did if d != 'agent'], ['PrinterAdd'])
+
+    def test_closing_the_second_password_window_still_says_the_printer_is_added(self):
+        self.new_off, self.refuse = (True, False), {'PrinterSetEnabled': GLibError('NotPrivileged')}
+        self.assertEqual(self.add(), ('added-off', ''))
+
+    def test_a_printer_that_was_added_but_never_got_ready_is_not_called_added(self):
+        self.optionless = True
+        self.assertEqual(self.add(), ('half-added', ''))
+
+    def test_the_printer_is_asked_before_the_person_is(self):
+        self.missing = set()
+        line = '        document-format-supported (1setOf mimeMediaType) = '
+        for answer, code in (((0, line + 'application/postscript,application/octet-stream\n', ''), 'driver'),
+                             ((1, '', 'ipptool: Unable to connect to "new.local" on port 631 - Host is down\n'), 'unreachable'), ((124, '', ''), 'unreachable'),
+                             ((1, line + 'application/octet-stream,image/urf\n', ''), 'added'), ((1, 'something new', ''), 'added')):
+            self.did.clear()
+            self.queues.pop('New_One', None)
+            self.answers[('ipptool',)] = answer
+            self.assertEqual(self.add()[0], code)
+            self.assertEqual('agent' in self.did, code == 'added')
+
+    def test_what_the_password_window_and_the_system_answer(self):
+        denied = GLibError('GDBus.Error:org.opensuse.CupsPkHelper.Mechanism.NotPrivileged: org.opensuse.cupspkhelper.mechanism.printer-remote-edit')
+        for answer, code, detail in ((denied, 'password', ''), (GLibError('Timeout was reached'), 'password', ''), ('client-error-forbidden', 'password', ''),
+                                     (GLibError('GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not provided by any .service files'), 'missing', ''),
+                                     (GLibError('GDBus.Error:org.x.Odd: it\nbroke\u202e ' + 'y' * 300), 'failed', None),
+                                     ('client-error-not-found', 'failed', 'client-error-not-found'), ('Unable to connect to printer', 'unreachable', None)):
+            self.refuse = {'PrinterAdd': answer, 'PrinterDelete': answer, 'PrinterSetDefault': answer, 'PrinterSetEnabled': answer}
+            self.off = {'Test_Printer'}
+            for got in (self.add(), self.act(do='remove', id='Test_Printer'), self.act(do='default', id='Test_Printer'), self.act(do='resume', id='Test_Printer')):
+                self.assertEqual(got[0], code, answer)
+                self.assertTrue(len(got[1]) <= 120 and got[1].isprintable())
+                if detail is not None:
+                    self.assertEqual(got[1], detail)
+        self.assertIn('Test_Printer', self.queues)
+
+    def test_default_resume_remove(self):
+        self.assertEqual(self.act(do='default', id='Test_Printer'), ('default', ''))
+        self.assertEqual(self.default, 'Test_Printer', 'also when this person had a default of their own')
+        self.off = {'Test_Printer'}
+        self.assertEqual(self.act(do='resume', id='Test_Printer'), ('resumed', ''))
+        self.assertEqual(self.act(do='remove', id='Office'), ('automatic', ''))
+        self.assertEqual(self.act(do='remove', id='Test_Printer'), ('removed', ''))
+        self.assertEqual(self.act(do='remove', id='Test_Printer'), ('old', ''))
+        self.assertEqual([d[0] for d in self.did if d != 'agent'], ['PrinterSetDefault', 'PrinterSetEnabled', 'PrinterDelete'])
+
+    def test_test_page_and_cancel(self):
+        self.assertEqual(self.act(do='test', id='Test_Printer'), ('sent', ''))
+        self.assertEqual(self.ran[-1][:3], ['lp', '-d', 'Test_Printer'])
+        self.answers[('lp',)] = (1, '', 'lp: Error - The printer or class does not exist.\n')
+        self.assertEqual(self.act(do='test', id='Test_Printer'), ('failed', 'lp: Error - The printer or class does not exist.'))
+        self.jobs = f'Test_Printer-12 {getpass.getuser()} 1024   Sun\nTest_Printer-13 someone 1024   Sun\n'
+        self.assertEqual(self.act(do='cancel', id='Test_Printer-12'), ('cancelled', ''))
+        self.assertEqual(self.ran[-1], ['cancel', 'Test_Printer-12'])
+        self.answers[('cancel',)] = (1, '', "cancel: cancel-job failed: Job #12 is already canceled - can't cancel.\n")
+        self.assertEqual(self.act(do='cancel', id='Test_Printer-12'), ('cancelled', ''))
+        self.answers[('cancel',)] = (1, '', 'cancel: Forbidden\n')
+        self.assertEqual(self.act(do='cancel', id='Test_Printer-12'), ('failed', 'cancel: Forbidden'))
+        before = len([c for c in self.ran if c[0] == 'cancel'])
+        self.act(do='cancel', id='Test_Printer-13')   # someone else's, or not there
+        self.act(do='cancel', id='-a')
+        self.assertEqual(len([c for c in self.ran if c[0] == 'cancel']), before)
+        self.assertNotIn('agent', self.did)           # none of these needs a password
+
+    def test_names_that_are_not_in_the_list_do_nothing(self):
+        for do in ('add', 'test', 'default', 'resume', 'remove'):
+            for bad in ('Nope', '-d', '', None, 7, ['Test_Printer'], 'ipp://evil.example/', 'Test_Printer\n'):
+                self.assertEqual(self.act(do=do, id=bad), ('old', ''), (do, bad))
+        self.assertEqual(self.did, [])
+        self.assertEqual({c[0] for c in self.ran}, {'lpstat'})
+
+    # the window
+    def window(self, tool='settings'):
+        app = self.module.Workspace()
+        app.context, app.device_key, app.native = object(), 'key', []
+        app.open_tool(tool)
+        page = app.windows[tool].child
+        page.get_uri = lambda: self.module.URL
+        said = []
+        page.evaluate_javascript = lambda script, *_: said.append(json.loads(script.split('{detail: ', 1)[1].rsplit('}))', 1)[0]))
+        self.module.threading = types.SimpleNamespace(Lock=threading.Lock, Thread=lambda target, args=(), daemon=True: types.SimpleNamespace(
+            start=lambda: target(*args), join=lambda: None))   # at once, instead of beside the window
+        self.module.GLib.idle_add = lambda run, *args: run(*args)
+        return app, page, said
+
+    def test_only_settings_is_heard(self):
+        for tool in ('notes', 'launcher', 'app-shop', 'assistant'):
+            app, page, said = self.window(tool)
+            app.printers_status = app.printers_action = mock.MagicMock()
+            app.on_message(tool, page, 'printers-status')
+            app.on_message(tool, page, 'printers-action:{"do":"find"}')
+            app.printers_status.assert_not_called()
+            self.assertEqual(said, [])
+
+    def test_every_message_gets_an_answer_and_the_buttons_come_back(self):
+        app, page, said = self.window()
+        app.on_message('settings', page, 'printers-status')
+        self.assertEqual((said[-1]['reply'], said[-1]['busy'], len(said[-1]['printers'])), (None, '', 2))
+        for raw, code in (('{"do":"test","id":"Test_Printer"}', 'sent'), ('{"do":"test","id":"Nope"}', 'old'), ('{"do":"rm -rf"}', 'refused'), ('nonsense', 'refused'),
+                          ('[]', 'refused'), ('{"do":["add"]}', 'refused'), ('{"do":"test","id":"' + 'x' * 2000 + '"}', 'refused')):
+            app.on_message('settings', page, 'printers-action:' + raw)
+            self.assertEqual((said[-1]['reply']['code'], said[-1]['busy']), (code, ''), raw)
+        with mock.patch.object(self.module, 'run_printer_action', side_effect=RuntimeError('boom')):
+            app.printers_action('{"do":"find"}')
+        self.assertEqual((said[-1]['reply']['code'], said[-1]['reply']['detail'], said[-1]['busy']), ('failed', 'boom', ''))
+        with mock.patch.object(self.module, 'printers_state', side_effect=RuntimeError('boom')):
+            app.printers_action('{"do":"test","id":"Test_Printer"}')
+        self.assertEqual((said[-1]['service'], said[-1]['reply']['code']), ('error', 'sent'))
+
+    def test_one_change_at_a_time_and_a_window_opened_meanwhile_knows(self):
+        app, page, said = self.window()
+
+        def slow(_req, _found):
+            app.on_message('settings', page, 'printers-status')
+            self.assertEqual(said[-1]['busy'], 'add')
+            app.on_message('settings', page, 'printers-action:{"do":"remove","id":"Test_Printer"}')
+            self.assertEqual(said[-1]['reply']['code'], 'busy')
+            return 'added', 'x'
+        with mock.patch.object(self.module, 'run_printer_action', side_effect=slow):
+            app.printers_action('{"do":"add","id":"1"}')
+        self.assertEqual((said[-1]['busy'], said[-1]['reply']['code']), ('', 'added'))
+        app.windows.clear()
+        app.printers_status()   # Settings was closed: nothing to tell, and no crash
+
+    def test_an_older_look_never_replaces_a_newer_one(self):
+        app, _page, said = self.window()
+        app.printers_tell(5, {'new': 1}, None)
+        app.printers_tell(4, {'old': 1}, None)
+        self.assertEqual(len(said), 1)
+        app.printers_tell(4, {}, {'ok': True})
+        self.assertEqual(len(said), 2)
+
+    def test_in_the_mac_window_nothing_is_changed(self):
+        self.module.LOCAL_HOST = False
+        app, page, said = self.window()
+        app.on_message('settings', page, 'printers-status')
+        self.assertEqual(said[-1]['mode'], 'mac')
+        app.on_message('settings', page, 'printers-action:{"do":"find"}')
+        self.assertEqual(said[-1]['reply']['code'], 'refused')
+        self.assertEqual(self.ran, [])
+
+    def test_the_local_server_still_takes_no_commands(self):
+        serve = importlib.util.module_from_spec(importlib.util.spec_from_file_location('serve', Path(__file__).with_name('serve.py')))
+        serve.__spec__.loader.exec_module(serve)
+        server = serve.ThreadingHTTPServer(('127.0.0.1', 0), serve.Handler)
+        server.origin_host = f'127.0.0.1:{server.server_port}'
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for method in ('POST', 'PUT', 'DELETE'):
+                c = http.client.HTTPConnection(server.origin_host, timeout=5)
+                c.request(method, '/_veynor/printers', body='{"do":"find"}', headers={'Host': server.origin_host})
+                self.assertGreaterEqual(c.getresponse().status, 400)
+                c.close()
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == '__main__':

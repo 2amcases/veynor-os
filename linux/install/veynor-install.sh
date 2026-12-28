@@ -141,8 +141,15 @@ say "Installing packages (enter your password if asked)"
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update
 NEED=(xfce4 xfce4-terminal thunar xfce4-appfinder xfce4-notifyd network-manager bluez lxpolkit
       python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 librsvg2-bin curl xdg-utils
-      flatpak gnome-software libglib2.0-bin libgomp1)
+      flatpak gnome-software libglib2.0-bin libgomp1
+      cups cups-client cups-ipp-utils cups-filters cups-pk-helper avahi-daemon libnss-mdns ipp-usb)
+HAD_BROWSED=$(dpkg-query -W -f='${Status}' cups-browsed 2>/dev/null | grep -c "ok installed" || true)
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "${NEED[@]}" || die "the packages could not be installed (see the messages above)."
+# The printing packages can bring a helper that adds every printer on the network by itself, also a stranger's.
+# You add printers in Settings. A computer that already had the helper keeps it as it was.
+if [ "$HAD_BROWSED" = 0 ] && systemctl list-unit-files cups-browsed.service 2>/dev/null | grep -q cups-browsed; then
+  sudo systemctl disable --now cups-browsed >/dev/null 2>&1 || echo "  (could not turn off cups-browsed: printers may show up by themselves)"
+fi
 # Nice to have: each may be missing on older releases, so one failure does not stop the install.
 for p in xfce4-docklike-plugin xfce4-pulseaudio-plugin pavucontrol gnome-software-plugin-flatpak \
          wireplumber pulseaudio-utils network-manager-gnome fonts-inter; do

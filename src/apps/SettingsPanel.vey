@@ -16,6 +16,7 @@ import { AppGlyph } from '../shell/icons'
 import { AppPage, Section } from './ui'
 import { SettingsLayout, SettingsGroup } from './SettingsLayout'
 import { BluetoothSection } from './BluetoothSettings'
+import { PrintersSection } from './PrinterSettings'
 import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
 import { OS_VERSION } from '../kernel/releaseCheck'
@@ -317,6 +318,7 @@ export default fn Settings({ target }: AppProps) {
     </Section>
     </SettingsGroup>
     <SettingsGroup category="connected">{hasLinuxDesktop ? <ThisComputerSection /> : <BluetoothSection />}</SettingsGroup>
+    {hasLinuxDesktop and <SettingsGroup category="connected"><PrintersSection /></SettingsGroup>}
     <SettingsGroup category="connected"><ComputerSyncSection /></SettingsGroup>
     <SettingsGroup category="connected">
     <AssistantSection />

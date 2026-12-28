@@ -54,3 +54,19 @@ rough weight, and offensive words removed.
 ## Fonts
 
 Inter (`public/fonts/inter.woff2`), Copyright 2016 The Inter Project Authors, SIL Open Font License 1.1. The full text is in `public/fonts/LICENSE-Inter.txt`.
+
+## Printing (installed from Debian or Ubuntu, not part of the download)
+
+The installer asks Debian or Ubuntu for these programs. Veynor starts them and copies none of their code. Their full
+licence texts are in `/usr/share/doc/<package>/copyright` after installing. Licences as in Debian 13.
+
+| Package | Licence |
+|---|---|
+| cups, cups-client, cups-ipp-utils | Apache-2.0 with a GPL-2/LGPL-2 exception; small parts Zlib and BSD-2-Clause |
+| cups-filters | Mixed: GPL-2, GPL-2+, GPL-3, GPL-3+, LGPL-2.1+, MIT |
+| cups-pk-helper | GPL-2+ |
+| avahi-daemon | LGPL |
+| libnss-mdns | LGPL-2+ |
+| ipp-usb | BSD-2-Clause |
+
+AirPrint and CUPS are trademarks of Apple Inc. IPP Everywhere is a trademark of the IEEE-ISTO.

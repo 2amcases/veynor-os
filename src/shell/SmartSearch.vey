@@ -15,6 +15,7 @@ fn readCatalog() {
   const privateContentAvailable = unlocked and vaultOpen()
   return [...buildSearchCatalog({
     unlocked,
+    linux: hasLinuxDesktop,
     apps: getRegisteredApps().map(app => hasLinuxDesktop and app.id == 'gesture-lab' ? { ...app, name: 'Gesture Control', desktopSetting: true } : app),
     notes: privateContentAvailable ? flatNotes(pagesStore.get().pages) : [],
     entries: privateContentAvailable ? secureStorageFor('journal').get('entries', []) : [],

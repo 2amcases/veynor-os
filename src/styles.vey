@@ -2640,6 +2640,22 @@ body { background: #0c0d10; }
 .os:has(.linux-launcher) .search-close { display: none; }
 .os:not(.eink):has(.linux-launcher) .smart-search::backdrop { background: var(--bg); }
 
+/* Settings: printers */
+.printer-row, .printer-job { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid var(--sep); }
+.printer-job { padding: 6px 0; border: 0; }
+.printer-name { display: grid; gap: 3px; flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.printer-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.printers .badge { padding: 3px 10px; border-radius: 9px; background: var(--fill); font-size: 12.5px; font-weight: 600; }
+.printer-name .badge { margin-left: 8px; }
+.printer-problem { color: var(--text); font-size: 13.5px; }
+.printer-problem::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: #d97706; }
+.printer-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; padding-bottom: 10px; }
+.printer-sub { margin: 16px 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.printer-reply { margin: 4px 0 12px; }
+.printer-row .printer-reply { flex: 1 0 100%; margin: 0; }
+.printer-head p { flex: 1 1 240px; }
+.printer-buttons { align-items: center; }
+
 /* Calendar */
 .calendar { position: relative; height: 100%; outline: none; }
 .calendar-page { height: 100%; }

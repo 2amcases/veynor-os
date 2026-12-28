@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { parsePrinters, printerMessage, problemText, replyText, serviceText, stateText, waitingText } from '../src/kernel/printers.vey'
+import { settingsDocuments } from '../src/kernel/searchCatalog.vey'
+
+# What Settings → Printers makes of the desktop's answers. The Linux side is tested in linux/desktop/workspace/test_workspace.py.
+const reply = (code: string, detail = '') => replyText({ ok: false, action: 'add', code, detail })
+
+test('every message says what to do', () => {
+  assert.equal(reply('none-found'), 'No printers found. Turn it on and use the same Wi-Fi, or plug in the USB cable. Older printers that need a driver do not work yet.')
+  assert.equal(reply('driver'), 'This printer needs a driver. Veynor cannot add it yet.')
+  assert.equal(reply('unreachable'), 'Cannot reach the printer. Turn it on, check Wi-Fi, then try again.')
+  assert.equal(reply('password'), 'An admin password is needed. Nothing changed.')
+  assert.equal(reply('stopped'), 'The printing service is stopped. Restart the computer.')
+  assert.equal(reply('missing'), 'Printing is not installed. Run the Veynor installer again.')
+  assert.equal(reply('failed', 'client-error-not-found'), 'That did not work: client-error-not-found')
+  assert.equal(reply('something-new', 'why'), 'That did not work: why')
+  assert.match(reply('failed'), /no reason/)
+  assert.equal(reply('sent'), 'Sent to the printer.')
+  assert.equal(reply('found', '1'), 'Found 1 printer.')
+  assert.equal(reply('found', '3'), 'Found 3 printers.')
+  const say = (problem: string, state = 'ready', detail = '') => problemText(parsePrinters({ mode: 'local', printers: [{ queue: 'P', problem, state, detail }] })!.printers[0])
+  assert.equal(say(''), '')
+  assert.equal(say('', 'paused'), 'Printer is paused. Press Resume.')
+  assert.match(say('unreachable', 'printing'), /^Cannot reach the printer/)
+  assert.equal(say('paper', 'paused'), 'Out of paper. Add paper, then press Resume if it is still paused.')
+  assert.match(say('ink-low'), /low/)
+  assert.match(say('ink-empty'), /empty/)
+  assert.equal(say('attention', 'ready', 'media jam'), 'The printer needs attention: media jam.')
+  assert.equal(stateText({ problem: 'unreachable', state: 'printing' }), 'Not reachable')
+  assert.equal(stateText({ problem: 'paper', state: 'paused' }), 'Paused')
+  assert.equal(serviceText({ service: '', detail: '' }), '')
+  assert.match(waitingText('add'), /admin password/)
+  assert.ok(not /password/.test(waitingText('test') + waitingText('cancel') + waitingText('find')))
+  for code in ['added', 'half-added', 'added-off', 'known', 'sent', 'default', 'resumed', 'removed', 'cancelled', 'old', 'automatic', 'busy', 'refused'] {
+    assert.ok(not reply(code, 'x').startsWith('That did not work'), `${code} has its own words`)
+    assert.ok(not /printed/i.test(reply(code, 'x')), 'nobody knows whether it was printed')
+  }
+})
+test('odd or missing answers never break Settings', () => {
+  for bad in [null, 'x', 7, [], {}, { mode: 'other' }] {
+    assert.equal(parsePrinters(bad), null)
+  }
+  const s = parsePrinters({ mode: 'local', service: 'odd', printers: [null, { queue: 7 }, { queue: 'P', state: 'odd', problem: 'odd', default: 'yes', name: 'n'.repeat(500) }], jobs: 'x', found: [{ id: 'a' }, { name: 'no id' }], busy: 9 })!
+  assert.deepEqual([s.mac, s.service, s.jobs, s.busy, s.reply], [false, '', [], '', null])
+  assert.deepEqual(s.printers.map(p => [p.queue, p.state, p.problem, p.isDefault, p.name.length]), [['P', 'ready', '', false, 80]])
+  assert.deepEqual(s.found, [{ id: 'a', name: 'Printer without a name', address: '', known: '' }])
+  assert.equal(parsePrinters({ mode: 'mac' })!.mac, true)
+})
+test('the page sends an action and an id, never an address', () => {
+  assert.equal(printerMessage('find'), 'printers-action:{"do":"find"}')
+  assert.equal(printerMessage('add', 'a1b2'), 'printers-action:{"do":"add","id":"a1b2"}')
+  const s = parsePrinters({ mode: 'local', found: [{ id: 'a', name: 'P', address: 'p.local:631', uri: 'ipp://p.local/' }] })!
+  assert.ok(not JSON.stringify(s).includes('ipp://'))
+})
+test('Printers is found in Settings on Linux only', () => {
+  assert.ok(settingsDocuments(true).some(d => d.title == 'Printers'))
+  assert.ok(not settingsDocuments(false).some(d => d.title == 'Printers'))
+})
