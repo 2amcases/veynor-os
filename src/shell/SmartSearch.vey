@@ -4,7 +4,7 @@ import { commands, getRegisteredApps, system } from '../kernel/system'
 import { secureStorageFor, vaultOpen } from '../kernel/vault'
 import { calendarStore } from '../kernel/calendar'
 import { filesStore } from '../kernel/files'
-import { hasLinuxDesktop } from './LinuxWorkspace'
+import { hasLinuxDesktop, hasNightLight } from './LinuxWorkspace'
 import { pagesStore } from '../kernel/pagesStore'
 import { flatNotes } from '../kernel/pagesCompat'
 import { buildSearchCatalog } from '../kernel/searchCatalog'
@@ -16,6 +16,7 @@ fn readCatalog() {
   return [...buildSearchCatalog({
     unlocked,
     linux: hasLinuxDesktop,
+    nightLight: hasNightLight,
     apps: getRegisteredApps().map(app => hasLinuxDesktop and app.id == 'gesture-lab' ? { ...app, name: 'Gesture Control', desktopSetting: true } : app),
     notes: privateContentAvailable ? flatNotes(pagesStore.get().pages) : [],
     entries: privateContentAvailable ? secureStorageFor('journal').get('entries', []) : [],

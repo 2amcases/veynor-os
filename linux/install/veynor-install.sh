@@ -57,6 +57,13 @@ case "${1:-}" in
     [ -x "$LIN/veynor-alerts" ] && "$LIN/veynor-alerts" clear || true
     rm -f "$CFG/autostart/veynor-alerts.desktop"
     if [ -d "$HOME/.local/share/veynor-ai" ] && [ -x "$LIN/veynor-ai" ]; then bash "$LIN/veynor-ai" remove || true; fi
+    # Night light: stop it, normal screen colours, then its three files.
+    if [ -x "$LIN/veynor-nightlight" ]; then
+      systemctl --user stop veynor-nightlight.service 2>/dev/null || true
+      "$LIN/veynor-nightlight" reset || true
+    fi
+    rm -f "$CFG/autostart/veynor-nightlight.desktop" "$CFG/systemd/user/veynor-nightlight.service" "$LIN/veynor-nightlight"
+    systemctl --user daemon-reload 2>/dev/null || true
     export VEYNOR_PANEL_RESTART=no   # several panel changes, one restart at the end
     [ -x "$LIN/veynor-dock" ] && sh "$LIN/veynor-dock" --undo || true
     [ -x "$LIN/veynor-fullscreen" ] && sh "$LIN/veynor-fullscreen" --undo || true
@@ -215,7 +222,7 @@ exec /usr/local/lib/veynor/veynor-workspace "$@"'
   chmod 755 "$HOME/.local/bin/veynor-workspace"
   printf '%s\n' "$WRAP" > "$REL/veynor-workspace"   # install-launchers.py copies this one
 fi
-for f in veynor-dock veynor-fullscreen veynor-keys veynor-web veynor-look veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts; do
+for f in veynor-dock veynor-fullscreen veynor-keys veynor-web veynor-look veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts veynor-nightlight; do
   install -m 755 "$FILES/$f" "$LIN/$f"
 done
 # Settings runs this one as admin, so it lives where only an admin can change it (not in your home folder).
@@ -226,7 +233,13 @@ fi
 rm -f "$LIN/veynor-password-policy"
 ln -sfn "$LIN/veynor-selftest" "$HOME/.local/bin/veynor-selftest"
 ln -sfn "$LIN/veynor-make-default" "$HOME/.local/bin/veynor-make-default"
-rm -rf "$LIN/look"; cp -R "$FILES/look" "$LIN/look"
+# The wallpaper pictures are made here, before anybody logs in. After an update the desktop looks for the picture at once;
+# when it is not there yet, the background stays black until the next login.
+rm -rf "$LIN/look.new"; cp -R "$FILES/look" "$LIN/look.new"
+for w in dark light; do
+  rsvg-convert -w 2560 -h 1440 "$LIN/look.new/wallpapers/veynor-$w.svg" -o "$LIN/look.new/wallpapers/veynor-$w.png" 2>/dev/null || rm -f "$LIN/look.new/wallpapers/veynor-$w.png"
+done
+rm -rf "$LIN/look"; mv "$LIN/look.new" "$LIN/look"
 # The way back, short enough to type on a text console (Ctrl+Alt+F3) if the screen ever breaks.
 cat > "$HOME/veynor-rescue.sh" <<'EOF'
 #!/bin/sh
@@ -274,6 +287,36 @@ Exec=/bin/sh $LIN/veynor-first-login $REL
 OnlyShowIn=XFCE;
 NoDisplay=true
 EOF
+
+# Night light (Settings, Display & power): warmer screen colours. The service runs only while it is on. However it ends,
+# systemd runs "reset" after it, which gives the screen its normal colours back.
+mkdir -p "$CFG/systemd/user"
+cat > "$CFG/systemd/user/veynor-nightlight.service" <<EOF
+[Unit]
+Description=Veynor night light
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=$LIN/veynor-nightlight run
+ExecReload=/bin/kill -HUP \$MAINPID
+ExecStopPost=-$LIN/veynor-nightlight reset
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+Nice=10
+EOF
+cat > "$CFG/autostart/veynor-nightlight.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Veynor night light
+Exec=$LIN/veynor-nightlight login
+OnlyShowIn=XFCE;
+NoDisplay=true
+EOF
+# An update while it is on: go on with the new version. Fails quietly when nothing runs yet, which is fine.
+{ systemctl --user daemon-reload && systemctl --user try-restart veynor-nightlight.service; } >/dev/null 2>&1 || true
 
 # Reminders and timers with every window closed: look once at login for what came due meanwhile.
 cat > "$CFG/autostart/veynor-alerts.desktop" <<EOF

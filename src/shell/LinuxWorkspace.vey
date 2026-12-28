@@ -22,6 +22,8 @@ const token = host ? (window as Window & { __veynorBridge?: string }).__veynorBr
 const bridge = host and { postMessage: (action: string) => host.postMessage(token ? `${token} ${action}` : action) }
 
 export const hasLinuxDesktop = Boolean(bridge)
+/** The desktop says so itself: an Xfce session on X11 on this very computer, with the helper installed. */
+export const hasNightLight = hasLinuxDesktop and (window as Window & { __veynorNightLight?: boolean }).__veynorNightLight == true
 
 # Send a message to the Linux host (desktop windows, gestures). No-op off Linux.
 export fn postDesktop(message: string) {

@@ -1,5 +1,8 @@
 import { createStore } from './store'
+import { cannotReadDay, cannotReadTime, dateOf, dayOf, isDay, isTime, timeText, two } from './when'
 import { flushVault, onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+
+export { dateOf, dayNumbers, dayOf, isDay, isTime, readDay, readTime, timeText } from './when'
 
 # Calendar events, in the encrypted vault. A date is "YYYY-MM-DD" and a time is "HH:MM", exactly as typed, never a
 # moment in UTC: 3:00 PM stays 3:00 PM when the computer moves to another time zone or the clocks change.
@@ -16,16 +19,6 @@ export const DAY_ALERTS: { id: AlertChoice; label: string }[] = [{ id: 'none', l
 export const alertChoices = (allDay: boolean) => allDay ? DAY_ALERTS : TIMED_ALERTS
 
 # ── Dates ───────────────────────────────────────────────────────────────────
-const two = (n: number) => String(n).padStart(2, '0')
-export const dayOf = (d: Date) => `${String(d.getFullYear()).padStart(4, '0')}-${two(d.getMonth() + 1)}-${two(d.getDate())}`
-const timeOf = (d: Date) => `${two(d.getHours())}:${two(d.getMinutes())}`
-# Noon, because in some places the clocks change at midnight and that hour does not exist.
-export fn dateOf(day: string): Date {
-  const [y, m, d] = day.split('-').map(Number)
-  return new Date(y, m - 1, d, 12)
-}
-export const isDay = (value: unknown): value is string => typeof value == 'string' and /^(19|[2-9]\d)\d\d-\d\d-\d\d$/.test(value) and dayOf(dateOf(value)) == value
-export const isTime = (value: unknown): value is string => typeof value == 'string' and /^([01]\d|2[0-3]):[0-5]\d$/.test(value)
 export fn addDays(day: string, days: number): string {
   const d = dateOf(day)
   d.setDate(d.getDate() + days)
@@ -46,51 +39,6 @@ export const weekOf = (day: string): string[] => {
 export const monthGrid = (day: string): string[] => {
   const sunday = weekOf(day.slice(0, 8) + '01')[0]
   return Array.from({ length: 42 }, (_, i) => addDays(sunday, i))
-}
-/** A typed time as "HH:MM", or '' when it is not clear: 4:57 PM, 4:57 pm, 457pm, 4pm, 16:57 and 1657 all work.
- * `strict`, for a box where people type on a computer that says AM and PM: 4:00 could be either, so it is not guessed. */
-export fn readTime(value: string, strict = false): string {
-  const m = value.trim().match(/^(\d{1,2}?)(?::?(\d{2}))?\s*(?:([ap])\.?(?:m\.?)?)?$/i)
-  # "4" or "457" alone could be morning or afternoon, so it is not guessed.
-  if not m or (not m[3] and not /:|^\d{4}$/.test(value.trim())) {
-    return ''
-  }
-  let hour = Number(m[1])
-  if strict and not m[3] and hour >= 1 and hour <= 12 and not m[1].startsWith('0') {
-    return ''
-  }
-  if m[3] {
-    if hour < 1 or hour > 12 {
-      return ''
-    }
-    hour = hour % 12 + (m[3].toLowerCase() == 'p' ? 12 : 0)
-  }
-  const time = `${two(hour)}:${m[2] ?? '00'}`
-  return isTime(time) ? time : ''
-}
-/** The date in numbers, the way this computer writes it: 12/31/2026. */
-export const dayNumbers = (day: string) => dateOf(day).toLocaleDateString([], { year: 'numeric', month: 'numeric', day: 'numeric' })
-/** A typed date as "YYYY-MM-DD", or '': 12/31/2026, 12-31-26, 12312026 and 2026-12-31, in this computer's order. */
-export fn readDay(value: string): string {
-  const text = value.trim()
-  const order = new Intl.DateTimeFormat([], { year: 'numeric', month: 'numeric', day: 'numeric' }).formatToParts(new Date()).map(p => p.type[0]).filter(t => 'ymd'.includes(t)).join('')
-  const read = (parts: string[], as: string) => {
-    const [y, m, d] = ['y', 'm', 'd'].map(t => parts[as.indexOf(t)] ?? '')
-    const day = `${y.length == 2 ? '20' + y : y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`
-    return isDay(day) ? day : ''
-  }
-  const parts = text.match(/^(\d+)[^\d]+(\d+)[^\d]+(\d+)[^\d]*$/)?.slice(1)
-  if parts {
-    return read(parts, parts[0].length == 4 ? 'ymd' : order)
-  }
-  if not /^\d{8}$/.test(text) {
-    return ''
-  }
-  const cut = (as: string) => {
-    let at = 0
-    return [...as].map(t => text.slice(at, at += t == 'y' ? 4 : 2))
-  }
-  return read(cut(order), order) or read(cut('ymd'), 'ymd')
 }
 # Minutes on the wall clock. No time zone is involved, so a clock change cannot stretch or shorten an event.
 const wall = (day: string, time: string) => {
@@ -133,10 +81,10 @@ export fn eventProblem(e: EventInput): string {
     return 'Give the event a title.'
   }
   if not isDay(e.startDate) or not isDay(e.endDate) {
-    return `Veynor can't read the ${isDay(e.startDate) ? 'end' : 'start'} date. Write it like ${dayNumbers('2026-12-31')}.`
+    return cannotReadDay(isDay(e.startDate) ? 'end' : 'start')
   }
   if not e.allDay and (not isTime(e.startTime) or not isTime(e.endTime)) {
-    return `Veynor can't read the ${isTime(e.startTime) ? 'end' : 'start'} time. Write it like ${timeText('16:57')}.`
+    return cannotReadTime(isTime(e.startTime) ? 'end' : 'start')
   }
   if e.endDate < e.startDate or (not e.allDay and e.endDate == e.startDate and e.endTime < e.startTime) {
     return 'The end is before the start.'
@@ -173,11 +121,6 @@ export fn isOn(e: EventInput, day: string): boolean {
 export fn eventsOn(events: CalendarEvent[], day: string): CalendarEvent[] {
   const key = (e: CalendarEvent) => e.allDay ? '' : e.startDate < day ? '00:00' : e.startTime
   return events.filter(e => isOn(e, day)).sort((a, b) => key(a).localeCompare(key(b)) or a.created - b.created or a.id.localeCompare(b.id))
-}
-# Shown on a day without a clock change, so 2:30 AM stays 2:30 AM on every day.
-export const timeText = (time: string) => {
-  const [h, m] = time.split(':').map(Number)
-  return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 export const dayText = (day: string, options: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }) => dateOf(day).toLocaleDateString([], options)
 /** The time as this day's list says it: "from 11:00 PM" today, "until 1:00 AM" tomorrow. */

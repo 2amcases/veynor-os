@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { nightLine, nightSetMessage, nightTryMessage, parseNightLight } from '../src/kernel/nightLight.vey'
+import * as calendar from '../src/kernel/calendar.vey'
+import * as when from '../src/kernel/when.vey'
+import { settingsDocuments } from '../src/kernel/searchCatalog.vey'
+
+# Night light in Settings. The program that changes the colours is tested in linux/desktop/workspace/test_nightlight.py.
+const answer = (more = {}) => ({ mode: 'schedule', from: '21:00', to: '07:00', strength: 'medium', state: 'waiting', ok: null, ...more })
+const line = (more = {}) => nightLine(parseNightLight(answer(more))!)
+
+test('one line says how it is', () => {
+  assert.match(line().text, /^Starts at 9:00\sPM$/)
+  assert.match(line({ state: 'on' }).text, /^On until 7:00\sAM$/)
+  assert.equal(line({ mode: 'on', state: 'on' }).text, 'On')
+  assert.equal(line({ mode: 'off', state: 'off' }).text, 'Off')
+  assert.match(line({ state: 'try' }).text, /10 seconds/)
+  assert.deepEqual(line({ state: 'other' }), { text: 'Another program is changing screen colors. Turn it off to use Night light.', wrong: true })
+  assert.deepEqual(line({ mode: 'off', state: 'cannot' }), { text: 'This screen cannot change colors.', wrong: true })
+  assert.match(line({ mode: 'on', state: 'stopped' }).text, /not running\. Press On again/)
+  assert.equal(line({ ok: false }).wrong, true)
+  assert.equal(line({ ok: true }).wrong, false)
+})
+test('only known values are taken from the desktop and sent to it', () => {
+  for bad in [null, 7, [], {}, answer({ mode: 'ON' }), answer({ strength: 'max' }), answer({ from: '9 PM' }), answer({ to: undefined }), answer({ state: 'x' })] {
+    assert.equal(parseNightLight(bad), null)
+  }
+  assert.equal(parseNightLight(answer({ ok: 'yes' }))!.ok, null)
+  const extra = { ...parseNightLight(answer())!, more: 'x' }
+  assert.equal(nightSetMessage(extra), 'nightlight-action:{"do":"set","mode":"schedule","from":"21:00","to":"07:00","strength":"medium"}')
+  assert.equal(nightTryMessage('high'), 'nightlight-action:{"do":"try","strength":"high"}')
+})
+test('it is found in Settings only where it works', () => {
+  const has = (linux: boolean, night: boolean) => settingsDocuments(linux, night).some(d => d.title == 'Night light')
+  assert.deepEqual([has(true, true), has(true, false), has(false, false)], [true, false, false])
+  assert.equal(settingsDocuments(false).some(d => d.title == 'Night light'), false)
+})
+test('Calendar and Night light read times with the same code', () => {
+  assert.equal(calendar.readTime, when.readTime)
+  assert.equal(calendar.timeText, when.timeText)
+  for file in ['Calendar', 'NightLightSettings'] {
+    const code = readFileSync(new URL(`../src/apps/${file}.vey`, import.meta.url), 'utf8')
+    assert.ok(code.includes("from './WhenField'") and not code.includes('fn WhenField'), file)
+  }
+})

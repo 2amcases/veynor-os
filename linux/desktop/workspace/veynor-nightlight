@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Night light: warmer screen colours for the evening, on every screen of an Xfce (X11) desktop.
+
+  veynor-nightlight set MODE FROM TO STRENGTH   off|on|schedule HH:MM HH:MM low|medium|high (Settings does this)
+  veynor-nightlight try STRENGTH                show it for 10 seconds, then go back
+  veynor-nightlight try-stop                    go back now
+  veynor-nightlight status                      how it is, as JSON
+  veynor-nightlight login                       start it at login, when it was left on
+  veynor-nightlight run                         the service itself (systemd runs this)
+  veynor-nightlight reset                       normal colours again (systemd runs this whenever the service ends)
+
+X keeps a colour table per screen, also after the program that changed it has ended. So the table that was there before
+is saved first (in the login's own memory folder) and written back at the end, whoever or whatever ended this program.
+"""
+import json
+import os
+import signal
+import sys
+import time
+
+CONFIG = os.path.join(os.path.expanduser('~'), '.config', 'veynor', 'night-light.json')
+RUN = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'veynor-nightlight')
+BEFORE = os.path.join(RUN, 'before.json')   # each screen's own table, while it is warm
+UNIT = 'veynor-nightlight.service'
+MODES = ('off', 'on', 'schedule')
+STRENGTHS = {'low': (1, .86, .73), 'medium': (1, .79, .62), 'high': (1, .71, .47)}   # red, green, blue
+DEFAULT = {'mode': 'off', 'from': '21:00', 'to': '07:00', 'strength': 'medium'}
+TRY_SECONDS = 10
+LOOK_AGAIN = 60   # seconds. Standby and other programs change the table without telling anybody
+CLOSE = 300       # of 65535: some graphics drivers round the numbers they give back
+SETTLING = 60     # seconds after the start in which a colour profile may still be loaded
+SOON = 5          # seconds between two looks while something is still settling
+FADE = 30         # seconds: longer than a screensaver takes to fade
+
+
+# ── Settings ──
+def is_time(text):
+    return isinstance(text, str) and len(text) == 5 and text[2] == ':' and (text[:2] + text[3:]).isascii() \
+        and (text[:2] + text[3:]).isdigit() and int(text[:2]) < 24 and int(text[3:]) < 60
+
+
+def good(settings):
+    """The settings with only known fields, or None when something in them is not right."""
+    if not isinstance(settings, dict):
+        return None
+    s = {key: settings.get(key) for key in DEFAULT}
+    fine = s['mode'] in MODES and s['strength'] in list(STRENGTHS) and is_time(s['from']) and is_time(s['to']) and s['from'] != s['to']
+    return s if fine else None
+
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def write_json(path, data):
+    """All of it or nothing, and only for this user to read."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    part = f'{path}.{os.getpid()}'
+    try:
+        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    except OSError:
+        forget(part)
+        raise
+
+
+def forget(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def load():
+    return good(read_json(CONFIG)) or dict(DEFAULT)   # a broken file means Off
+
+
+def seconds(text):
+    return int(text[:2]) * 3600 + int(text[3:]) * 60
+
+
+def scheduled(settings, now):
+    """(is it time, seconds until that changes) for a time of the day in seconds."""
+    start, end = seconds(settings['from']), seconds(settings['to'])
+    on = start <= now < end if start < end else now >= start or now < end
+    return on, ((end if on else start) - now) % 86400
+
+
+def clock():
+    t = time.localtime()
+    return t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec
+
+
+def trying():
+    """(strength, seconds left) while Try is on, or (None, 0). Counted by a clock that nobody can set back."""
+    t = read_json(os.path.join(RUN, 'try.json'))
+    if isinstance(t, dict) and t.get('strength') in list(STRENGTHS) and isinstance(t.get('until'), (int, float)) and 0 < t['until'] < 1e12:
+        left = t['until'] - time.monotonic()
+        if 0 < left <= TRY_SECONDS:
+            return t['strength'], left
+    return None, 0
+
+
+# ── Colour tables: three lists (red, green, blue) of numbers from 0 to 65535 ──
+def plain(size):
+    line = [round(i * 65535 / (size - 1)) for i in range(size)] if size > 1 else [65535] * size
+    return [line, line, line]
+
+
+def warm(base, strength):
+    return [[round(v * f) for v in line] for line, f in zip(base, STRENGTHS[strength])]
+
+
+def near(a, b):
+    return all(len(x) == len(y) and all(abs(v - w) <= CLOSE for v, w in zip(x, y)) for x, y in zip(a, b))
+
+
+def ours(table, base):
+    return any(near(table, warm(base, s)) for s in STRENGTHS)
+
+
+def looks_warm(table):
+    return table[2][-1] < .8 * table[0][-1]
+
+
+def desktop_ended(*_):
+    """X is gone, and its tables with it. The notes about them must not reach the next login."""
+    forget(BEFORE)
+    os._exit(0)
+
+
+# ── X11, through ctypes. No package needed: GTK already brings libXrandr ──
+class Screens:
+    """The colour tables of the screens that are on."""
+    handlers = []
+
+    def __init__(self):
+        import ctypes as c
+        self.c = c
+
+        class Gamma(c.Structure):
+            _fields_ = [('size', c.c_int)] + [(n, c.POINTER(c.c_ushort)) for n in ('red', 'green', 'blue')]
+
+        class Resources(c.Structure):
+            _fields_ = [('timestamp', c.c_ulong), ('config', c.c_ulong), ('ncrtc', c.c_int), ('crtcs', c.POINTER(c.c_ulong))]   # more follows
+
+        class Crtc(c.Structure):
+            _fields_ = [('timestamp', c.c_ulong), ('x', c.c_int), ('y', c.c_int), ('width', c.c_uint), ('height', c.c_uint), ('mode', c.c_ulong)]   # more follows
+        self.x, self.r = c.CDLL('libX11.so.6'), c.CDLL('libXrandr.so.2')
+        shown, xid = c.c_void_p, c.c_ulong
+        for lib, name, result, args in (
+                (self.x, 'XOpenDisplay', shown, [c.c_char_p]), (self.x, 'XDefaultRootWindow', xid, [shown]), (self.x, 'XConnectionNumber', c.c_int, [shown]),
+                (self.x, 'XSync', c.c_int, [shown, c.c_int]), (self.x, 'XPending', c.c_int, [shown]), (self.x, 'XNextEvent', c.c_int, [shown, c.c_void_p]),
+                (self.x, 'XSetErrorHandler', shown, [c.c_void_p]), (self.x, 'XSetIOErrorHandler', shown, [c.c_void_p]),
+                (self.r, 'XRRQueryExtension', c.c_int, [shown, c.POINTER(c.c_int), c.POINTER(c.c_int)]),
+                (self.r, 'XRRSelectInput', None, [shown, xid, c.c_int]),
+                (self.r, 'XRRGetScreenResourcesCurrent', c.POINTER(Resources), [shown, xid]), (self.r, 'XRRFreeScreenResources', None, [c.POINTER(Resources)]),
+                (self.r, 'XRRGetCrtcInfo', c.POINTER(Crtc), [shown, c.POINTER(Resources), xid]), (self.r, 'XRRFreeCrtcInfo', None, [c.POINTER(Crtc)]),
+                (self.r, 'XRRGetCrtcGammaSize', c.c_int, [shown, xid]), (self.r, 'XRRGetCrtcGamma', c.POINTER(Gamma), [shown, xid]),
+                (self.r, 'XRRAllocGamma', c.POINTER(Gamma), [c.c_int]), (self.r, 'XRRSetCrtcGamma', None, [shown, xid, c.POINTER(Gamma)]),
+                (self.r, 'XRRFreeGamma', None, [c.POINTER(Gamma)])):
+            f = getattr(lib, name)
+            f.restype, f.argtypes = result, args
+        # A screen that is unplugged between two questions is an error in X, and X ends the program for it. Not this one.
+        handler = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)
+        gone = c.CFUNCTYPE(c.c_int, c.c_void_p)
+        plugged, ended = handler(lambda *_: 0), gone(desktop_ended)
+        Screens.handlers += [plugged, ended]   # X keeps pointing at them for as long as this program runs
+        self.x.XSetErrorHandler(plugged)
+        self.x.XSetIOErrorHandler(ended)
+        self.d = self.x.XOpenDisplay(None)
+        a, b = c.c_int(), c.c_int()
+        if not self.d or not self.r.XRRQueryExtension(self.d, a, b):
+            raise OSError('no X11 screen here')
+        self.root = self.x.XDefaultRootWindow(self.d)
+
+    def sizes(self):
+        """{screen: size of its table} for every screen that shows something. Size 0: it has no table."""
+        found = {}
+        res = self.r.XRRGetScreenResourcesCurrent(self.d, self.root)
+        if not res:
+            return found
+        for i in range(res.contents.ncrtc):
+            crtc = res.contents.crtcs[i]
+            info = self.r.XRRGetCrtcInfo(self.d, res, crtc)
+            if info:
+                if info.contents.mode:
+                    found[str(crtc)] = max(0, self.r.XRRGetCrtcGammaSize(self.d, crtc))
+                self.r.XRRFreeCrtcInfo(info)
+        self.r.XRRFreeScreenResources(res)
+        return found
+
+    def read(self, screen):
+        g = self.r.XRRGetCrtcGamma(self.d, int(screen))
+        if not g:
+            return None
+        n = g.contents.size
+        table = [list(line[:n]) for line in (g.contents.red, g.contents.green, g.contents.blue)]
+        self.r.XRRFreeGamma(g)
+        return table
+
+    def write(self, screen, table):
+        n = len(table[0])
+        g = self.r.XRRAllocGamma(n)
+        if not g:
+            return
+        for line, values in zip((g.contents.red, g.contents.green, g.contents.blue), table):
+            line_type = self.c.c_ushort * n
+            self.c.memmove(line, line_type(*values), 2 * n)
+        self.r.XRRSetCrtcGamma(self.d, int(screen), g)
+        self.x.XSync(self.d, 0)
+        self.r.XRRFreeGamma(g)
+
+    def listen(self):
+        """The number to wait on for "a screen was plugged in, unplugged or changed"."""
+        self.r.XRRSelectInput(self.d, self.root, 1 | 2 | 4)   # screen, crtc, output
+        self.x.XSync(self.d, 0)
+        return self.x.XConnectionNumber(self.d)
+
+    def drain(self):
+        event, seen = self.c.create_string_buffer(256), False
+        while self.x.XPending(self.d):
+            self.x.XNextEvent(self.d, event)
+            seen = True
+        return seen
+
+
+# ── The colours ──
+class Light:
+    """Warms screens and puts them back. What was there before is on disk before anything changes."""
+    def __init__(self, screens):
+        self.screens = screens
+        self.file = BEFORE
+        saved = read_json(self.file)
+        self.saved = {k: t for k, t in saved.items() if k.isascii() and k.isdigit() and len(k) < 20 and self.is_table(t)} if isinstance(saved, dict) else {}
+        self.started = {}     # when each screen was first warmed by this process
+        self.changed = None   # when X last told about a screen that was plugged in, unplugged or changed
+        self.good = {}        # when it was last seen the way it should be
+        self.dark = {}        # since when a screensaver has it dark
+        self.profiled = set() # screens whose colour profile came later
+        self.refused = set()  # screens that take the table but do not keep it
+
+    @staticmethod
+    def is_table(t):
+        return isinstance(t, list) and len(t) == 3 and all(isinstance(line, list) and len(line) == len(t[0]) > 0
+                                                          and all(type(v) is int and 0 <= v <= 65535 for v in line) for line in t)
+
+    def keep(self):
+        if self.saved:
+            write_json(self.file, self.saved)
+        else:
+            forget(self.file)
+
+    def base_from(self, table):
+        """What this table should count as "before", or None when another program made it warm."""
+        flat = plain(len(table[0]))
+        if near(table, flat):
+            return table
+        if ours(table, flat):
+            return flat          # ours, but the note of what was there is gone
+        return None if looks_warm(table) else table
+
+    def dimmed(self, k, table):
+        """A screensaver fades the screen with these same tables. Its dark moment is not what was there before, and not a
+        program to give way to either. True for up to half a minute; after that the darkness is somebody's wish."""
+        base = self.saved.get(k) or plain(len(table[0]))
+        full, share = base[0][-1] or 1, table[0][-1] / (base[0][-1] or 1)
+        fading = share < 1 and any(near(table, [[v * share for v in line] for line in warm(base, s)]) for s in STRENGTHS)   # its first moments
+        if share >= .95 and not fading:
+            self.dark.pop(k, None)
+            return False
+        since = self.dark.setdefault(k, time.monotonic())
+        return time.monotonic() - since < FADE or table[0][-1] < .25 * full
+
+    def soon(self):
+        """True while something may still change by itself, without X telling anybody. After a new resolution the plain
+        table is sometimes written once more, seconds later. This says only when to look, not whose table it is."""
+        now = time.monotonic()
+        return bool(self.dark) or (self.changed is not None and now - self.changed < SETTLING) \
+            or any(now - t < SETTLING + SOON for t in self.started.values())
+
+    def show(self, strength):
+        """Makes every screen this warm. Returns 'on', 'other' (another program changes the colours) or 'cannot'."""
+        sizes = self.screens.sizes()
+        for k in [k for k in {**self.saved, **self.started} if k not in sizes]:
+            self.put_back(k)     # switched off or unplugged: X keeps its table for when it comes back
+        self.keep()
+        self.refused &= set(sizes)
+        answers = [self.show_one(k, size, strength) for k, size in sizes.items()]
+        return next((a for a in ('other', 'on') if a in answers), 'cannot')
+
+    def show_one(self, k, size, strength):
+        table = self.screens.read(k) if size > 1 and k not in self.refused else None
+        if not table or len(table[0]) < 2:
+            return 'cannot'
+        base = self.saved.get(k)
+        if base and len(base[0]) != len(table[0]):
+            del self.saved[k]    # another table size: the screen was set up anew
+            base = None
+        flat, now = plain(len(table[0])), time.monotonic()
+        if base and not (ours(table, base) or near(table, base) or near(table, flat)):
+            if self.dimmed(k, table):
+                return 'on'
+            # A colour profile is loaded once, just after login, and is not warm. Everything else is another program.
+            early = k in self.started and k not in self.profiled and self.good.get(k, now) - self.started[k] < SETTLING
+            if not early or looks_warm(table):
+                return 'other'
+            self.profiled.add(k)
+            base = None
+        elif not base and not ours(table, flat) and self.dimmed(k, table):
+            return 'on'
+        self.dark.pop(k, None)
+        if not base:
+            base = self.base_from(table)
+            if not base:
+                return 'other'
+            self.saved[k] = base
+            self.keep()          # if this cannot be written, nothing is changed
+        self.started.setdefault(k, now)
+        target = warm(base, strength)
+        if not near(table, target):
+            self.screens.write(k, target)
+            back = self.screens.read(k)
+            if not back or not near(back, target):
+                self.screens.write(k, base)
+                self.refused.add(k)
+                return 'cannot'
+        self.good[k] = now
+        return 'on'
+
+    def put_back(self, k):
+        """Gives one screen its own colours back. False while a screensaver has it dark: then look again soon."""
+        table, base = self.screens.read(k), self.saved.get(k)
+        if table and len(table[0]) > 1:
+            flat = plain(len(table[0]))
+            if base and len(base[0]) == len(flat[0]) and ours(table, base):
+                self.screens.write(k, base)
+            elif ours(table, flat):
+                self.screens.write(k, flat)
+            elif base and not (near(table, base) or near(table, flat)) and self.dimmed(k, table):
+                return False     # it will put our warm table back, so the note of what was there stays
+        for notes in (self.saved, self.started, self.good, self.dark):
+            notes.pop(k, None)
+        self.profiled.discard(k)
+        return True
+
+    def hide(self):
+        """Normal colours again, exactly as they were. Another program's colours are left alone. False: not all yet."""
+        done = [self.put_back(k) for k in {**self.screens.sizes(), **self.saved}]
+        self.keep()
+        return all(done)
+
+    def go_back(self):
+        """hide(), and when a screensaver is in the way, once it is done."""
+        for _ in range(8):
+            if self.hide():
+                return
+            time.sleep(1)
+
+
+# ── The service ──
+def tell_systemd(text):
+    address = os.environ.get('NOTIFY_SOCKET')
+    if address:
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect('\0' + address[1:] if address.startswith('@') else address)
+            s.sendall(text.encode())
+
+
+def step(light, settings):
+    """Does what is right at this moment. Returns (state, seconds until to look again), or None when it is not needed."""
+    strength, left = trying()
+    if strength:
+        state = light.show(strength)
+        return 'try' if state == 'on' else state, min(left, SOON) if light.soon() else left
+    if settings['mode'] == 'off':
+        return None if light.hide() else ('off', SOON)   # a screensaver is in the way: stay until it is done
+    on, wait = (True, LOOK_AGAIN) if settings['mode'] == 'on' else scheduled(settings, clock())
+    state = light.show(settings['strength']) if on else 'waiting'
+    waiting = not on and not light.hide()
+    return state, min(wait, SOON) if waiting or light.soon() else wait
+
+
+def run(screens=None):
+    import select
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    signal.signal(signal.SIGHUP, lambda *_: None)   # "look at the settings again"
+    stop = []
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stop.append(1))
+    signal.set_wakeup_fd(write_end)
+    screens = screens or Screens()
+    light, wire, ready = Light(screens), screens.listen(), False
+    while not stop:
+        asked = request()
+        now = step(light, load())
+        if now is None and request() == asked:
+            break
+        if now is not None:
+            state, wait = now
+            write_json(os.path.join(RUN, 'state.json'), {'state': state, 'for': asked})
+            if not ready:
+                tell_systemd('READY=1')
+                ready = True
+            if screens.drain():
+                light.changed = time.monotonic()
+                wait = 1          # something changed while we were looking
+            seen, _, _ = select.select([wire, read_end], [], [], min(max(wait, .05), LOOK_AGAIN))
+            if read_end in seen:
+                os.read(read_end, 512)
+            if wire in seen and screens.drain():
+                light.changed = time.monotonic()
+                time.sleep(1)   # let the screen, and whoever sets it up, finish first
+                screens.drain()
+    light.go_back()
+    forget(os.path.join(RUN, 'state.json'))
+    if not ready:
+        tell_systemd('READY=1')
+    return 0
+
+
+def reset(screens=None):
+    try:
+        screens = screens or Screens()
+    except OSError as error:
+        print(f'Night light: {error}', file=sys.stderr)
+        if os.environ.get('DISPLAY'):
+            forget(BEFORE)     # that desktop has ended, and its colour tables with it
+        return 0
+    Light(screens).go_back()
+    return 0
+
+
+# ── What Settings and the login ask for ──
+def request():
+    """Changes whenever the settings or Try change, so an answer can be matched to its question."""
+    return [read_json(CONFIG), read_json(os.path.join(RUN, 'try.json'))]
+
+
+def systemctl(*args, timeout=40):
+    import subprocess
+    try:
+        return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=timeout).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
+
+
+def start():
+    """Starts the service, or tells the running one to look again. Waits for its answer."""
+    names = [n for n in ('DISPLAY', 'XAUTHORITY') if os.environ.get(n)] if os.environ.get('DISPLAY', '').startswith(':') else []
+    if names:
+        systemctl('import-environment', *names)
+    asked = request()
+    for _ in range(2):             # twice: it may have been ending just now
+        if systemctl('is-active', '--quiet', UNIT) != 0:
+            systemctl('daemon-reload')
+            systemctl('reset-failed', UNIT)
+            if systemctl('start', UNIT) != 0:
+                return 1
+        else:
+            systemctl('reload', UNIT)
+        for _ in range(40):
+            state = read_json(os.path.join(RUN, 'state.json'))
+            if isinstance(state, dict) and state.get('for') == asked:
+                return 0
+            time.sleep(.05)
+    return 1
+
+
+def set_to(mode, begin, end, strength):
+    settings = good({'mode': mode, 'from': begin, 'to': end, 'strength': strength})
+    if not settings:
+        return 2
+    if mode != 'off':
+        write_json(CONFIG, settings)
+        return start()
+    try:
+        write_json(CONFIG, settings)
+        saved = 0
+    except OSError as error:   # a full disk must not keep the screen warm
+        print(f'Night light: {error}', file=sys.stderr)
+        saved = 1
+    forget(os.path.join(RUN, 'try.json'))
+    systemctl('stop', UNIT)
+    return reset() or saved    # reset also when there was no service to stop
+
+
+def try_it(strength):
+    if strength not in STRENGTHS:
+        return 2
+    write_json(os.path.join(RUN, 'try.json'), {'strength': strength, 'until': time.monotonic() + TRY_SECONDS})
+    return start()
+
+
+def try_stop():
+    forget(os.path.join(RUN, 'try.json'))
+    if load()['mode'] != 'off':
+        return start()
+    systemctl('stop', UNIT)
+    return reset()
+
+
+def status(screens=None):
+    settings = load()
+    state = 'off'
+    try:
+        if not any(size > 1 for size in (screens or Screens()).sizes().values()):
+            state = 'cannot'
+    except OSError:
+        state = 'cannot'
+    if state == 'off' and (settings['mode'] != 'off' or trying()[0]):
+        said = read_json(os.path.join(RUN, 'state.json')) if systemctl('is-active', '--quiet', UNIT) == 0 else None
+        state = said.get('state', 'stopped') if isinstance(said, dict) else 'stopped'
+    return {**settings, 'state': state}
+
+
+def main(args):
+    os.umask(0o077)
+    command, rest = (args[0] if args else ''), args[1:]
+    if command == 'run' and not rest:
+        return run()
+    if command == 'reset' and not rest:
+        return reset()
+    if command == 'set' and len(rest) == 4:
+        return set_to(*rest)
+    if command == 'try' and len(rest) == 1:
+        return try_it(*rest)
+    if command == 'try-stop' and not rest:
+        return try_stop()
+    if command == 'login' and not rest:
+        forget(os.path.join(RUN, 'try.json'))
+        return start() if load()['mode'] != 'off' else 0
+    if command == 'status' and not rest:
+        print(json.dumps(status()))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

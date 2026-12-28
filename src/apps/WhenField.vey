@@ -1,0 +1,26 @@
+import { useState } from 'react'
+import { dayNumbers, readDay, readTime, timeText } from '../kernel/when'
+import { boxEntry } from './boxEntry'
+import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
+
+const SAYS_AM_PM = /[ap]/i.test(timeText('16:57'))
+# A date or a time. In the Linux window (WebKitGTK) the ready-made boxes do not go on from the hours to the minutes, so
+# typing 1657 gave 11 PM. There it is a text box: what was typed stays until you leave it, then it is written out
+# neatly. What cannot be read is passed on as '', so the screen can say so and never saves an old value in its place. `onDone`: the person left the box or pressed Enter.
+export fn WhenField({ kind, label, value, onChange, onDone }: { kind: 'date' | 'time'; label: string; value: string; onChange: (value: string) => void; onDone?: () => void }) {
+  const read = (text: string) => kind == 'date' ? readDay(text) : readTime(text, hasLinuxDesktop and SAYS_AM_PM)
+  const show = (v: string) => not hasLinuxDesktop or not v ? v : kind == 'date' ? dayNumbers(v) : timeText(v)
+  const [typed, setTyped] = useState(() => show(value))
+  const [entry] = useState(boxEntry)
+  const text = hasLinuxDesktop   # a ready-made box selects its own parts
+  return <input className="field" type={text ? 'text' : kind} autoComplete="off" spellCheck={false} aria-label={label} placeholder={kind == 'date' ? dayNumbers('2026-12-31') : timeText('16:57')} value={read(typed) == value ? typed : show(value)} onChange={e => {
+    setTyped(e.target.value)
+    onChange(read(e.target.value))
+  }} onMouseDown={e => {
+    if text and entry.down(e.currentTarget, e.button, document.activeElement == e.currentTarget) { e.preventDefault() }
+  }} onFocus={e => { if text { entry.focus(e.currentTarget) } }} onKeyDown={e => { if e.key == 'Enter' and not e.repeat { onDone?.() } }} onBlur={e => {
+    entry.leave(document.activeElement == e.currentTarget)
+    if value { setTyped(show(value)) }
+    onDone?.()
+  }} />
+}

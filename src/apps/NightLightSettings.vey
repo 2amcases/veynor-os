@@ -1,0 +1,106 @@
+import { useEffect, useRef, useState } from 'react'
+import { nightLine, nightSetMessage, nightTryMessage, NIGHT_MODES, NIGHT_STRENGTHS, NIGHT_TRY_STOP, parseNightLight, type NightLight, type NightSettings } from '../kernel/nightLight'
+import { cannotReadTime } from '../kernel/when'
+import { postDesktop } from '../shell/LinuxWorkspace'
+import { useOnePress } from './onePress'
+import { Section } from './ui'
+import { WhenField } from './WhenField'
+
+# Warmer colours on the whole screen (Linux desktop only). The desktop keeps the setting and does the work, also with
+# every Veynor window closed.
+export fn NightLightSection() {
+  const [light, setLight] = useState<NightLight | null>(null)
+  const [times, setTimes] = useState<{ from: string; to: string } | null>(null)   # what is in the boxes
+  const [waiting, setWaiting] = useState(0)   # buttons the desktop has not answered yet
+  const unanswered = useRef(0)
+  const box = useRef<HTMLDivElement>(null)
+  const onePress = useOnePress()
+  const look = () => { if box.current?.offsetParent { postDesktop('nightlight-status') } }
+  useEffect(() => {
+    const heard = (e: Event) => {
+      const next = parseNightLight((e as CustomEvent<unknown>).detail)
+      # An ordinary look that was asked before the last button knows only the old setting.
+      if not next or (next.ok == null and unanswered.current > 0) {
+        return
+      }
+      if next.ok != null {
+        unanswered.current = Math.max(0, unanswered.current - 1)
+        setWaiting(unanswered.current)
+        if unanswered.current > 0 { return }   # the answer to the last button is the one that counts
+      }
+      # An answer to a button counts. An ordinary look keeps what the last button said, until the state is another one.
+      setLight(old => next.ok == null and old?.ok == false and old.state == next.state ? { ...next, ok: false } : next)
+    }
+    window.addEventListener('veynor-nightlight', heard)
+    postDesktop('nightlight-status')
+    const timer = window.setInterval(look, 15_000)
+    return () => {
+      window.removeEventListener('veynor-nightlight', heard)
+      window.clearInterval(timer)
+    }
+  }, [])
+  # Try ends by itself. Look again when it should be over.
+  const trying = light?.state == 'try'
+  useEffect(() => {
+    if trying {
+      const timer = window.setInterval(look, 2_000)
+      return () => window.clearInterval(timer)
+    }
+  }, [trying])
+  if not light {
+    return <Section label="Night light"><div ref={box}><p className="muted small">Checking...</p></div></Section>
+  }
+  const from = times?.from ?? light.from
+  const to = times?.to ?? light.to
+  const problem = not from ? cannotReadTime('From') : not to ? cannotReadTime('To') : from == to ? 'Pick two different times.' : ''
+  const ask = (message: string) => {
+    unanswered.current++
+    setWaiting(unanswered.current)
+    postDesktop(message)
+  }
+  const set = (patch: Partial<NightSettings>) => {
+    # Boxes that cannot be read keep the times that were saved. The line below says so.
+    const next = { mode: light.mode, strength: light.strength, ...(problem ? { from: light.from, to: light.to } : { from, to }), ...patch }
+    setLight({ ...light, ...next, ok: null })
+    ask(nightSetMessage(next))
+  }
+  const cannot = light.state == 'cannot'
+  const line = nightLine(light)
+  return (<Section label="Night light"><div className="night" ref={box} onKeyDown={e => {
+    if e.key == 'Escape' and trying and not e.repeat {
+      e.preventDefault()
+      ask(NIGHT_TRY_STOP)
+    }
+    onePress(e)
+  }}>
+    <p className="muted small">Warmer screen colors for the evening, on the whole screen.</p>
+    <Choice label="Night light" items={NIGHT_MODES} value={light.mode} disabled={id => cannot and id != 'off'} choose={mode => set({ mode })} />
+    {light.mode == 'schedule' and <div className="night-times">
+      <label><span>From</span><WhenField kind="time" label="From" value={from} onChange={v => setTimes({ from: v, to })} onDone={() => { if not problem and from != light.from { set({}) } }} /></label>
+      <label><span>To</span><WhenField kind="time" label="To" value={to} onChange={v => setTimes({ from, to: v })} onDone={() => { if not problem and to != light.to { set({}) } }} /></label>
+    </div>}
+    <div className="night-strength">
+      <span>Strength</span>
+      <Choice label="Strength" items={NIGHT_STRENGTHS} value={light.strength} disabled={() => cannot} choose={strength => set({ strength })} />
+      <button type="button" className="btn ghost" disabled={cannot} onClick={() => ask(trying ? NIGHT_TRY_STOP : nightTryMessage(light.strength))}>{trying ? 'Stop' : 'Try for 10 seconds'}</button>
+    </div>
+    {light.mode == 'schedule' and problem ? <p className="error small" role="alert">{problem}</p>
+      : <p className={line.wrong and not waiting ? 'error small' : 'small'} role={line.wrong and not waiting ? 'alert' : 'status'}>{waiting ? 'Working...' : line.text}</p>}
+  </div></Section>)
+}
+
+interface ChoiceProps<T extends string> { label: string; items: { id: T; label: string }[]; value: T; disabled: (id: T) => boolean; choose: (id: T) => void }
+# One row of buttons. Tab goes to the row, the arrows move inside it, Enter or Space presses.
+fn Choice<T extends string>({ label, items, value, disabled, choose }: ChoiceProps<T>) {
+  # The chosen button may be switched off. The keyboard must still reach the others.
+  const stop = disabled(value) ? items.find(item => not disabled(item.id))?.id : value
+  return <div className="segmented" role="group" aria-label={label} onKeyDown={e => {
+    const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key]
+    if not step {
+      return
+    }
+    e.preventDefault()
+    const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+    buttons[(buttons.findIndex(b => b == document.activeElement) + step + buttons.length) % buttons.length]?.focus()
+  }}>{items.map(item => <button key={item.id} type="button" className={value == item.id ? 'on' : ''} aria-pressed={value == item.id} tabIndex={item.id == stop ? 0 : -1} disabled={disabled(item.id)} onClick={() => choose(item.id)}>{item.label}</button>)}</div>
+}

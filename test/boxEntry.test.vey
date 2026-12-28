@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { boxEntry } from '../src/apps/boxEntry.vey'
+
+# Clicking into a time or date box selects everything, and never anything that was typed after the click.
+fn pretend(text: string) {
+  const entry = boxEntry()
+  const box = {
+    text, start: 0, end: 0, focused: false,
+    focus() {
+      if not this.focused {
+        this.focused = true
+        entry.focus(this)
+      }
+    },
+    select() { this.start = 0; this.end = this.text.length },
+    cursor(at: number) { this.start = at; this.end = at },
+    type(letters: string) {
+      for letter in letters {
+        this.text = this.text.slice(0, this.start) + letter + this.text.slice(this.end)
+        this.cursor(this.start + 1)
+      }
+    },
+    # What the browser does with a mouse button: the page first, then its own step unless that was cancelled.
+    press(at: number, button = 0) {
+      if entry.down(this, button, this.focused) {
+        return
+      }
+      this.focus()
+      this.cursor(at)
+    },
+    leave(stays: boolean) {
+      entry.leave(stays)
+      if not stays { this.focused = false }
+    },
+    get all() { return this.start == 0 and this.end == this.text.length },
+  }
+  return box
+}
+test('all is selected before the button is even up, so every typed letter counts', () => {
+  for typed in ['226am', '1157am', '1657'] {
+    const box = pretend('9:00 PM')
+    box.press(3)
+    assert.ok(box.all)
+    box.type(typed)
+    assert.equal(box.text, typed)
+  }
+})
+test('Tab selects all, a second click and dragging are left to the browser', () => {
+  const box = pretend('9:00 PM')
+  box.focus()
+  assert.ok(box.all, 'Tab')
+  box.press(2)
+  assert.deepEqual([box.start, box.end], [2, 2], 'the cursor goes where the click was')
+  box.type('x')
+  assert.equal(box.text, '9:x00 PM', 'and nothing is replaced')
+})
+test('a middle click pastes and a right click opens the menu: nothing is selected', () => {
+  for button in [1, 2] {
+    const box = pretend('9:00 PM')
+    box.press(2, button)
+    assert.deepEqual([box.focused, box.start, box.end], [true, 2, 2])
+    box.leave(false)
+    box.focus()
+    assert.ok(box.all, 'the next time it does')
+  }
+})
+test('switching windows while typing does not select what is there', () => {
+  const box = pretend('9:00 PM')
+  box.press(0)
+  box.type('115')
+  box.leave(true)
+  box.focused = false   # the window comes back and gives the box the keyboard again
+  box.focus()
+  box.type('7am')
+  assert.equal(box.text, '1157am')
+  box.leave(false)
+  box.focus()
+  assert.ok(box.all, 'really leaving the box and coming back selects all again')
+})
+test('nothing happens later than the mouse button going down', () => {
+  for file in ['WhenField', 'boxEntry'] {
+    const code = readFileSync(new URL(`../src/apps/${file}.vey`, import.meta.url), 'utf8')
+    assert.ok(not /setTimeout|setInterval|requestAnimationFrame|queueMicrotask|onMouseUp|onClick/.test(code), file)
+  }
+})

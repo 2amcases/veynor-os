@@ -1,0 +1,29 @@
+# Entering a text box selects everything in it, so typing replaces the old value. A second click places the cursor, and
+# dragging selects a part once the box has the keyboard. Everything happens while the mouse button goes down, measured in
+# the real Linux window (WebKitGTK): selecting later, on mouse up, on click or with a timer, came after the first typed
+# letters on a slow computer. 1157am became 157am, or was added behind the old time.
+export interface EntryBox { focus(): void; select(): void }
+export fn boxEntry() {
+  let keep = false   # the next focus selects nothing
+  return {
+    /** Mouse button down. `inside`: the box already has the keyboard. True: cancel the event, it is all done. */
+    down(box: EntryBox, button: number, inside: boolean): boolean {
+      keep = not inside and button != 0   # a middle click pastes and a right click opens the menu
+      if inside or button != 0 {
+        return false
+      }
+      box.focus()
+      box.select()
+      return true
+    },
+    /** The box got the keyboard, with Tab for example. */
+    focus(box: EntryBox) {
+      if not keep { box.select() }
+      keep = false
+    },
+    /** The box lost the keyboard. `stays`: only the window did, so coming back must not select a half-typed time. */
+    leave(stays: boolean) {
+      keep = stays
+    },
+  }
+}

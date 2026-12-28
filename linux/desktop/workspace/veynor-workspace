@@ -15,6 +15,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import queue as waiting_line
 import re
 import secrets
 import shutil
@@ -53,6 +54,7 @@ ICON = Path.home() / '.local' / 'share' / 'veynor-linux' / 'mark.png'
 AI = Path.home() / '.local' / 'share' / 'veynor-linux' / 'veynor-ai'          # optional on-device AI for workflows
 AI_KEY = Path.home() / '.local' / 'share' / 'veynor-ai' / 'key'
 ALERTS = Path.home() / '.local' / 'share' / 'veynor-linux' / 'veynor-alerts'  # reminders with every window closed
+NIGHTLIGHT = Path.home() / '.local' / 'share' / 'veynor-linux' / 'veynor-nightlight'   # warmer screen colours
 TOOL_ID = re.compile(r'^[a-z0-9-]{1,40}$')
 ALIASES = {'search': 'launcher', 'workspace': 'launcher'}
 GESTURE_COMMANDS = {'gesture-on', 'gesture-off', 'gesture-pause', 'gesture-toggle'}
@@ -140,6 +142,17 @@ def native_apps():
 def native_apps_script(apps):
     return ("(function(){if(location.host!==%s)return;"
             "Object.defineProperty(window,'__veynorNativeApps',{value:%s});})();") % (json.dumps(ORIGIN), json.dumps(apps))
+
+
+def night_light_here(env=os.environ):
+    """True in an Xfce session on X11 on this computer. Elsewhere the page does not show Night light at all."""
+    return (LOCAL_HOST and NIGHTLIGHT.is_file() and env.get('DISPLAY', '').startswith(':') and not env.get('WAYLAND_DISPLAY')
+            and env.get('XDG_SESSION_TYPE', 'x11') == 'x11' and 'XFCE' in env.get('XDG_CURRENT_DESKTOP', '').upper().split(':'))
+
+
+def night_light_script(here):
+    return ("(function(){if(location.host!==%s)return;"
+            "Object.defineProperty(window,'__veynorNightLight',{value:%s});})();") % (json.dumps(ORIGIN), json.dumps(here))
 
 
 def tool_url(tool, target=None):
@@ -698,6 +711,8 @@ class Workspace(Gtk.Application):
         self.ai_started = False
         self.alerts_lock = threading.Lock()
         self.printers_lock = threading.Lock()
+        self.night_asked = waiting_line.Queue()
+        self.night_worker = None
         self.printers_found = {}
         self.printers_busy = ''
         self.printers_asked = 0
@@ -845,6 +860,8 @@ class Workspace(Gtk.Application):
         ucm.add_script(WebKit2.UserScript(device_key_script(self.device_key), WebKit2.UserContentInjectedFrames.TOP_FRAME,
                                           WebKit2.UserScriptInjectionTime.START, None, None))
         ucm.add_script(WebKit2.UserScript(native_apps_script(self.native), WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                                          WebKit2.UserScriptInjectionTime.START, None, None))
+        ucm.add_script(WebKit2.UserScript(night_light_script(night_light_here()), WebKit2.UserContentInjectedFrames.TOP_FRAME,
                                           WebKit2.UserScriptInjectionTime.START, None, None))
         if IMPORT.exists():
             items = json.loads(IMPORT.read_text())
@@ -1066,6 +1083,10 @@ class Workspace(Gtk.Application):
             self.host_status()
         elif tool == 'settings' and message.startswith('host-action:'):
             self.host_action(message[len('host-action:'):])
+        elif tool == 'settings' and message == 'nightlight-status':
+            self.night_light(None)
+        elif tool == 'settings' and message.startswith('nightlight-action:'):
+            self.night_light(message[len('nightlight-action:'):])
         elif tool == 'settings' and message == 'printers-status':
             self.printers_status()
         elif tool == 'settings' and message.startswith('printers-action:'):
@@ -1197,6 +1218,36 @@ class Workspace(Gtk.Application):
                 return False
             GLib.idle_add(deliver)
         threading.Thread(target=work, daemon=True).start()
+
+    # ── Night light (Settings → Display & power) ──
+    # veynor-nightlight keeps the setting and changes the colours. It runs without any Veynor window.
+    def night_light(self, raw):
+        """Asks it one thing after the other, in the order the buttons were pressed, and tells Settings how it is."""
+        if not night_light_here() or (raw is None and self.night_asked.qsize() > 3):
+            return   # an ordinary look can wait for the next one. A button always gets its answer
+        self.night_asked.put(raw)
+        if self.night_worker is None or not self.night_worker.is_alive():
+            self.night_worker = threading.Thread(target=self.night_work, daemon=True)
+            self.night_worker.start()
+
+    def night_work(self):
+        while True:
+            raw = self.night_asked.get()
+            try:
+                args = None if raw is None else night_light_args(raw)
+                ok = None if raw is None else args is not None and run_cmd([str(NIGHTLIGHT), *args], 100)[0] == 0
+                state = json.loads(run_cmd([str(NIGHTLIGHT), 'status'], 30)[1])
+            except Exception as error:   # noqa: BLE001 - without an answer Settings would say "Working..." for ever
+                print(f'Veynor: night light: {error}', file=sys.stderr)
+                ok, state = False, {'mode': 'off', 'from': '21:00', 'to': '07:00', 'strength': 'medium', 'state': 'stopped'}
+            GLib.idle_add(self.night_tell, {**state, 'ok': ok})
+
+    def night_tell(self, state):
+        win = self.windows.get('settings')
+        if win is not None:
+            win.get_child().evaluate_javascript(
+                f"window.dispatchEvent(new CustomEvent('veynor-nightlight', {{detail: {json.dumps(state)}}}))", -1, None, None, None, None, None)
+        return False
 
     # ── Printers (Settings → Connected services) ──
     # The page gets names, addresses to read and random ids. It never sends an address: only an id from the last
@@ -2021,6 +2072,29 @@ def run_host_action(req):
         code, _, _ = run_cmd(['bluetoothctl', '--timeout', '15', verb, mac], 20)
         return code == 0, {'connect': 'Connected.', 'disconnect': 'Disconnected.', 'remove': 'Removed.'}[verb] if code == 0 else f'Could not {verb}.'
     return False, 'That action is not allowed.'
+
+
+# ── Night light ──
+def night_light_args(raw):
+    """The words for veynor-nightlight, or None when the page asked for anything that is not on the list."""
+    try:
+        req = json.loads(raw) if len(raw) <= 300 else None
+    except ValueError:
+        return None
+    if not isinstance(req, dict):
+        return None
+    strength = req.get('strength')
+    if req.get('do') == 'try-stop':
+        return ['try-stop']
+    if strength not in ('low', 'medium', 'high'):
+        return None
+    if req.get('do') == 'try':
+        return ['try', strength]
+    times = [req.get('from'), req.get('to')]
+    if req.get('do') != 'set' or req.get('mode') not in ('off', 'on', 'schedule') or \
+            not all(isinstance(t, str) and re.fullmatch(r'([01][0-9]|2[0-3]):[0-5][0-9]', t) for t in times):
+        return None
+    return ['set', req['mode'], *times, strength]
 
 
 # ── Printers ──

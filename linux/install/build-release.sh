@@ -34,7 +34,7 @@ cp "$WORK/rt/x86_64-unknown-linux-musl/release/vhand" "$WORK/rt/x86_64-unknown-l
 echo "4/5 desktop pieces"
 D="$ROOT/linux/desktop/workspace"
 cp "$D/serve.py" "$D/veynor-workspace" "$D/install-launchers.py" "$D/rollback-launchers.py" \
-   "$D/veynor-dock" "$D/veynor-fullscreen" "$D/veynor-keys" "$D/veynor-web" "$D/veynor-look" "$F/"
+   "$D/veynor-dock" "$D/veynor-fullscreen" "$D/veynor-keys" "$D/veynor-web" "$D/veynor-look" "$D/veynor-nightlight" "$F/"
 cp "$ROOT/linux/desktop/password/veynor-password-policy" "$ROOT/linux/ai/veynor-ai" "$ROOT/linux/ai/veynor-alerts" "$F/"
 cp "$ROOT/linux/handtrack/mac/tracker.py" "$ROOT/linux/handtrack/veynor-hand-local" "$F/"
 I="$ROOT/linux/install"

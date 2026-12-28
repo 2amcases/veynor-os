@@ -9,6 +9,7 @@ import http.client
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -497,6 +498,77 @@ class EngineTest(unittest.TestCase):
             self.assertFalse((Path(folder) / 'a.json').exists())
             self.assertIn('"ok": false', d.get_web_view.return_value.evaluate_javascript.call_args.args[0])
             self.assertEqual(d.get_web_view.return_value.evaluate_javascript.call_count, 1)
+
+
+class NightLightTest(unittest.TestCase):
+    """Settings → Night light: who may ask, what may be asked, and that every question gets an answer."""
+    HERE = {'DISPLAY': ':0', 'XDG_SESSION_TYPE': 'x11', 'XDG_CURRENT_DESKTOP': 'XFCE'}
+    SET = {'do': 'set', 'mode': 'schedule', 'from': '21:00', 'to': '07:00', 'strength': 'low'}
+
+    def setUp(self):
+        self.module = load()
+        self.module.LOCAL_HOST = True
+        self.module.NIGHTLIGHT = Path(__file__)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.dict(os.environ, self.HERE).start()
+        os.environ.pop('WAYLAND_DISPLAY', None)
+        self.ran, self.code, self.said = [], 0, []
+        self.answer = '{"mode": "on", "from": "21:00", "to": "07:00", "strength": "low", "state": "on"}'
+        self.module.run_cmd = lambda args, *_: self.ran.append(args[1:]) or ((0, self.answer, '') if args[1] == 'status' else (self.code, '', ''))
+        self.module.GLib.idle_add = lambda run, *args: run(*args)
+        self.app = self.module.Workspace()
+        self.app.context, self.app.device_key, self.app.native = object(), 'key', []
+
+    def ask(self, message, tool='settings'):
+        self.app.open_tool(tool)
+        page = self.app.windows[tool].child
+        page.get_uri = lambda: self.module.URL
+        page.evaluate_javascript = lambda script, *_: self.said.append(json.loads(script.split('{detail: ', 1)[1].rsplit('}))', 1)[0]))
+        before = len(self.said)
+        self.app.on_message(tool, page, message)
+        for _ in range(200):
+            if len(self.said) > before:
+                return self.said[-1]
+            threading.Event().wait(.005)
+            if self.app.night_worker is None:
+                return None
+        self.fail('no answer')
+
+    def test_only_settings_is_heard(self):
+        for tool in ('notes', 'launcher', 'app-shop'):
+            self.assertIsNone(self.ask('nightlight-status', tool))
+            self.assertIsNone(self.ask('nightlight-action:' + json.dumps(self.SET), tool))
+        self.assertEqual(self.ran, [])
+
+    def test_the_answers(self):
+        self.assertEqual(self.ask('nightlight-status'), {**json.loads(self.answer), 'ok': None})
+        self.assertEqual(self.ask('nightlight-action:' + json.dumps(self.SET))['ok'], True)
+        self.assertEqual(self.ran, [['status'], ['set', 'schedule', '21:00', '07:00', 'low'], ['status']])
+        self.code = 1
+        self.assertEqual(self.ask('nightlight-action:{"do":"try","strength":"high"}')['ok'], False)
+        self.answer = 'not json'
+        self.assertEqual((self.said[-1]['ok'], self.ask('nightlight-action:{"do":"try-stop"}')['state']), (False, 'stopped'))
+
+    def test_anything_else_is_refused(self):
+        bad = [{**self.SET, 'mode': 'ON'}, {**self.SET, 'mode': ['on']}, {**self.SET, 'from': '24:00'}, {**self.SET, 'from': '21:00\n'}, {**self.SET, 'to': '--help'},
+               {**self.SET, 'to': None}, {**self.SET, 'strength': 'max; reboot'}, {**self.SET, 'do': 'run'}, {'do': 'try'}, {'do': 'try', 'strength': 7}, [], 7, 'x']
+        for req in bad:
+            self.assertEqual(self.ask('nightlight-action:' + json.dumps(req))['ok'], False, req)
+        self.assertEqual(self.ask('nightlight-action:{' + 'x' * 500)['ok'], False)
+        self.assertEqual({tuple(r) for r in self.ran}, {('status',)})
+
+    def test_only_an_xfce_session_on_x11_on_this_computer(self):
+        here = self.module.night_light_here
+        self.assertTrue(here(self.HERE))
+        for change in ({'DISPLAY': ''}, {'DISPLAY': 'localhost:10.0'}, {'WAYLAND_DISPLAY': 'wayland-0'}, {'XDG_SESSION_TYPE': 'wayland'}, {'XDG_CURRENT_DESKTOP': 'ubuntu:GNOME'}, {'XDG_CURRENT_DESKTOP': ''}):
+            self.assertFalse(here({**self.HERE, **change}), change)
+        self.module.LOCAL_HOST = False
+        self.assertFalse(here(self.HERE))
+        self.ask('nightlight-status', 'settings') if self.app.night_worker else self.app.night_light(None)
+        self.assertEqual(self.ran, [])
+        self.module.LOCAL_HOST, self.module.NIGHTLIGHT = True, Path('/not/there')
+        self.assertFalse(here(self.HERE))
+        self.assertIn("'__veynorNightLight',{value:false}", self.module.night_light_script(False))
 
 
 def lpstat(queue, head='is idle.  enabled since Sun Dec 27 17:00:00 2026', said='', alerts='none', about='Test Printer'):

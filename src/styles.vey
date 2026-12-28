@@ -2640,6 +2640,17 @@ body { background: #0c0d10; }
 .os:has(.linux-launcher) .search-close { display: none; }
 .os:not(.eink):has(.linux-launcher) .smart-search::backdrop { background: var(--bg); }
 
+/* Settings: night light */
+.night { display: grid; gap: 14px; }
+.night .segmented { margin: 0; max-width: 420px; }
+.night-times { display: flex; flex-wrap: wrap; gap: 10px 18px; }
+.night-times label { display: flex; align-items: center; gap: 10px; }
+.night-times label span { min-width: 38px; }
+.os .night-times .field { width: 130px; margin: 0; }
+.night-strength { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.night-strength > span { flex: 0 0 auto; }
+.night-strength .segmented { flex: 1 1 200px; max-width: 340px; }
+
 /* Settings: printers */
 .printer-row, .printer-job { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid var(--sep); }
 .printer-job { padding: 6px 0; border: 0; }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { parsePrinters, printerMessage, problemText, replyText, serviceText, stateText, waitingText, type Printer, type PrinterDo, type PrinterReply, type PrintersState } from '../kernel/printers'
 import { postDesktop } from '../shell/LinuxWorkspace'
+import { useOnePress } from './onePress'
 import { Section } from './ui'
 
 # Printers of this computer (Linux desktop only). Adding, removing, resuming and the default ask for the admin password
@@ -12,7 +13,7 @@ export fn PrintersSection() {
   const [removing, setRemoving] = useState<string | null>(null)
   const [about, setAbout] = useState('')   # the printer whose button was pressed: the answer is shown there
   const [silent, setSilent] = useState(false)
-  const held = useRef('')
+  const onePress = useOnePress()
   const box = useRef<HTMLDivElement>(null)
   const pressed = useRef<HTMLElement | null>(null)
   useEffect(() => {
@@ -35,15 +36,10 @@ export fn PrintersSection() {
     const timer = window.setInterval(ask, 5000)
     # After an update the old desktop program runs until the next login, and does not know this question.
     const quiet = window.setTimeout(() => setSilent(true), 12_000)
-    const released = () => { held.current = '' }
-    window.addEventListener('keyup', released)
-    window.addEventListener('blur', released)
     return () => {
       window.removeEventListener('veynor-printers', heard)
       window.clearInterval(timer)
       window.clearTimeout(quiet)
-      window.removeEventListener('keyup', released)
-      window.removeEventListener('blur', released)
     }
   }, [])
   const running = waiting ?? state?.busy ?? ''
@@ -85,16 +81,7 @@ export fn PrintersSection() {
   </>
   const here = (id: string) => about == id and (busy or reply) ? news : null
   const placed = about != '' and (state?.printers.some(p => p.queue == about) or state?.found.some(f => f.id == about))
-  return (<Section label="Printers"><div className="printers" ref={box} onKeyDown={e => {
-    # A held key sends the same press again and again. It counts once.
-    if e.key != 'Enter' and e.key != ' ' and e.key != 'Escape' {
-      return
-    }
-    if e.repeat or held.current == e.key {
-      e.preventDefault()
-    }
-    held.current = e.key
-  }}>
+  return (<Section label="Printers"><div className="printers" ref={box} onKeyDown={onePress}>
     {not state ? <p className={silent ? '' : 'muted small'} role="status">{silent ? 'The desktop does not answer yet. Log out and back in to finish the update.' : 'Checking...'}</p>
       : state.mac ? <p className="muted small">Change printers on the Mac.</p>
       : problem ? <p role="alert">{problem}</p>

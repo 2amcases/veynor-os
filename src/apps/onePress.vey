@@ -1,0 +1,25 @@
+import { useEffect, useRef, type KeyboardEvent } from 'react'
+
+/** A held key sends the same press again and again, and not every window marks the repeats. Give this to the onKeyDown of
+ * the box around the buttons: Enter, Space and Escape then count once until the key is let go. */
+export fn useOnePress(): (e: KeyboardEvent) => void {
+  const held = useRef('')
+  useEffect(() => {
+    const released = () => { held.current = '' }
+    window.addEventListener('keyup', released)
+    window.addEventListener('blur', released)
+    return () => {
+      window.removeEventListener('keyup', released)
+      window.removeEventListener('blur', released)
+    }
+  }, [])
+  return e => {
+    if e.key != 'Enter' and e.key != ' ' and e.key != 'Escape' {
+      return
+    }
+    if e.repeat or held.current == e.key {
+      e.preventDefault()
+    }
+    held.current = e.key
+  }
+}

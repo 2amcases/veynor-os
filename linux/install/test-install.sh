@@ -261,7 +261,7 @@ if [ -n "$r" ]; then rm -f "$f"; exit 0; fi
 if [ -n "$s" ]; then printf '%s\n%s\n' "$v" "$p" > "$f"; exit 0; fi
 [ -f "$f" ] && sed -n 1p "$f"
 X
-printf '#!/bin/sh\n:\n' > "$D14/bin/fc-list"; printf '#!/bin/sh\nexit 1\n' > "$D14/bin/rsvg-convert"
+printf '#!/bin/sh\n:\n' > "$D14/bin/fc-list"; printf '#!/bin/sh\ncat "$STORE/../screens" 2>/dev/null\n' > "$D14/bin/xrandr"; printf '#!/bin/sh\nexit 1\n' > "$D14/bin/rsvg-convert"
 printf '#!/bin/sh\n[ "$1" = -i ] && shift\nf=$2; /usr/bin/sed "$1" "$f" > "$f.n" && mv "$f.n" "$f"\n' > "$D14/bin/sedi"; chmod 755 "$D14/bin/"*
 sed 's/^  sed -i /  sedi -i /' "$ROOT/linux/desktop/workspace/veynor-look" > "$D14/look.sh"
 look() { HOME="$D14" XDG_DATA_HOME= STORE="$D14/set" PATH="$D14/bin:$PATH" sh "$D14/look.sh" "$@"; }
@@ -289,8 +289,49 @@ look --undo >/dev/null; mv "$D14/bin/on" "$D14/bin/xfconf-query"
 check "undo without a desktop keeps its notes and files" [ -s "$L14/look-before" -a -d "$D14/.local/share/themes/Veynor-dark" ]
 look --undo >/dev/null
 check "undo leaves a font changed later, and puts back the rest" [ "$(xq -c xsettings -p /Gtk/FontName)|$(xq -c xfce4-panel -p /panels/panel-1/size)|$(xq -c xfwm4 -p /general/button_layout)|$([ -e "$L14/look-before" ] && echo left)" = "Lato 12|||" ]
+# Debian's own defaults name screens that do not exist. The real one has no entry yet.
+debian14() { look --undo >/dev/null; rm -f "$D14/set/"* "$L14/look-before" "$L14/look-after"; for m in 0 1; do xq -c xfce4-desktop -p /backdrop/screen0/monitor$m/last-image -s /usr/share/images/desktop-base/default; done
+  printf 'Screen 0: minimum 320 x 200\nVirtual-1 connected primary 1280x800+0+0\n   1280x800 60.00*+\nHDMI-1 disconnected (normal)\n' > "$D14/screens"; }
+V14=/backdrop/screen0/monitorVirtual-1/workspace0/last-image
+pic() { xq -c xfce4-desktop -p "$1"; }
+debian14; look >/dev/null; look >/dev/null
+check "Debian: the wallpaper reaches the screen that is really connected" [ "$(basename "$(pic $V14)") $(basename "$(pic /backdrop/screen0/monitor0/last-image)")" = "veynor-dark.png veynor-dark.png" ]
+check "...each screen once, and none that is not connected" [ "$(grep -c "monitorVirtual-1" "$L14/look-before")$(grep -c HDMI "$L14/look-before")" = 10 ]
+look light >/dev/null; check "...and Settings switches it to light" [ "$(basename "$(pic $V14)")" = veynor-light.png ]
+look --undo >/dev/null
+check "...undo leaves that screen without an entry again, and Debian's own picture back" [ "$(pic $V14)|$(pic /backdrop/screen0/monitor0/last-image)|$(pic /backdrop/screen0/monitor1/last-image)" = "|/usr/share/images/desktop-base/default|/usr/share/images/desktop-base/default" ]
+debian14; xq -c xfce4-desktop -p $V14 -s /home/me/dog.png; look >/dev/null; look light >/dev/null
+check "Debian: someone's own picture on the real screen stays" [ "$(pic $V14)" = /home/me/dog.png ]
+look --undo >/dev/null; check "...also after undo" [ "$(pic $V14)" = /home/me/dog.png ]
+rm -f "$D14/screens"
 check "the look is in the download, set at first login and removed again" bash -c 'grep -q "linux-look.vey" "$1/build-release.sh" && grep -q "veynor-look\"" "$1/veynor-first-login" && grep -q "veynor-look\" --undo" "$1/veynor-install.sh"' _ "$HERE"
 check "the browser setup is in the download, set at first login and removed again" bash -c 'grep -q veynor-web "$1/build-release.sh" && grep -q "veynor-web\"$" "$1/veynor-first-login" && grep -q "veynor-web\" --undo" "$1/veynor-install.sh"' _ "$HERE"
+
+echo "── night light: installed for everyone, and gone again with normal colours"
+newhome 15; R15="$T/rel15"; LOG15="$T/calls15"; mkdir -p "$R15/files/web" "$R15/files/look/icons/hicolor/scalable/apps" "$T/bin15"
+cp "$HERE/veynor-install.sh" "$R15/"; echo 0.1.0 > "$R15/VERSION"; echo x > "$R15/files/look/icons/hicolor/scalable/apps/veynor.svg"
+for f in serve.py vhand vhand-send veynor-workspace veynor-dock veynor-fullscreen veynor-keys veynor-web veynor-look veynor-hand-local veynor-first-login veynor-selftest veynor-make-default veynor-ai veynor-alerts rollback-launchers.py; do printf '#!/bin/sh\nexit 0\n' > "$R15/files/$f"; done
+printf '#!/bin/sh\necho "nightlight $*" >> "%s"\n' "$LOG15" > "$R15/files/veynor-nightlight"
+printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$LOG15" > "$T/bin15/systemctl"
+printf '#!/bin/sh\nexit 1\n' > "$T/bin15/rsvg-convert"; printf '#!/bin/sh\nexit 1\n' > "$T/bin15/pgrep"; chmod +x "$T/bin15/"*
+inst15() { HOME="$H" USER=user15 PATH="$T/bin15:$PATH" VEYNOR_OS_RELEASE="$T/debian" bash "$R15/veynor-install.sh" "$@" </dev/null; }
+UNIT15="$H/.config/systemd/user/veynor-nightlight.service"; AUTO15="$H/.config/autostart/veynor-nightlight.desktop"
+inst15 --user-files > "$T/out15" 2>&1; check "--user-files (the USB image) finishes" grep -q "is set up for user15" "$T/out15"
+check "...with the program, its service and its start at login" [ -x "$LIN/veynor-nightlight" -a -f "$UNIT15" -a -f "$AUTO15" ]
+check "the service gives normal colours back however it ends, and starts again after a crash" bash -c 'grep -qx "ExecStopPost=-$2/veynor-nightlight reset" "$1" && grep -qx "Restart=on-failure" "$1" && grep -qx "Type=notify" "$1" && grep -qx "ExecReload=/bin/kill -HUP \$MAINPID" "$1"' _ "$UNIT15" "$LIN"
+check "it starts at login only in Xfce, and only through its own check" bash -c 'grep -qx "OnlyShowIn=XFCE;" "$1" && grep -qx "Exec=$2/veynor-nightlight login" "$1"' _ "$AUTO15" "$LIN"
+check "nothing turns it on by itself" bash -c '! grep -Eq "systemctl.* (start|enable|restart) " "$1" && [ ! -e "$2/.config/veynor/night-light.json" ]' _ "$LOG15" "$H"
+echo '{"mode":"on"}' > "$H/.config/veynor/night-light.json"; inst15 --user-files >/dev/null 2>&1
+check "an update keeps the setting" grep -q '"on"' "$H/.config/veynor/night-light.json"
+mkdir -p "$R15/files/look/wallpapers"; echo '<svg/>' > "$R15/files/look/wallpapers/veynor-dark.svg"; echo '<svg/>' > "$R15/files/look/wallpapers/veynor-light.svg"
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && echo png > "$2"; shift; done\n' > "$T/bin15/rsvg-convert"; inst15 --user-files >/dev/null 2>&1
+check "the wallpaper pictures are there before the first login" [ -s "$LIN/look/wallpapers/veynor-dark.png" -a -s "$LIN/look/wallpapers/veynor-light.png" -a ! -e "$LIN/look.new" ]
+printf '#!/bin/sh\nexit 1\n' > "$T/bin15/rsvg-convert"
+: > "$LOG15"; inst15 --uninstall > "$T/out15" 2>&1
+check "uninstall stops it first, then puts normal colours back" [ "$(grep -n "stop veynor-nightlight.service\|nightlight reset" "$LOG15" | cut -d: -f2- | tr '\n' '|')" = "systemctl --user stop veynor-nightlight.service|nightlight reset|" ]
+check "...and removes all three files" [ ! -e "$LIN/veynor-nightlight" -a ! -e "$UNIT15" -a ! -e "$AUTO15" ]
+inst15 --uninstall > "$T/out15" 2>&1; check "uninstalling twice is harmless" grep -q "^Done" "$T/out15"
+check "the night light is in the download" grep -q 'veynor-nightlight" "$F/"' "$HERE/build-release.sh"
 
 echo "── Xfce Wayland is not a way back"
 newhome 8; rm "$T/xs8/gnome.desktop"; mkdir -p "$T/ws8"; touch "$T/ws8/xfce-wayland.desktop"

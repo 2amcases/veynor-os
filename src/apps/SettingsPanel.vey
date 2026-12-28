@@ -9,7 +9,7 @@ import { platform, useBattery, useFormFactor } from '../kernel/platform'
 import { WALLPAPERS, LIGHT_WALLPAPERS } from '../shell/wallpapers'
 import { ACCENT_PRESETS, DEFAULT_ACCENT, accentTokens, contrastRatio, resolveScheme, useDeviceDark, type Appearance } from '../kernel/theme'
 import { AppIcon } from '../shell/Chrome'
-import { hasLinuxDesktop, postDesktop } from '../shell/LinuxWorkspace'
+import { hasLinuxDesktop, hasNightLight, postDesktop } from '../shell/LinuxWorkspace'
 import { batteryLine, bluetoothLine, hostActionMessage, parseHostStatus, signalBars, soundLine, wifiLine, type HostAction, type HostStatus } from '../kernel/hostStatus'
 import { EMPTY_PASSWORD_FORM, parsePasswordReply, passwordChangeMessage, passwordProblem, passwordWarning, type PasswordForm, type PasswordReply } from '../kernel/linuxPassword'
 import { AppGlyph } from '../shell/icons'
@@ -17,6 +17,7 @@ import { AppPage, Section } from './ui'
 import { SettingsLayout, SettingsGroup } from './SettingsLayout'
 import { BluetoothSection } from './BluetoothSettings'
 import { PrintersSection } from './PrinterSettings'
+import { NightLightSection } from './NightLightSettings'
 import { KeyboardSection } from './KeyboardSettings'
 import { SOSSettingsSection } from '../shell/SOS'
 import { OS_VERSION } from '../kernel/releaseCheck'
@@ -255,6 +256,7 @@ export default fn Settings({ target }: AppProps) {
     <SettingsGroup category="performance">
     <BottleneckSection />
     </SettingsGroup>
+    {hasNightLight and <SettingsGroup category="performance"><NightLightSection /></SettingsGroup>}
     <SettingsGroup category="performance">
     <Section label="Refresh rate">
       <div className="segmented" aria-label="Display refresh rate">{(['auto', 30, 60, 120] as RefreshRate[]).map(rate => (<button key={rate} className={refreshRate == rate ? 'on' : ''} aria-pressed={refreshRate == rate} onClick={() => commands.setRefreshRate(rate)}>{rate == 'auto' ? 'Auto' : `${rate} Hz`}</button>))}</div>

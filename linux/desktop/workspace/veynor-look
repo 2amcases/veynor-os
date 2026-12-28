@@ -87,10 +87,8 @@ theme xfwm4 /general/theme "Veynor-$LOOK"
 IMAGE="$SRC/wallpapers/veynor-$LOOK.png"
 OWN=no
 if [ -s "$IMAGE" ]; then
-  LIST=$(backdrops)
-  if [ -z "$LIST" ] && command -v xrandr >/dev/null; then
-    LIST=$(xrandr 2>/dev/null | awk '/ connected/{print "/backdrop/screen0/monitor" $1 "/workspace0/last-image"}')
-  fi
+  # The connected screens too: Debian's defaults list only "monitor0" and "monitor1", which no real screen is called.
+  LIST=$({ backdrops; xrandr 2>/dev/null | awk '/ connected/{print "/backdrop/screen0/monitor" $1 "/workspace0/last-image"}'; } | awk '!seen[$0]++')
   for p in $LIST; do
     now=$(get xfce4-desktop "$p" || true)
     case "$now" in

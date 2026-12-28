@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { commands, system, type AppProps } from '../kernel/system'
-import { addDays, addMonths, alertAt, alertChoices, calendar, calendarStore, dayNumbers, dayOf, dayText, dropDraft, eventProblem, eventsOn, isDay, isTime, keepDraft, MAX_TEXT, MAX_TITLE, monthGrid, moveStart, newEvent, readDay, readDraft, readTime, switchAllDay, timeOn, timeText, weekOf, type AlertChoice, type CalendarEvent, type EventInput, type StartTime } from '../kernel/calendar'
+import { addDays, addMonths, alertAt, alertChoices, calendar, calendarStore, dayOf, dayText, dropDraft, eventProblem, eventsOn, isDay, isTime, keepDraft, MAX_TEXT, MAX_TITLE, monthGrid, moveStart, newEvent, readDraft, switchAllDay, timeOn, weekOf, type AlertChoice, type CalendarEvent, type EventInput, type StartTime } from '../kernel/calendar'
+import { WhenField } from './WhenField'
 import { useNow } from '../kernel/platform'
 import { AppPage, EmptyState } from './ui'
 import { Icon } from '../shell/icons'
@@ -10,7 +11,6 @@ type View = 'day' | 'week' | 'month'
 const VIEWS: { id: View; label: string }[] = [{ id: 'day', label: 'Day' }, { id: 'week', label: 'Week' }, { id: 'month', label: 'Month' }]
 const LONG: Intl.DateTimeFormatOptions = { weekday: 'long', month: 'long', day: 'numeric' }
 const IN_MONTH = 3
-const SAYS_AM_PM = /[ap]/i.test(timeText('16:57'))
 # How many lines fit under the number of a day this high. The sizes are those of .cal-chip and .cal-date in styles.vey.
 const linesIn = (height: number) => Math.max(1, Math.floor((height - 31) / 19))
 fn periodText(view: View, day: string): string {
@@ -229,27 +229,6 @@ fn DayView({ day, events, edit, add }: { day: string; events: CalendarEvent[]; e
 }
 
 # ── The editor ──────────────────────────────────────────────────────────────
-# A date or a time. In the Linux window (WebKitGTK) the ready-made boxes do not go on from the hours to the minutes, so
-# typing 1657 gave 11 PM. There it is a text box: what was typed stays until you leave it, then it is written out
-# neatly. What cannot be read is passed on as '', which stops Save, so an old value is never saved in its place.
-fn WhenField({ kind, label, value, onChange }: { kind: 'date' | 'time'; label: string; value: string; onChange: (value: string) => void }) {
-  const read = (text: string) => kind == 'date' ? readDay(text) : readTime(text, hasLinuxDesktop and SAYS_AM_PM)
-  const show = (v: string) => not hasLinuxDesktop or not v ? v : kind == 'date' ? dayNumbers(v) : timeText(v)
-  const [typed, setTyped] = useState(() => show(value))
-  const entered = useRef(false)   # the click that enters the box selects all of it, so typing replaces the old value
-  return <input className="field" type={hasLinuxDesktop ? 'text' : kind} autoComplete="off" spellCheck={false} aria-label={label} placeholder={kind == 'date' ? dayNumbers('2026-12-31') : timeText('16:57')} value={read(typed) == value ? typed : show(value)} onChange={e => {
-    setTyped(e.target.value)
-    onChange(read(e.target.value))
-  }} onFocus={e => {
-    entered.current = true
-    if hasLinuxDesktop { e.target.select() }
-  }} onClick={e => {
-    # WebKitGTK puts the cursor back after this event, so select a moment later. What someone selected by dragging stays.
-    const box = e.currentTarget
-    if entered.current and hasLinuxDesktop { setTimeout(() => { if box.selectionStart == box.selectionEnd { box.select() } }) }
-    entered.current = false
-  }} onBlur={() => { if value { setTyped(show(value)) } }} />
-}
 fn Editor({ id, event, typed, last, waiting, close }: { id: string | null; event: EventInput; typed?: EventInput; last?: StartTime; waiting: boolean; close: (show?: string) => void }) {
   const [start] = useState<EventInput>(() => ({
     title: event.title, allDay: event.allDay, startDate: event.startDate, startTime: isTime(event.startTime) ? event.startTime : '09:00',

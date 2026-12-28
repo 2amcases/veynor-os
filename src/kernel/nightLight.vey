@@ -1,0 +1,42 @@
+import { isTime, timeText } from './when'
+
+# Night light on the installed Linux desktop. A small program (veynor-nightlight) changes the colours of the whole screen;
+# this is what Settings asks it and what its answers mean in words.
+export type NightMode = 'off' | 'on' | 'schedule'
+export type NightStrength = 'low' | 'medium' | 'high'
+export type NightState = 'off' | 'on' | 'waiting' | 'try' | 'other' | 'cannot' | 'stopped'
+export interface NightSettings { mode: NightMode; from: string; to: string; strength: NightStrength }
+export interface NightLight extends NightSettings { state: NightState; ok: boolean | null }
+export const NIGHT_MODES: { id: NightMode; label: string }[] = [{ id: 'off', label: 'Off' }, { id: 'on', label: 'On' }, { id: 'schedule', label: 'Schedule' }]
+export const NIGHT_STRENGTHS: { id: NightStrength; label: string }[] = [{ id: 'low', label: 'Low' }, { id: 'medium', label: 'Medium' }, { id: 'high', label: 'High' }]
+const STATES: NightState[] = ['off', 'on', 'waiting', 'try', 'other', 'cannot', 'stopped']
+
+/** The desktop's answer with only known values, or null. `ok`: how the last button went, null for an ordinary look. */
+export fn parseNightLight(raw: unknown): NightLight | null {
+  if not raw or typeof raw != 'object' {
+    return null
+  }
+  const r = raw as Record<string, unknown>
+  const mode = NIGHT_MODES.find(m => m.id == r.mode)?.id
+  const strength = NIGHT_STRENGTHS.find(s => s.id == r.strength)?.id
+  const state = STATES.find(s => s == r.state)
+  if not mode or not strength or not state or not isTime(r.from) or not isTime(r.to) {
+    return null
+  }
+  return { mode, strength, state, from: r.from, to: r.to, ok: typeof r.ok == 'boolean' ? r.ok : null }
+}
+export const nightSetMessage = (s: NightSettings) => 'nightlight-action:' + JSON.stringify({ do: 'set', mode: s.mode, from: s.from, to: s.to, strength: s.strength })
+export const nightTryMessage = (strength: NightStrength) => 'nightlight-action:' + JSON.stringify({ do: 'try', strength })
+export const NIGHT_TRY_STOP = 'nightlight-action:{"do":"try-stop"}'
+
+/** The one line that says how it is. */
+export fn nightLine(n: NightLight): { text: string; wrong: boolean } {
+  if n.state == 'cannot' { return { text: 'This screen cannot change colors.', wrong: true } }
+  if n.state == 'other' { return { text: 'Another program is changing screen colors. Turn it off to use Night light.', wrong: true } }
+  if n.state == 'try' { return { text: 'Trying it for 10 seconds.', wrong: false } }
+  if n.ok == false { return { text: 'That did not work. Try again. If it keeps failing, log out and back in.', wrong: true } }
+  if n.mode == 'off' { return { text: 'Off', wrong: false } }
+  if n.state == 'stopped' or n.state == 'off' { return { text: 'Night light is not running. Press ' + (n.mode == 'on' ? 'On' : 'Schedule') + ' again, or log out and back in.', wrong: true } }
+  if n.mode == 'on' { return { text: 'On', wrong: false } }
+  return { text: n.state == 'on' ? `On until ${timeText(n.to)}` : `Starts at ${timeText(n.from)}`, wrong: false }
+}
