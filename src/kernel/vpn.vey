@@ -1,4 +1,5 @@
 import { createStore } from './store'
+import { moveToTrash } from './trash'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
 import { platform, type VpnStatus } from './platform'
 import { cleanName, parseConf, toConf, type AutoConnect, type WgProfile } from './wireguard'
@@ -64,9 +65,10 @@ export fn updateProfile(id: string, change: { name?: string; killSwitch?: boolea
     autoConnect: change.autoConnect != undefined and AUTO.includes(change.autoConnect) ? change.autoConnect : p.autoConnect,
   } : p))
 }
+/** Moves a profile to the Trash, where only its name can be seen. */
 export async fn removeProfile(id: string) {
   if vpn.get().status.profileId == id and vpn.get().status.state != 'off' { await disconnect() }
-  save(vpn.get().profiles.filter(p => p.id != id))
+  return moveToTrash('profile', [id])
 }
 
 export async fn connect(id: string): Promise<void> {

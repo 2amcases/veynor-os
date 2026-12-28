@@ -1,0 +1,82 @@
+import { createStore } from './store'
+import { moveToTrash } from './trash'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+
+# WALLET (2026-10-01, with a finance part) —
+# new app, built in two parts from the start as decided: Cards
+# & Passes (loyalty cards, IDs, tickets — stored info, not a real payment
+# method) and Finance (manual balance/transactions, budget categories,
+# one savings goal). Financial data stays local and manual-entry only —
+# no bank login, no real money movement, no trading — same boundary every
+# other part of this system respects. Encrypted at rest via secureStorageFor,
+# same pattern Notes/Messages already use.
+export type CardKind = 'payment' | 'id' | 'loyalty' | 'ticket' | 'membership' | 'other'
+export interface WalletCard {
+  id: string;
+  label: string;
+  kind: CardKind;
+  number: string;   // whatever the user types — last 4, a code, a barcode number. Never validated as a real card.
+  color: string;
+  note: string;
+}
+export type TxType = 'income' | 'expense'
+export interface Transaction {
+  id: string;
+  type: TxType;
+  amount: number;   // always positive; sign comes from `type`
+  category: string;
+  note: string;
+  date: number;
+}
+export interface BudgetCategory { id: string; name: string; limit: number }
+export interface SavingsGoal { name: string; target: number; current: number }
+interface WalletData {
+  cards: WalletCard[];
+  transactions: Transaction[];
+  budgets: BudgetCategory[];
+  goal: SavingsGoal | null;
+}
+const disk = secureStorageFor('wallet')
+export const walletStore = createStore<WalletData>({ cards: [], transactions: [], budgets: [], goal: null })
+let loading = false
+const EMPTY: WalletData = { cards: [], transactions: [], budgets: [], goal: null }
+onVaultOpen(() => {
+  loading = true
+  walletStore.set(disk.get<WalletData>('data', EMPTY))
+  loading = false
+})
+onVaultClose(() => {
+  loading = true
+  walletStore.set(EMPTY)
+  loading = false
+})
+onAppDataCleared('wallet', () => {
+  loading = true
+  walletStore.set(EMPTY)
+  loading = false
+})
+walletStore.subscribe(() => {
+  if not loading {
+    disk.set('data', walletStore.get())
+  }
+})
+export fn addCard(c: Omit<WalletCard, 'id'>) {
+  walletStore.set(s => ({ cards: [{ ...c, id: crypto.randomUUID() }, ...s.cards] }))
+}
+/** Moves it to the Trash. */
+export const deleteCard = (id: string) => moveToTrash('card', [id])
+export fn addTransaction(t: Omit<Transaction, 'id' | 'date'>) {
+  walletStore.set(s => ({ transactions: [{ ...t, id: crypto.randomUUID(), date: Date.now() }, ...s.transactions] }))
+}
+/** Moves it to the Trash. */
+export const deleteTransaction = (id: string) => moveToTrash('transaction', [id])
+export fn addBudget(b: Omit<BudgetCategory, 'id'>) {
+  walletStore.set(s => ({ budgets: [...s.budgets, { ...b, id: crypto.randomUUID() }] }))
+}
+/** Moves it to the Trash. */
+export const deleteBudget = (id: string) => moveToTrash('budget', [id])
+export fn setGoal(goal: SavingsGoal) {
+  walletStore.set({ goal })
+}
+/** Moves the savings goal to the Trash. There is only one, so it has no id. */
+export const deleteGoal = () => moveToTrash('goal', ['the one'])

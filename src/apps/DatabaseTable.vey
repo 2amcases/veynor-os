@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { saidMoved } from '../shell/TrashHost'
 import { pagesStore } from '../kernel/pagesStore'
 import { FILTER_OPS, MAX_COLUMNS, TITLE_COLUMN, addColumn, addRow, cellOf, columnName, columnsOf, moveColumn, needsValue, removeColumn, renameColumn, rowsOf, setCell, setFilters, setSort, unmakeDatabase } from '../kernel/databases'
 import { childrenOf, deletePage, type Filter, type FilterOp, type Page } from '../kernel/pages'
@@ -117,7 +118,7 @@ export fn TableView({ id, onOpen }: { id: string; onOpen: (id: string) => void }
               <button className="pg-x" aria-label={`Open ${row.title or 'untitled row'} as a page`} onClick={() => onOpen(row.id)}><Icon name="chevron" size={14} /></button>
             </div></td>
             {columns.map(column => (<td key={column.id}><CellInput label={`${column.name} of ${row.title or 'untitled row'}`} value={cellOf(row, column.id)} onCommit={text => change(p => setCell(p, row.id, column.id, text))} /></td>))}
-            <td className="pg-td-end"><button className="pg-x" aria-label={`Delete row ${row.title or 'untitled'}`} onClick={() => change(p => deletePage(p, row.id))}><Icon name="trash" size={14} /></button></td>
+            <td className="pg-td-end"><button className="pg-x" aria-label={`Delete row ${row.title or 'untitled'}`} onClick={() => { change(p => deletePage(p, row.id)); saidMoved() }}><Icon name="trash" size={14} /></button></td>
           </tr>))}
         </tbody>
       </table>

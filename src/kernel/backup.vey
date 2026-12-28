@@ -1,14 +1,14 @@
 # Back up and restore (#2 on the list of 50): one encrypted file with everything a person made or chose.
 # This is on purpose separate from Home Cloud Sync, which carries less and decides per device.
 import { openSealed, seal, type Envelope } from './homeCloud'
-import { exportVaultData, replaceVaultData, vaultOpen, type VaultExport } from './vault'
+import { TRASH, exportVaultData, replaceVaultData, vaultOpen, type VaultExport } from './vault'
 
 # Plain storage. Not here, so never in a file: the passcode, app permissions, this device's own id, drivers, update
 # checks, developer mode and Shop apps (they are programs, so they are added again from the Shop).
 # The clipboard history (system.clipboard, encrypted) is left out too: copied text is short-lived.
 const PLAIN = ['system.prefs', 'system.home', 'system.focus', 'system.music-visual', 'system.antiTheft', 'system.antispy', 'system.welcome-tour', 'system.sos.prefs', 'system.live-translate', 'clock', 'music.library']
 # Encrypted system data that sync leaves out but a backup must have. Sign-ins and sync secrets stay out of the file.
-const PRIVATE = ['system.sos', 'system.assistant', 'system.secondbrain', 'system.keyboard']
+const PRIVATE = ['system.sos', 'system.assistant', 'system.secondbrain', 'system.keyboard', TRASH]
 const SECRETS: Record<string, string[]> = { 'system.assistant': ['token'] }
 const ROOT = 'veynor:'
 export const MIN_PASSPHRASE = 8
@@ -40,6 +40,16 @@ fn collectPlain(): Records {
   }
   return out
 }
+# What the Trash of this computer knows about its own clock is not for another one. Marks for removal start again there.
+fn trashFrom(apps: VaultExport): VaultExport {
+  return Object.fromEntries(Object.entries(apps).filter(([ns]) => ns != `${TRASH}check`).map(([ns, record]) => {
+    if not ns.startsWith(TRASH) {
+      return [ns, record]
+    }
+    const { marked: _, ...rest } = record
+    return [ns, isRecord(rest.entry) ? { ...rest, entry: Object.fromEntries(Object.entries(rest.entry).filter(([k]) => k != 'marked')) } : rest]
+  }))
+}
 fn withoutSecrets(apps: VaultExport): VaultExport {
   const out = { ...apps }
   for [ns, keys] in Object.entries(SECRETS) {
@@ -53,7 +63,7 @@ fn withoutSecrets(apps: VaultExport): VaultExport {
 /** Everything, decrypted, in memory. Null while Veynor is locked. */
 export fn collectBackup(device: string, at = Date.now()): Backup | null {
   const apps = exportVaultData(PRIVATE)
-  return apps ? { kind: 'veynor-backup', v: 2, device, at, plain: collectPlain(), apps: withoutSecrets(apps) } : null
+  return apps ? { kind: 'veynor-backup', v: 2, device, at, plain: collectPlain(), apps: trashFrom(withoutSecrets(apps)) } : null
 }
 /** The text of the backup file. Only the passphrase opens it. */
 export async fn makeBackupFile(device: string, passphrase: string): Promise<string> {
@@ -112,7 +122,7 @@ export async fn restoreBackup(backup: Backup): Promise<{ ok: boolean; error?: st
     }
     # The sign-in kept on this computer is not in the file, so carry it over instead of wiping it.
     const mine = exportVaultData(PRIVATE) ?? {}
-    const apps = withoutSecrets(backup.apps)
+    const apps = trashFrom(withoutSecrets(backup.apps))
     for [ns, keys] in Object.entries(SECRETS) {
       if apps[ns] {
         apps[ns] = { ...apps[ns], ...Object.fromEntries(Object.entries(mine[ns] ?? {}).filter(([k]) => keys.includes(k))) }

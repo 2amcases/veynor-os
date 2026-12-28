@@ -1,11 +1,14 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import type { AppProps } from '../kernel/system'
+import { commands, type AppProps } from '../kernel/system'
 import { useAppNavigation } from '../kernel/navigation'
 import { createPage, pagesStore } from '../kernel/pagesStore'
 import { onBeforeVaultClose } from '../kernel/vault'
-import { backlinks, binRoots, childrenOf, deletePage, descendantIds, isBlankPage, pagePath, purgePage, restorePage, searchPages, type Page } from '../kernel/pages'
-import { addFolder, deleteFolder, folderIdOf, liveFolders, moveToFolder, renameFolder, type Folder } from '../kernel/folders'
+import { backlinks, binRoots, childrenOf, deletePage, isBlankPage, pagePath, restorePage, searchPages, type Page } from '../kernel/pages'
+import { binnedNotes, purgeNote, removeFolder } from '../kernel/trashNotes'
+import { addFolder, folderIdOf, liveFolders, moveToFolder, renameFolder, type Folder } from '../kernel/folders'
 import { folderCount, groupNotes, isRow, isTopLevel, pinnedFor, rowPreview, rowTime, rowTitle, togglePin, viewPages, type View } from '../kernel/notesView'
+import { saidMoved } from '../shell/TrashHost'
+import { daysText, insideText, NOT_DELETED } from './trashText'
 import { EmptyState, WorkspaceContext } from './ui'
 import { Icon } from '../shell/icons'
 import NoteEditorPane from './NoteEditorPane'
@@ -259,11 +262,10 @@ fn FolderMenu({ folder, close, onRename }: { folder: Folder; close: () => void; 
     <MenuItem icon="notes" onClick={onRename}>Rename</MenuItem>
     {sure
       ? <>
-        <p className="nt-menu-note">The notes in “{folder.name}” are kept in All Notes.</p>
+        <p className="nt-menu-note">The notes in “{folder.name}” are kept in All Notes. The folder goes to the Trash.</p>
         <MenuItem icon="trash" danger onClick={() => {
           close()
-          const { folders, pages } = pagesStore.get()
-          pagesStore.set(deleteFolder(folders, pages, folder.id))
+          void removeFolder(folder.id)
         }}>Confirm delete folder</MenuItem>
       </>
       : <MenuItem icon="trash" danger onClick={() => setSure(true)}>Delete folder</MenuItem>}
@@ -339,6 +341,7 @@ fn RowMenu({ page, close, change }: { page: Page; close: () => void; change: (ru
     <MenuItem icon="trash" danger onClick={() => {
       close()
       change(all => deletePage(all, page.id))
+      saidMoved()
     }}>Delete</MenuItem>
   </>)
 }
@@ -346,21 +349,22 @@ fn RowMenu({ page, close, change }: { page: Page; close: () => void; change: (ru
 fn BinList({ roots }: { roots: Page[] }) {
   const pages = pagesStore.use(s => s.pages)
   const [sure, setSure] = useState<string | null>(null)
-  const together = (page: Page): number => [...descendantIds(pages, page.id)].filter(below => pages.find(p => p.id == below)?.deleted == page.deleted).length
+  const about = new Map(binnedNotes(pages).map(n => [n.id, n]))
   if roots.length == 0 {
-    return <EmptyState icon="trash" title="Nothing here">Notes you delete wait here until you delete them forever.</EmptyState>
+    return <EmptyState icon="trash" title="Nothing here">Notes you delete wait here for at least 30 days.</EmptyState>
   }
   return (<div role="list" className="nt-group">{roots.map(page => (<div key={page.id} role="listitem" className="nt-row nt-deleted">
     <strong>{rowTitle(page)}</strong>
-    <span className="nt-row-line">Deleted {new Date(page.deleted as number).toLocaleDateString([], { month: 'short', day: 'numeric' })}{together(page) > 0 ? `, with ${together(page)} page${together(page) == 1 ? '' : 's'} inside` : ''}</span>
+    <span className="nt-row-line">Deleted {new Date(page.deleted as number).toLocaleDateString([], { month: 'short', day: 'numeric' })}{insideText(about.get(page.id)!.inside)} · {daysText(about.get(page.id)!.days)}</span>
     <div className="nt-actions">
       <button type="button" className="nt-text-button" onClick={() => pagesStore.set(s => ({ pages: restorePage(s.pages, page.id) }))}>Restore</button>
       {sure == page.id
         ? <button type="button" className="nt-text-button danger" autoFocus onClick={() => {
-          pagesStore.set(s => ({ pages: purgePage(s.pages, page.id) }))
           setSure(null)
+          void purgeNote(page.id, page.deleted as number).then(ok => { if not ok { commands.toast(NOT_DELETED) } })
         }}>Tap again to delete forever</button>
         : <button type="button" className="nt-text-button danger" onClick={() => setSure(page.id)}>Delete forever</button>}
     </div>
+    {sure == page.id and <span className="nt-row-line nt-sure" role="status">Backup files you made earlier can still contain it.</span>}
   </div>))}</div>)
 }

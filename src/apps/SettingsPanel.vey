@@ -158,7 +158,7 @@ export default fn Settings({ target }: AppProps) {
             if name {
               commands.renameFolder(folder.id, name)
             }
-          }}>Rename</button><button className="btn danger" onClick={() => commands.deleteFolder(folder.id)}>Delete</button></span></div>
+          }}>Rename</button><button className="btn danger" onClick={() => void commands.deleteFolder(folder.id)}>Delete</button></span></div>
           <div className="folder-apps">{getApps().map(app => <label key={app.id}><input type="checkbox" checked={folder.appIds.includes(app.id)} onChange={event => commands.setFolderApp(folder.id, app.id, event.target.checked)} />{app.name}</label>)}</div>
         </div>)}
         {not folders.length and <p className="muted small">No folders yet.</p>}
@@ -268,13 +268,13 @@ export default fn Settings({ target }: AppProps) {
     </SettingsGroup>
     <SettingsGroup category="storage">
     <Section label="Storage">
-      <div className="row gap"><button className="btn ghost" onClick={() => commands.openApp('duplicates')}>Find duplicate files</button><button className="btn ghost" onClick={() => commands.openApp('large-photos')}>Review large photos</button><button className="btn ghost" onClick={() => commands.openApp('screenshot-cleaner')}>Clean screenshots</button><button className="btn ghost" onClick={() => commands.openApp('maintenance')}>Maintenance guides</button></div>
+      <div className="row gap"><button className="btn ghost" onClick={() => commands.openApp('duplicates')}>Find duplicate files</button><button className="btn ghost" onClick={() => commands.openApp('large-photos')}>Review large photos</button><button className="btn ghost" onClick={() => commands.openApp('screenshot-cleaner')}>Clean screenshots</button><button className="btn ghost" onClick={() => commands.openApp('maintenance')}>Maintenance guides</button><button className="btn ghost" onClick={() => commands.openApp('trash')}>Open Trash</button></div>
       <div className="row between"><span>Used by Veynor OS</span><strong>{formatBytes(report.total)}</strong></div>
       <div className="bar"><span style={{ width: `${Math.min(100, quota.quota ? ((quota.usage ?? report.total) / quota.quota) * 100 : (report.total / (5 * 1024 * 1024)) * 100)}%` }} /></div>
       <p className="muted small">{quota.quota ? `${formatBytes(quota.usage ?? report.total)} of ${formatBytes(quota.quota)} browser storage used.` : 'Storage is measured from VeynorOS app data.'}</p>
       <div className="row gap"><button className="btn ghost" onClick={refreshStorage}>Refresh usage</button><button className="btn" onClick={runOptimize}>Optimize now</button></div>
       {report.apps.map(a => (<div className="row between" key={a.appId}>
-        <span>{a.name}<span className="muted small">{formatBytes(a.bytes)}</span></span>
+        <span>{a.name}<span className="muted small">{formatBytes(a.bytes)}</span>{confirming == a.appId and <span className="clear-note small" role="status">Deletes {a.appId == 'music' ? 'your playlists and favorites' : 'all its data'} for good, also what it has in the Trash. Older backup files may still hold it.</span>}</span>
         {confirming == a.appId ? (<span className="row gap-sm">
           <button className="btn ghost" onClick={() => setConfirming(null)}>Keep</button>
           <button className="btn danger" onClick={() => {

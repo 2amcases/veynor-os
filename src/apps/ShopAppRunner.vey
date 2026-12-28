@@ -104,7 +104,7 @@ export default fn ShopAppRunner({ appId }: AppProps) {
   if not app { return <AppPage title="App"><StatusNotice kind="error">This app is no longer installed. Open App Shop to get it again.</StatusNotice></AppPage> }
   // An app the shop took down does not run any more. Its data stays until you remove it.
   if not isDev and sku and isGone(sku) {
-    return <AppPage title={app.name}><StatusNotice kind="error" action={<button className="btn compact" onClick={() => { uninstallShopApp(sku); clearAppData(appId); commands.closeApp(appId); commands.toast(`${app.name} removed`) }}>Remove it</button>}>{app.name} was taken down from the App Shop, so it does not run on this device any more. You can remove it.</StatusNotice></AppPage>
+    return <AppPage title={app.name}><StatusNotice kind="error" action={<button className="btn compact" onClick={() => { if not confirm(`Remove ${app.name}? Its data is deleted too, for good. It does not go to Trash. Older backup files may still hold it.`) { return }; uninstallShopApp(sku); clearAppData(appId); commands.closeApp(appId); commands.toast(`${app.name} removed`) }}>Remove it</button>}>{app.name} was taken down from the App Shop, so it does not run on this device any more. You can remove it.</StatusNotice></AppPage>
   }
   return <AppPage title={app.name}>
     {error and <StatusNotice kind="error">The app stopped with a problem: {error}</StatusNotice>}

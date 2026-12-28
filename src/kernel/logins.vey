@@ -1,0 +1,21 @@
+import { createStore } from './store'
+import { moveToTrash } from './trash'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+
+# The saved logins behind the Passwords app, in the encrypted vault.
+export interface Login { id: string; site: string; username: string; password: string; notes: string; updated: number; breached?: number }
+const store = secureStorageFor('passwords')
+export const logins = createStore<{ items: Login[] }>({ items: [] })
+const isLogin = (x: unknown): x is Login => !!x and typeof x == 'object' and typeof (x as Login).id == 'string' and typeof (x as Login).password == 'string'
+onVaultOpen(() => {
+  const v = store.get<unknown>('items', [])
+  logins.set({ items: Array.isArray(v) ? v.filter(isLogin) : [] })
+})
+onVaultClose(() => logins.set({ items: [] }))
+onAppDataCleared('passwords', () => logins.set({ items: [] }))
+export const saveLogins = (items: Login[]) => {
+  logins.set({ items })
+  store.set('items', items)
+}
+/** Moves a login to the Trash, where only the name of the site can be seen. */
+export const removeLogin = (id: string) => moveToTrash('login', [id])

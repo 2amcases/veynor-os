@@ -1,0 +1,78 @@
+# Three versions of one app's saved data: what a window last read (`base`), what it holds now (`mine`) and what another
+# window has written since (`theirs`). Lists of things with an id are joined thing by thing, so an old list never undoes
+# what the other window added. When one side deleted a thing and the other changed it, it stays: nothing is lost.
+type Data = Record<string, unknown>
+const isData = (x: unknown): x is Data => !!x and typeof x == 'object' and not Array.isArray(x)
+const idOf = (x: unknown): string | null => isData(x) and typeof x.id == 'string' ? x.id : null
+const isList = (x: unknown): x is unknown[] => Array.isArray(x) and x.every(item => idOf(item) != null)
+
+/** The same data, whatever order its fields were written in. */
+export fn sameData(a: unknown, b: unknown): boolean {
+  if a == b {
+    return true
+  }
+  if Array.isArray(a) and Array.isArray(b) {
+    return a.length == b.length and a.every((x, i) => sameData(x, b[i]))
+  }
+  if not isData(a) or not isData(b) {
+    return false
+  }
+  # A field that is undefined is not written to disk, so it is the same as no field.
+  const keys = (x: Data) => Object.keys(x).filter(k => x[k] != undefined)
+  return keys(a).length == keys(b).length and keys(a).every(k => sameData(a[k], b[k]))
+}
+
+fn mergeLists(base: unknown[], mine: unknown[], theirs: unknown[]): unknown[] {
+  const byId = (list: unknown[]) => new Map(list.map(x => [idOf(x)!, x]))
+  const was = byId(base)
+  const other = byId(theirs)
+  const own = byId(mine)
+  const out: unknown[] = []
+  for item in mine {
+    const id = idOf(item)!
+    const before = was.get(id)
+    if other.has(id) {
+      out.push(before != undefined and sameData(item, before) ? other.get(id) : item)
+    } elif before == undefined or not sameData(item, before) {
+      out.push(item)
+    }
+  }
+  # What only the other window has: added there, or deleted here after it was changed there.
+  theirs.forEach((item, i) => {
+    const id = idOf(item)!
+    const before = was.get(id)
+    if own.has(id) or (before != undefined and sameData(item, before)) {
+      return
+    }
+    const above = i ? out.findIndex(x => idOf(x) == idOf(theirs[i - 1])) : -1
+    out.splice(i and above < 0 ? out.length : above + 1, 0, item)
+  })
+  return out
+}
+fn mergeValue(base: unknown, mine: unknown, theirs: unknown, deep: boolean): unknown {
+  if sameData(mine, base) {
+    return theirs
+  }
+  if sameData(theirs, base) or sameData(mine, theirs) {
+    return mine
+  }
+  if isList(mine) and isList(theirs) {
+    return mergeLists(isList(base) ? base : [], mine, theirs)
+  }
+  # Wallet keeps its lists together in one object. Any other object is taken whole: half of one and half of another is neither.
+  if deep and isData(mine) and isData(theirs) and [mine, theirs].some(x => Object.values(x).some(v => Array.isArray(v) and v.length > 0 and isList(v))) {
+    return mergeFields(isData(base) ? base : {}, mine, theirs, false)
+  }
+  return mine
+}
+fn mergeFields(base: Data, mine: Data, theirs: Data, deep: boolean): Data {
+  const out: Data = {}
+  for key in new Set([...Object.keys(mine), ...Object.keys(theirs)]) {
+    const value = mergeValue(base[key], mine[key], theirs[key], deep)
+    if value != undefined {
+      out[key] = value
+    }
+  }
+  return out
+}
+export const mergeRecords = (base: Data, mine: Data, theirs: Data): Data => mergeFields(base, mine, theirs, true)

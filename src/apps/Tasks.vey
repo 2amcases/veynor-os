@@ -1,6 +1,6 @@
 import { saveFile } from '../kernel/saveFile'
 import { useMemo, useState } from 'react'
-import { todoStore, updateTasks as update, type TodoItem } from '../kernel/tasks'
+import { removeTask, todoStore, updateTasks as update, type TodoItem } from '../kernel/tasks'
 import { clock } from '../kernel/clock'
 import { commands, type AppProps } from '../kernel/system'
 import { AppPage, Section } from './ui'
@@ -41,9 +41,9 @@ export default fn Todo({ target }: AppProps) {
     <Section label="Add work block"><input className="field" placeholder="What needs doing?" value={title} onChange={event => setTitle(event.target.value)} /><div className="todo-form"><label>When<input className="field" type="datetime-local" value={due} onChange={event => setDue(event.target.value)} /></label><label>Minutes<input className="field" type="number" min="1" max="1440" value={minutes} onChange={event => setMinutes(event.target.value)} /></label></div><button className="btn" onClick={add}>Add task</button><p className="muted small todo-note">Tasks are saved locally. Export an .ics calendar file to sync scheduled blocks with your calendar app.</p></Section>
     <Section label={`${pending.length} upcoming block${pending.length == 1 ? '' : 's'}`}>
       {not pending.length and <p className="muted small">No work blocks yet.</p>}
-      <div className="list">{pending.map(item => <div className="list-row todo-row" key={item.id} data-search-id={item.id} tabIndex={-1}><div className="list-title">{item.title}</div><div className="muted small">{item.due ? new Date(item.due).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'No time set'} · {item.minutes} min</div><div className="row gap"><button className="btn" onClick={() => startBlock(item)}>Start block</button><button className="btn ghost" onClick={() => update(items.map(entry => entry.id == item.id ? { ...entry, done: true } : entry))}>Done</button><button className="btn danger" onClick={() => update(items.filter(entry => entry.id != item.id))}>Delete</button></div></div>)}</div>
+      <div className="list">{pending.map(item => <div className="list-row todo-row" key={item.id} data-search-id={item.id} tabIndex={-1}><div className="list-title">{item.title}</div><div className="muted small">{item.due ? new Date(item.due).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'No time set'} · {item.minutes} min</div><div className="row gap"><button className="btn" onClick={() => startBlock(item)}>Start block</button><button className="btn ghost" onClick={() => update(items.map(entry => entry.id == item.id ? { ...entry, done: true } : entry))}>Done</button><button className="btn danger" onClick={() => void removeTask(item.id)}>Delete</button></div></div>)}</div>
     </Section>
-    {items.some(item => item.done) and <Section label="Completed"><div className="list">{items.filter(item => item.done).map(item => <div className="row between todo-completed" key={item.id} data-search-id={item.id} tabIndex={-1}><span>✓ {item.title}</span><button className="btn ghost" onClick={() => update(items.filter(entry => entry.id != item.id))}>Remove</button></div>)}</div></Section>}
+    {items.some(item => item.done) and <Section label="Completed"><div className="list">{items.filter(item => item.done).map(item => <div className="row between todo-completed" key={item.id} data-search-id={item.id} tabIndex={-1}><span>✓ {item.title}</span><button className="btn ghost" onClick={() => void removeTask(item.id)}>Remove</button></div>)}</div></Section>}
     <p className="muted small todo-note">Clock enforces the active duration while VeynorOS is running. Browser background suspension can delay alerts; native notification/calendar enforcement needs a device host.</p>
   </AppPage>
 }

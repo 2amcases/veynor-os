@@ -1,0 +1,62 @@
+import { useEffect, useRef } from 'react'
+import { useOnePress } from '../apps/onePress'
+import { createStore } from '../kernel/store'
+import { commands } from '../kernel/system'
+import { setTrashHost, type Kind } from '../kernel/trash'
+import { onVaultClose, vaultSaved } from '../kernel/vault'
+
+# What the Trash says in every window: "Moved to Trash", and the questions before something is deleted for good.
+interface Question { id: number; title: string; text: string; yes: string; answer(yes: boolean): void }
+const questions = createStore<{ list: Question[] }>({ list: [] })
+let asked = 0
+/** Asks in this window. Only a press on `yes` is a yes: Escape, Keep and locking are not. */
+export const askInTrash = (title: string, text: string, yes: string): Promise<boolean> => new Promise(resolve => {
+  const question: Question = { id: ++asked, title, text, yes, answer(said) {
+    questions.set(s => ({ list: s.list.filter(q => q != question) }))
+    resolve(said)
+  } }
+  questions.set(s => ({ list: [...s.list, question] }))
+})
+onVaultClose(() => questions.get().list.forEach(q => q.answer(false)))
+/** For a note, which goes to its bin inside Notes: says so when that is on disk. */
+export fn saidMoved() {
+  void vaultSaved('notes').then(result => commands.toast(result == 'failed' ? 'There is no room to save this. It comes back when you restart.' : 'Moved to Trash'))
+}
+# Nothing is asked before a card or a VPN profile goes, so this says that it is still here. A login says it in its question.
+const KEPT_SECRETS: Kind[] = ['card', 'profile']
+export fn sayMoved(count: number, kind: Kind) {
+  if KEPT_SECRETS.includes(kind) {
+    commands.toast('Moved to Trash. It is kept, encrypted, for at least 30 days. Delete now in Trash removes it sooner.', null, 10_000)
+  } else {
+    commands.toast(count == 1 ? 'Moved to Trash' : `${count} items moved to Trash`)
+  }
+}
+setTrashHost({
+  moved: sayMoved,
+  ask: names => askInTrash('No room to keep this in Trash', `Delete ${names.length == 1 ? (names[0] ? `“${names[0]}”` : 'it') : `these ${names.length} items`} forever? This cannot be undone. Backup files you made earlier can still contain ${names.length == 1 ? 'it' : 'them'}.`, 'Delete forever'),
+})
+
+export default fn TrashHost() {
+  const question = questions.use(s => s.list[0])
+  return question ? <Ask key={question.id} question={question} /> : null
+}
+fn Ask({ question }: { question: Question }) {
+  const box = useRef<HTMLDialogElement>(null)
+  const onePress = useOnePress()
+  useEffect(() => {
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    box.current!.showModal()
+    return () => { if before?.isConnected { before.focus() } }
+  }, [])
+  return (<dialog ref={box} data-no-learn="" className="alert trash-ask" role="alertdialog" aria-labelledby="trash-ask-title" aria-describedby="trash-ask-text" onKeyDown={onePress} onCancel={e => {
+    e.preventDefault()
+    question.answer(false)
+  }}>
+    <h3 id="trash-ask-title">{question.title}</h3>
+    <p id="trash-ask-text" className="muted small">{question.text}</p>
+    <div className="alert-actions">
+      <button type="button" className="strong" autoFocus onClick={() => question.answer(false)}>Keep</button>
+      <button type="button" className="trash-yes" onClick={() => question.answer(true)}>{question.yes}</button>
+    </div>
+  </dialog>)
+}

@@ -1,5 +1,7 @@
 import { createStore } from './store'
-import { onOtherWindow, storageFor } from './storage'
+import { sameData } from './merge'
+import { onOtherWindow, onStorageChange, storageFor } from './storage'
+import { moveToTrash } from './trash'
 import { clearFiles, filesStore, keepFilesWhileLocked, type LocalFile } from './files'
 import { system } from './system'
 import { fileKind } from './fileFinder'
@@ -34,42 +36,50 @@ const readSaved = (): Saved => {
 }
 export const library = createStore<Saved>(readSaved())
 # A library changed in another window, or restored from a backup file, shows here too.
-onOtherWindow('music.library', () => {
+let stored = true   # what is in memory is also on disk
+fn reload() {
+  stored = true
   library.set(readSaved())
-})
-fn keep(patch: Partial<Saved>) {
-  const next = { ...library.get(), ...patch }
+}
+onOtherWindow('music.library', reload)
+onStorageChange('music.library', reload)
+# Reads what is on disk first, so an old list never undoes a change from another window or the Trash.
+const fresh = (): Saved => stored ? readSaved() : library.get()
+fn keep(change: (now: Saved) => Partial<Saved>) {
+  const now = fresh()
+  const next = { ...now, ...change(now) }
   library.set(next)
   saved.set('state', next)
+  stored = sameData(readSaved(), next)
 }
 
 export const libraryControls = {
   toggleFavorite(key: string) {
-    const list = library.get().favorites
-    keep({ favorites: list.includes(key) ? list.filter(k => k != key) : [...list, key] })
+    keep(({ favorites: list }) => ({ favorites: list.includes(key) ? list.filter(k => k != key) : [...list, key] }))
   },
   /** Returns the new playlist id, or null when the name is empty or there are too many playlists. */
   createPlaylist(name: string): string | null {
     const clean = cleanPlaylistName(name)
-    if not clean or library.get().playlists.length >= MAX_PLAYLISTS {
+    if not clean or fresh().playlists.length >= MAX_PLAYLISTS {
       return null
     }
     const id = `pl-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`
-    keep({ playlists: [...library.get().playlists, { id, name: clean, keys: [] }] })
+    keep(s => ({ playlists: [...s.playlists, { id, name: clean, keys: [] }] }))
     return id
   },
-  renamePlaylist: (id: string, name: string) => keep({ playlists: renamePlaylist(library.get().playlists, id, name) }),
-  deletePlaylist: (id: string) => keep({ playlists: library.get().playlists.filter(p => p.id != id) }),
-  addToPlaylist: (id: string, key: string) => keep({ playlists: addToPlaylist(library.get().playlists, id, key) }),
-  removeFromPlaylist: (id: string, key: string) => keep({ playlists: removeFromPlaylist(library.get().playlists, id, key) }),
-  moveInPlaylist: (id: string, key: string, direction: -1 | 1) => keep({ playlists: movePlaylistSong(library.get().playlists, id, key, direction) }),
+  renamePlaylist: (id: string, name: string) => keep(s => ({ playlists: renamePlaylist(s.playlists, id, name) })),
+  /** Moves it to the Trash. */
+  deletePlaylist: (id: string) => moveToTrash('playlist', [id]),
+  addToPlaylist: (id: string, key: string) => keep(s => ({ playlists: addToPlaylist(s.playlists, id, key) })),
+  removeFromPlaylist: (id: string, key: string) => keep(s => ({ playlists: removeFromPlaylist(s.playlists, id, key) })),
+  moveInPlaylist: (id: string, key: string, direction: -1 | 1) => keep(s => ({ playlists: movePlaylistSong(s.playlists, id, key, direction) })),
   setShuffle(on: boolean) {
-    keep({ shuffle: on })
+    keep(() => ({ shuffle: on }))
     queue.set({ queue: setShuffle(queue.get().queue, on) })
   },
   cycleRepeat() {
     const order: Repeat[] = ['off', 'all', 'one']
-    keep({ repeat: order[(order.indexOf(library.get().repeat) + 1) % order.length] })
+    keep(s => ({ repeat: order[(order.indexOf(s.repeat) + 1) % order.length] }))
   },
 }
 

@@ -1,0 +1,92 @@
+import { useMemo, useRef, useState } from 'react'
+import { pagesStore } from '../kernel/pagesStore'
+import { useNow } from '../kernel/platform'
+import { commands } from '../kernel/system'
+import { daysLeft, KEEP_DAYS, PLACES, trashStore } from '../kernel/trash'
+import { binnedNotes, restoreNote } from '../kernel/trashNotes'
+import { deleteForGood, restore } from '../kernel/trashRestore'
+import { askInTrash } from '../shell/TrashHost'
+import { hasIcon, Icon } from '../shell/icons'
+import { daysText, insideText, NOT_DELETED } from './trashText'
+import { AppPage, EmptyState } from './ui'
+
+# Everything that was deleted in a Veynor app. Names only: what is inside is never shown here.
+const day = (at: number) => new Date(at).toLocaleDateString([], { month: 'short', day: 'numeric' })
+interface Row { id: string; note?: { id: string; deleted: number }; name: string; what: string; app: string; icon: string; deleted: number; days: number; inside: number }
+const BACKUPS = 'This cannot be undone. Backup files you made earlier can still contain it.'
+
+export default fn Trash() {
+  const things = trashStore.use(s => s.items)
+  const pages = pagesStore.use(s => s.pages)
+  const now = useNow('minute').getTime()
+  # Deleted notes stay in the bin of Notes. They are shown here, not copied.
+  const items = useMemo<Row[]>(() => [
+    ...things.map(t => ({ id: t.id, name: t.name or `Untitled ${PLACES[t.kind].what}`, what: PLACES[t.kind].what, app: PLACES[t.kind].label, icon: PLACES[t.kind].icon, deleted: t.deleted, days: daysLeft(t.deleted, now), inside: 0 })),
+    ...binnedNotes(pages, now).map(n => ({ ...n, id: `note ${n.id}`, note: { id: n.id, deleted: n.deleted }, name: n.name or `Untitled ${n.what}`, app: 'Notes', icon: 'notes' })),
+  ].sort((a, b) => b.deleted - a.deleted), [things, pages, now])
+  const [busy, setBusy] = useState<string | null>(null)
+  const [problem, setProblem] = useState<{ id: string; text: string } | null>(null)
+  const list = useRef<HTMLDivElement>(null)
+  # The keyboard goes on from the pressed button, or from the list when that went with its row.
+  const goOn = (pressed: Element | null) => {
+    if not document.activeElement or document.activeElement == document.body {
+      const next = pressed instanceof HTMLElement and pressed.isConnected ? pressed : list.current
+      next?.focus()
+    }
+  }
+  const run = async (id: string, job: () => Promise<string | null>) => {
+    if busy != null {
+      return
+    }
+    const pressed = document.activeElement
+    setBusy(id)
+    setProblem(null)
+    try {
+      const text = await job()
+      if text { setProblem({ id, text }) }
+    } catch {
+      setProblem({ id, text: 'That did not work. Try again.' })
+    }
+    setBusy(null)
+    setTimeout(() => goOn(pressed), 0)
+  }
+  const putBack = (item: Row) => run(item.id, async () => {
+    const r = await (item.note ? restoreNote(item.note.id) : restore(item.id))
+    if r.ok { commands.toast(r.message) }
+    return r.ok ? null : r.message
+  })
+  const forGood = (rows: Row[]) => deleteForGood(rows.filter(r => not r.note).map(r => r.id), rows.flatMap(r => r.note ? [r.note] : []))
+  const remove = (item: Row) => run(item.id, async () => {
+    if await askInTrash('Delete forever?', `“${item.name}”${insideText(item.inside)}${item.inside ? ',' : ''} will be gone. ${BACKUPS}`, 'Delete forever') {
+      return await forGood([item]) ? null : NOT_DELETED
+    }
+    return null
+  })
+  const empty = () => run('all', async () => {
+    const now = items
+    if await askInTrash(`Delete ${now.length} item${now.length == 1 ? '' : 's'} forever?`, now.length == 1 ? BACKUPS : BACKUPS.replace('contain it', 'contain them'), 'Delete forever') {
+      return await forGood(now) ? null : 'Some notes could not be deleted. Make some room and try again.'
+    }
+    return null
+  })
+  return (<AppPage noLearn title="Trash" actions={items.length > 0 ? <button className="btn danger" disabled={busy != null} onClick={() => void empty()}>Empty Trash</button> : undefined}>
+    {problem?.id == 'all' and <p className="trash-problem small" role="alert">{problem.text}</p>}
+    {not items.length
+      ? <EmptyState icon="trash" title="Trash is empty">Things you delete in Veynor apps wait here for at least {KEEP_DAYS} days. Files, photos, recordings and history are not kept here.</EmptyState>
+      : <>
+        <p className="muted small">Things wait here for at least {KEEP_DAYS} days, sometimes longer. To remove one now, press Delete now. Restore puts it back. Files, photos, recordings and history are not kept here.</p>
+        <div className="list trash-list" ref={list} role="group" tabIndex={-1} aria-label="Deleted things">{items.map(item => (<div className="list-row trash-row" key={item.id}>
+            <span className="trash-icon" aria-hidden="true"><Icon name={hasIcon(item.icon) ? item.icon : 'trash'} size={20} /></span>
+            <div className="trash-text">
+              <div className="list-title">{item.name}</div>
+              <div className="muted small" id={`about ${item.id}`.replaceAll(' ', '-')}>{item.app} · {item.what}{insideText(item.inside)} · deleted {day(item.deleted)} · {daysText(item.days)}</div>
+              {problem?.id == item.id and <p className="trash-problem small" role="alert">{problem.text}</p>}
+            </div>
+            <span className="row gap-sm">
+              <button className="btn ghost" disabled={busy != null} aria-label={`Restore ${item.name}`} aria-describedby={`about ${item.id}`.replaceAll(' ', '-')} onClick={() => void putBack(item)}>Restore</button>
+              <button className="btn ghost trash-remove" disabled={busy != null} aria-label={`Delete now: ${item.name}`} aria-describedby={`about ${item.id}`.replaceAll(' ', '-')} onClick={() => void remove(item)}>Delete now</button>
+            </span>
+          </div>))}</div>
+      </>}
+  </AppPage>)
+}

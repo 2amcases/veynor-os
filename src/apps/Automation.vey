@@ -76,7 +76,7 @@ export default fn Automation({ target }: AppProps) {
         <div className="row gap">
           <button className="btn" onClick={() => setResult(runRoutine(r.id))}>Run</button>
           <button className="btn ghost" onClick={() => setEditing(r)}>Edit</button>
-          <button className="btn danger" onClick={() => routines.remove(r.id)}>Delete</button>
+          <button className="btn danger" onClick={() => void routines.remove(r.id)}>Delete</button>
         </div>
       </div>))}</div>
       {result and <p className="small auto-result" role="status">{result}</p>}

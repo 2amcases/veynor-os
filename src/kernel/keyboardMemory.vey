@@ -1,5 +1,6 @@
 import { createStore } from './store'
 import { storageFor } from './storage'
+import { moveToTrash } from './trash'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
 import { EXAMPLE_SHORTCUTS, emptyLearned, readLearned, readShortcuts, shortcutProblem, type LearnedData, type Shortcut } from './keyboardLearned'
 
@@ -74,10 +75,13 @@ export fn saveShortcut(from: string, to: string, id: string | null = null): stri
   return null
 }
 
+/** Moves a shortcut to the Trash. */
 export fn removeShortcut(id: string) {
-  const next = keyboardMemory.get().shortcuts.filter(s => s.id != id)
-  disk.set('shortcuts', next)
-  keyboardMemory.set({ shortcuts: next })
+  # Until the first change the examples are only in the code. From now on they are a list of your own.
+  if vaultOpen() and disk.get<unknown>('shortcuts', null) == null {
+    disk.set('shortcuts', keyboardMemory.get().shortcuts)
+  }
+  return moveToTrash('shortcut', [id])
 }
 
 onVaultOpen(load)

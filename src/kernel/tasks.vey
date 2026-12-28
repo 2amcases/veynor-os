@@ -1,4 +1,5 @@
 import { createStore } from './store'
+import { moveToTrash } from './trash'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
 
 # Planner tasks, shared by the Planner screen, routines and workflows.
@@ -15,6 +16,8 @@ export fn updateTasks(items: TodoItem[]) {
   todoStore.set({ items })
   store.set('items', items)
 }
+/** Moves a task to the Trash. */
+export const removeTask = (id: string) => moveToTrash('task', [id])
 # The form a date field uses: local time, to the minute.
 const localTime = (at: number) => new Date(at - new Date(at).getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
 export fn addTask(title: string, at: number | null = null, minutes = 25) {

@@ -71,7 +71,7 @@ export default fn Music({ target }: AppProps) {
       <div className="music-head"><button className="music-back" onClick={() => setOpenList(null)}><Icon name="back" size={18} weight={2.2} /> Playlists</button></div>
       <input className="field music-title-field" aria-label="Playlist name" defaultValue={playlist.name} key={playlist.id + playlist.name} maxLength={40} onBlur={event => libraryControls.renamePlaylist(playlist.id, event.target.value)} />
       <div className="music-play-row"><button className="btn" onClick={() => playAll(inPlaylist, false)} disabled={!inPlaylist.length}><Icon name="play" size={16} /> Play</button><button className="btn ghost" onClick={() => playAll(inPlaylist, true)} disabled={!inPlaylist.length}><Icon name="shuffle" size={16} /> Shuffle</button><button className="btn danger" onClick={() => {
-        libraryControls.deletePlaylist(playlist.id)
+        void libraryControls.deletePlaylist(playlist.id)
         setOpenList(null)
       }}>Delete</button></div>
       {playlist.keys.length > inPlaylist.length and <p className="muted small music-note">{playlist.keys.length - inPlaylist.length} song{playlist.keys.length - inPlaylist.length == 1 ? '' : 's'} in this playlist {playlist.keys.length - inPlaylist.length == 1 ? 'is' : 'are'} not loaded. Add those files again and they come back.</p>}

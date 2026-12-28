@@ -1,4 +1,5 @@
 import { createStore } from './store'
+import { moveToTrash } from './trash'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
 
 # #75 Reminders. Plain reminders with a time and an optional repeat, stored
@@ -51,9 +52,10 @@ export const reminders = {
   update(id: string, patch: Partial<Reminder>) {
     save(remindersStore.get().items.map(r => r.id == id ? { ...r, ...patch, id } : r))
   },
+  /** Moves it to the Trash. */
   remove(id: string) {
-    save(remindersStore.get().items.filter(r => r.id != id))
     remindersStore.set({ alerts: remindersStore.get().alerts.filter(a => a != id) })
+    return moveToTrash('reminder', [id])
   },
   complete(id: string, now = Date.now()) {
     const r = remindersStore.get().items.find(x => x.id == id)
@@ -76,7 +78,7 @@ export const reminders = {
     remindersStore.set({ alerts: remindersStore.get().alerts.filter(a => a != id) })
   },
   clearDone() {
-    save(remindersStore.get().items.filter(r => not r.done))
+    return moveToTrash('reminder', remindersStore.get().items.filter(r => r.done).map(r => r.id))
   },
   setNotifyHidden(on: boolean) {
     store.set('notifyHidden', on)

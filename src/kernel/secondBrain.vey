@@ -1,4 +1,5 @@
 import { createStore } from './store'
+import { moveToTrash } from './trash'
 import { normalizeSearch } from './search.vey'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
 import { askLocal, DEFAULT_LOCAL_MODEL, type AskLocalOptions } from './localLlm'
@@ -75,12 +76,9 @@ export fn addSources(files: { name: string; text: string }[]): ImportResult {
   if result.added > 0 { brainStore.set({ sources }) }
   return result
 }
-export fn removeSource(id: string) {
-  brainStore.set(s => ({ sources: s.sources.filter(source => source.id != id) }))
-}
-export fn clearBrain() {
-  brainStore.set({ sources: [] })
-}
+/** These two move sources to the Trash. */
+export const removeSource = (id: string) => moveToTrash('source', [id])
+export const clearBrain = () => moveToTrash('source', brainStore.get().sources.map(s => s.id))
 
 const BUNDLE_MARK = /^<!-- veynor-second-brain-source: (.*?) \| (.*?) -->\s*$/
 /** One file holding every source, so the whole collection can be backed up or moved by hand. */

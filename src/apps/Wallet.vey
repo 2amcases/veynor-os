@@ -1,68 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { nightAccount } from '../kernel/nightCloud'
 import { dollarsToCents, formatCents, veynorPay, validRecipient, type PayRequest } from '../kernel/veynorPay'
-import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
-import { createStore } from '../kernel/store'
+import { addBudget, addCard, addTransaction, deleteBudget, deleteCard, deleteGoal, deleteTransaction, setGoal, walletStore, type CardKind, type SavingsGoal, type TxType } from '../kernel/wallet'
 import { AppPage, EmptyState, Section, StatusNotice } from './ui'
 
-# WALLET (2026-10-01, with a finance part) —
-# new app, built in two parts from the start as decided: Cards
-# & Passes (loyalty cards, IDs, tickets — stored info, not a real payment
-# method) and Finance (manual balance/transactions, budget categories,
-# one savings goal). Financial data stays local and manual-entry only —
-# no bank login, no real money movement, no trading — same boundary every
-# other part of this system respects. Encrypted at rest via secureStorageFor,
-# same pattern Notes/Messages already use.
-export type CardKind = 'payment' | 'id' | 'loyalty' | 'ticket' | 'membership' | 'other'
-export interface WalletCard {
-  id: string;
-  label: string;
-  kind: CardKind;
-  number: string;   // whatever the user types — last 4, a code, a barcode number. Never validated as a real card.
-  color: string;
-  note: string;
-}
-export type TxType = 'income' | 'expense'
-export interface Transaction {
-  id: string;
-  type: TxType;
-  amount: number;   // always positive; sign comes from `type`
-  category: string;
-  note: string;
-  date: number;
-}
-export interface BudgetCategory { id: string; name: string; limit: number }
-export interface SavingsGoal { name: string; target: number; current: number }
-interface WalletData {
-  cards: WalletCard[];
-  transactions: Transaction[];
-  budgets: BudgetCategory[];
-  goal: SavingsGoal | null;
-}
-const disk = secureStorageFor('wallet')
-export const walletStore = createStore<WalletData>({ cards: [], transactions: [], budgets: [], goal: null })
-let loading = false
-const EMPTY: WalletData = { cards: [], transactions: [], budgets: [], goal: null }
-onVaultOpen(() => {
-  loading = true
-  walletStore.set(disk.get<WalletData>('data', EMPTY))
-  loading = false
-})
-onVaultClose(() => {
-  loading = true
-  walletStore.set(EMPTY)
-  loading = false
-})
-onAppDataCleared('wallet', () => {
-  loading = true
-  walletStore.set(EMPTY)
-  loading = false
-})
-walletStore.subscribe(() => {
-  if not loading {
-    disk.set('data', walletStore.get())
-  }
-})
 const CARD_COLORS = ['#334155', '#1d4ed8', '#059669', '#b91c1c', '#7c3aed', '#c2410c']
 const KIND_LABEL: Record<CardKind, string> = {
   payment: 'Payment',
@@ -71,27 +12,6 @@ const KIND_LABEL: Record<CardKind, string> = {
   ticket: 'Ticket',
   membership: 'Membership',
   other: 'Other',
-}
-fn addCard(c: Omit<WalletCard, 'id'>) {
-  walletStore.set(s => ({ cards: [{ ...c, id: crypto.randomUUID() }, ...s.cards] }))
-}
-fn deleteCard(id: string) {
-  walletStore.set(s => ({ cards: s.cards.filter(c => c.id != id) }))
-}
-fn addTransaction(t: Omit<Transaction, 'id' | 'date'>) {
-  walletStore.set(s => ({ transactions: [{ ...t, id: crypto.randomUUID(), date: Date.now() }, ...s.transactions] }))
-}
-fn deleteTransaction(id: string) {
-  walletStore.set(s => ({ transactions: s.transactions.filter(t => t.id != id) }))
-}
-fn addBudget(b: Omit<BudgetCategory, 'id'>) {
-  walletStore.set(s => ({ budgets: [...s.budgets, { ...b, id: crypto.randomUUID() }] }))
-}
-fn deleteBudget(id: string) {
-  walletStore.set(s => ({ budgets: s.budgets.filter(b => b.id != id) }))
-}
-fn setGoal(goal: SavingsGoal | null) {
-  walletStore.set({ goal })
 }
 fn money(n: number) {
   return n.toLocaleString(undefined, { style: 'currency', currency: 'USD' })
@@ -147,7 +67,7 @@ fn CardsTab() {
     <div className="list card-list" style={{ marginTop: 14 }}>{cards.map(c => (<div key={c.id} className="list-row" style={{ background: c.color }}>
       <div className="row between">
         <div className="list-title" style={{ color: '#fff' }}>{c.label}</div>
-        <button className="text-btn" style={{ color: 'rgba(255,255,255,0.8)' }} onClick={() => deleteCard(c.id)}>Remove</button>
+        <button className="text-btn" style={{ color: 'rgba(255,255,255,0.8)' }} onClick={() => void deleteCard(c.id)}>Remove</button>
       </div>
       <div className="small" style={{ color: 'rgba(255,255,255,0.85)' }}>
         {KIND_LABEL[c.kind]}
@@ -206,7 +126,7 @@ fn FinanceTab() {
             <div>{b.name}</div>
             <div className="row gap-sm">
               <span className="muted small">{money(spent)}/ {money(b.limit)}</span>
-              <button className="text-btn muted" onClick={() => deleteBudget(b.id)}>×</button>
+              <button className="text-btn muted" onClick={() => void deleteBudget(b.id)}>×</button>
             </div>
           </div>
           <ProgressBar value={b.limit > 0 ? spent / b.limit : 0} warn={spent > b.limit} />
@@ -227,7 +147,7 @@ fn FinanceTab() {
         </div>
         <div className="row between">
           <span className="muted small">{t.note or new Date(t.date).toLocaleDateString()}</span>
-          <button className="text-btn muted" onClick={() => deleteTransaction(t.id)}>Delete</button>
+          <button className="text-btn muted" onClick={() => void deleteTransaction(t.id)}>Delete</button>
         </div>
       </div>))}</div>
     </Section>
@@ -291,7 +211,7 @@ fn GoalForm({ goal, onDone }: { goal: SavingsGoal | null; onDone: () => void }) 
     <input className="field" placeholder="Current amount" inputMode="decimal" value={current} onChange={e => setCurrent(e.target.value)} />
     <div className="row gap">
       {goal and <button className="btn danger" onClick={() => {
-        setGoal(null)
+        void deleteGoal()
         onDone()
       }}>Remove goal</button>}
       <button className="btn ghost" onClick={onDone}>Cancel</button>

@@ -254,7 +254,7 @@ export fn BackupSection() {
   }
   const count = pending ? Object.keys(pending.apps).filter(k => not k.startsWith('system.')).length : 0
   return <Section label="Backup & restore">
-    <p className="muted small">Saves your settings, notes, passwords, emergency contacts, alarms, playlists and the rest in one encrypted file.</p>
+    <p className="muted small">Saves your settings, notes, passwords, emergency contacts, alarms, playlists, the Trash and the rest in one encrypted file.</p>
     <p className="muted small">Not in the file: account sign-ins, your passcode, app permissions, Shop apps, and the songs and files themselves.</p>
     {not open and <p className="small" role="status">Unlock Veynor to make or restore a backup.</p>}
     <label className="field-label">New passphrase<input className="field" type="password" autoComplete="new-password" disabled={not open or busy != ''} value={passphrase} onChange={e => setPassphrase(e.target.value)} /></label>

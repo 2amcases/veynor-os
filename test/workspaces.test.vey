@@ -46,13 +46,13 @@ after(async () => {
   }
 })
 test('launcher lists shared apps while retaining every embedded utility registration', () => {
-  assert.equal(getRegisteredApps().length, 49)
-  assert.equal(getApps().length, 24)
+  assert.equal(getRegisteredApps().length, 50)
+  assert.equal(getApps().length, 25)
   for id in ['background-remover', 'large-photos', 'screenshot-cleaner', 'finder', 'unzipper', 'markdown-pdf', 'focus', 'vpn', 'clipboard', 'duplicates', 'maintenance', 'screen-recorder', 'music', 'podcasts', 'audiobooks', 'steps', 'live-translate', 'subtitles', 'automation', 'voice-journal'] {
     assert.ok(getApp(id), `${id} still exists for data and shortcuts`)
     assert.equal(getApps().some(app => app.id == id), false)
   }
-  for id in ['photos', 'files', 'settings', 'media', 'fitness', 'todo', 'notes', 'second-brain', 'translate', 'messages', 'chess', 'news', 'live-scores', 'creative-suite'] {
+  for id in ['photos', 'files', 'settings', 'media', 'fitness', 'todo', 'notes', 'second-brain', 'translate', 'messages', 'chess', 'news', 'live-scores', 'creative-suite', 'trash'] {
     assert.ok(getApps().some(app => app.id == id))
   }
 })
@@ -116,9 +116,9 @@ test('search finds embedded tools but quick launch stays uncluttered and photos 
   ] })
   const tool = searchDocuments(catalog, 'background remover').find(item => item.id == 'app:background-remover')!
   assert.equal(tool.subtitle, 'Photos · Tool')
-  assert.equal(getApps().length, 24)
+  assert.equal(getApps().length, 25)
   assert.equal(tool.appId, 'background-remover')
-  assert.equal(searchDocuments(catalog, '').length, 24)
+  assert.equal(searchDocuments(catalog, '').length, 25)
   assert.ok(searchDocuments(catalog, '').every(item => not item.isTool))
   assert.equal(catalog.find(item => item.id == 'file:photo')?.appId, 'photos')
   assert.equal(catalog.find(item => item.id == 'file:document')?.appId, 'finder')

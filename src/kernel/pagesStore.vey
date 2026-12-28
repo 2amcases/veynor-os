@@ -53,6 +53,15 @@ export fn legacyNotesBackup(): NoteLike[] {
   return disk.get<NoteLike[]>('notes', [])
 }
 
+/** Takes notes that were deleted for good out of that old copy too, or their text would live on in it and in every new
+ * backup. Call this only after the pages are on disk: until then the copy is the way back. The other old notes stay. */
+export fn forgetLegacyNotes(ids: string[]) {
+  const old = legacyNotesBackup()
+  if Array.isArray(old) and old.some(n => ids.includes(n?.id)) {
+    disk.set('notes', old.filter(n => not ids.includes(n?.id)))
+  }
+}
+
 # When the move happened, or null if it has not yet.
 export fn pagesMigratedAt(): number | null {
   return disk.get<number | null>('pagesMigratedAt', null)

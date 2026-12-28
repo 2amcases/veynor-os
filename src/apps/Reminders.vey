@@ -51,7 +51,7 @@ export default fn Reminders({ target }: AppProps) {
     reminders.setNotifyHidden(result == 'granted')
   }
   const done = items.filter(r => r.done).length
-  return (<AppPage title="Reminders" reveal={target} actions={done ? <button className="btn ghost" onClick={reminders.clearDone}>Clear completed</button> : undefined}>
+  return (<AppPage title="Reminders" reveal={target} actions={done ? <button className="btn ghost" onClick={() => void reminders.clearDone()}>Clear completed</button> : undefined}>
     <Section label="New reminder"><form onSubmit={e => {
       e.preventDefault()
       add()
@@ -77,7 +77,7 @@ export default fn Reminders({ target }: AppProps) {
           <span className="row gap-sm">
             {not r.done and r.at != null and b.id == 'overdue' and <button className="btn ghost" onClick={() => reminders.snooze(r.id, 10)}>10 min</button>}
             <button className="btn ghost" aria-label={`Edit ${r.title}`} onClick={() => setEditing(editing == r.id ? null : r.id)}>{editing == r.id ? 'Close' : 'Edit'}</button>
-            <button className="btn ghost" aria-label={`Delete ${r.title}`} onClick={() => reminders.remove(r.id)}><Icon name="close" size={14} weight={2.25} /></button>
+            <button className="btn ghost" aria-label={`Delete ${r.title}`} onClick={() => void reminders.remove(r.id)}><Icon name="close" size={14} weight={2.25} /></button>
           </span>
         </div>
         {editing == r.id and (<div className="reminder-edit">

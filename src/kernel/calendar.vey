@@ -1,6 +1,7 @@
 import { createStore } from './store'
+import { moveToTrash } from './trash'
 import { cannotReadDay, cannotReadTime, dateOf, dayOf, isDay, isTime, timeText, two } from './when'
-import { flushVault, onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
+import { changeAfter, onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
 
 export { dateOf, dayNumbers, dayOf, isDay, isTime, readDay, readTime, timeText } from './when'
 
@@ -156,22 +157,12 @@ fn put(raw: unknown[]) {
   store.set('events', raw)
   calendarStore.set({ events: readable(raw) })
 }
-const onDisk = () => localStorage.getItem('veynor-vault:data:calendar')
 /** Saves and waits until it is really stored. A full disk or a locked vault is an error the person sees. */
 async fn save(change: (raw: unknown[]) => unknown[]) {
   if not vaultOpen() {
     throw new Error('Unlock Veynor first. Nothing was saved.')
   }
-  const before = stored()
-  const disk = onDisk()
-  const next = change(before)
-  put(next)
-  await flushVault()
-  # Every save is encrypted anew, so the stored text changes each time unless writing it failed.
-  if onDisk() == disk {
-    if vaultOpen() and stored() == next {
-      put(before)
-    }
+  if await changeAfter('calendar', Promise.resolve(true), () => put(change(stored()))) == 'failed' {
     throw new Error('This computer has no room left. Nothing was saved.')
   }
 }
@@ -216,8 +207,15 @@ export const calendar = {
       calendar.dismiss(id)   # an alert on screen was for the old time
     }
   },
+  /** Moves it to the Trash. */
   async remove(id: string) {
-    await save(raw => raw.filter(r => not isEvent(r, id)))
+    const moved = await moveToTrash('event', [id])
+    if moved == 'locked' {
+      throw new Error('Unlock Veynor first. Nothing was deleted.')
+    }
+    if moved == 'kept' {
+      throw new Error('This computer has no room left. Nothing was deleted.')
+    }
   },
   dismiss(id: string) {
     calendarStore.set({ alerts: calendarStore.get().alerts.filter(a => a != id) })

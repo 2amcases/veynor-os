@@ -1,4 +1,5 @@
 import type { AppStorage } from './storage'
+import { mergeRecords } from './merge'
 
 # Encrypted app storage. A random 256-bit data key encrypts every app's data
 # with AES-GCM. That data key is itself stored only wrapped (encrypted) by a
@@ -22,6 +23,29 @@ const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0))
 let dataKey: CryptoKey | null = null
 const cache = new Map<string, Record<string, unknown>>()
 const writes = new Map<string, Promise<void>>()
+# The encrypted text of each record as this window last read or wrote it. If the text on disk is another one, another
+# window saved in between, and its changes are joined with ours instead of overwritten.
+const seen = new Map<string, string>()
+const changes = new Map<string, number>()   # counts saves asked for in this window
+const saved = new Map<string, number>()     # the last of those that is really on disk
+const holds = new Map<string, Set<Promise<unknown>>>()   # a delete waits here until its Trash copy is on disk
+type Sealed = { iv: string; ct: string }
+async fn sealRecord(record: unknown, key: CryptoKey): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(record)))
+  return JSON.stringify({ iv: b64(iv), ct: b64(ct) })
+}
+/** Null when it cannot be read. */
+async fn openRecord(raw: string, key: CryptoKey): Promise<Record<string, unknown> | null> {
+  try {
+    const { iv, ct } = JSON.parse(raw) as Sealed
+    return JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, key, unb64(ct))))
+  } catch {
+    return null
+  }
+}
+/** Trash: one record for each deleted thing, so two windows never write the same one. */
+export const TRASH = 'system.trash.'
 const openListeners = new Set<() => void>()
 const closeListeners = new Set<() => void>()
 async fn passcodeKey(passcode: string, salt: Uint8Array): Promise<CryptoKey> {
@@ -53,18 +77,17 @@ export async fn openVault(passcode: string): Promise<boolean> {
   } catch {
     return false
   }
-  cache.clear()
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i)!
-    if not k.startsWith('veynor-vault:data:') {
-      continue
-    }
+  forget()
+  # The names first: another window can add or remove a record while these are being read.
+  const names = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter(k => k?.startsWith('veynor-vault:data:')) as string[]
+  for k in names {
     const appId = k.slice('veynor-vault:data:'.length)
-    try {
-      const { iv, ct } = JSON.parse(localStorage.getItem(k)!) as { iv: string; ct: string }
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, dataKey, unb64(ct))
-      cache.set(appId, JSON.parse(dec.decode(plain)))
-    } catch {
+    const raw = localStorage.getItem(k)
+    const record = raw ? await openRecord(raw, dataKey) : null
+    if raw and record {
+      cache.set(appId, record)
+      seen.set(appId, raw)
+    } elif raw {
       console.error(`[vault] could not decrypt data for ${appId}`)
     }
   }
@@ -88,36 +111,98 @@ fn tell(l: () => void) {
     reading = before
   }
 }
-const changes = new Map<string, number>()   # counts saves made in this window
-export fn syncFromOtherWindow(appId: string): Promise<void> {
-  const seen = changes.get(appId)
-  const next = (writes.get(appId) ?? Promise.resolve()).then(async () => {
-    const key = dataKey
-    if not key or (appId.startsWith('system.') and appId != 'system.clipboard') {
-      return
-    }
-    const raw = localStorage.getItem(BLOB(appId))
-    if not raw {
-      cache.delete(appId)
-      clearListeners.get(appId)?.forEach(l => l())
-      return
-    }
-    try {
-      const { iv, ct } = JSON.parse(raw) as { iv: string; ct: string }
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, key, unb64(ct))
-      # Something was saved here while reading: that save is newer, so keep it.
-      if dataKey != key or changes.get(appId) != seen {
-        return
-      }
-      cache.set(appId, JSON.parse(dec.decode(plain)))
-    } catch {
-      return
-    }
-    [...(readers.get(appId) ?? [])].filter(l => openListeners.has(l)).forEach(tell)
-  })
+fn forget() {
+  for map in [cache, seen, changes, saved] {
+    map.clear()
+  }
+}
+/** Shows an app's data again in this window, after it changed outside the app's own code. */
+export fn tellApp(appId: string) {
+  [...(readers.get(appId) ?? [])].filter(l => openListeners.has(l)).forEach(tell)
+}
+# For the Trash: which records there are, not only what is in them.
+const recordListeners = new Set<() => void>()
+/** Runs when another window adds, changes or removes a Trash record. */
+export fn onTrashRecords(l: () => void) {
+  recordListeners.add(l)
+  return () => { recordListeners.delete(l) }
+}
+fn gone(appId: string) {
+  cache.delete(appId)
+  seen.delete(appId)
+  saved.set(appId, changes.get(appId) ?? 0)
+}
+const unsaved = (appId: string) => (changes.get(appId) ?? 0) > (saved.get(appId) ?? 0)
+fn queue(appId: string, job: () => Promise<void>): Promise<void> {
+  # A write that breaks counts as not saved. It must never stop the next one, or the lock.
+  const next = (writes.get(appId) ?? Promise.resolve()).then(job).catch(e => console.error(`[vault] could not save ${appId}`, (e as Error)?.name))
   writes.set(appId, next)
   return next
 }
+
+const LOCK_WAIT = 5_000
+const lines = new Map<string, Promise<unknown>>()
+/** One at a time, over all Veynor windows. A window that hangs must not stop the others: after 5 seconds `late` runs, which
+ * is the same job unless you say otherwise. */
+export async fn oneAtATime<T>(name: string, job: () => Promise<T>, late: () => Promise<T> = job): Promise<T> {
+  const locks = typeof navigator == 'undefined' ? undefined : navigator.locks
+  if not locks {
+    const next = (lines.get(name) ?? Promise.resolve()).then(job, job)
+    lines.set(name, next)
+    return next
+  }
+  const wait = new AbortController()
+  const timer = setTimeout(() => wait.abort(), LOCK_WAIT)
+  let started = false
+  try {
+    return await locks.request(name, { signal: wait.signal }, () => {
+      started = true
+      clearTimeout(timer)
+      return job()
+    }) as T
+  } catch e {
+    if started {
+      throw e
+    }
+    return await late()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Reads one app's data from disk again if another window wrote it. */
+export fn refreshVault(appId: string): Promise<void> {
+  return queue(appId, async () => {
+    const key = dataKey
+    const raw = localStorage.getItem(BLOB(appId))
+    if not key or raw == (seen.get(appId) ?? null) {
+      return
+    }
+    if not raw {
+      gone(appId)
+      clearListeners.get(appId)?.forEach(l => l())
+    } else {
+      const record = await openRecord(raw, key)
+      if not record or dataKey != key {
+        return
+      }
+      # Something was saved here meanwhile: writing that joins both.
+      if unsaved(appId) {
+        write(appId, key)
+        return
+      }
+      cache.set(appId, record)
+      seen.set(appId, raw)
+      tellApp(appId)
+    }
+    if appId.startsWith(TRASH) {
+      recordListeners.forEach(l => l())
+    }
+  })
+}
+# System records that more than one window shows. The others belong to the window that wrote them last.
+const SHARED = ['system.clipboard', 'system.secondbrain', 'system.keyboard']
+export const syncFromOtherWindow = (appId: string): Promise<void> => appId.startsWith('system.') and not SHARED.includes(appId) and not appId.startsWith(TRASH) ? Promise.resolve() : refreshVault(appId)
 if typeof window != 'undefined' and typeof window.addEventListener == 'function' {
   window.addEventListener('storage', e => {
     if e.key?.startsWith('veynor-vault:data:') {
@@ -166,13 +251,20 @@ export async fn flushVault() {
       console.error('Could not save before locking', e)
     }
   })
-  await Promise.all(writes.values())
+  # A write can start another one (a delete that is taken back), so look again until nothing is left. Never forever.
+  for (let round = 0; round < 20; round++) {
+    const waiting = [...writes.values()]
+    await Promise.all(waiting)
+    if waiting.length == writes.size and [...writes.values()].every((w, i) => w == waiting[i]) {
+      return
+    }
+  }
 }
 /** Wait for pending encrypted writes, then drop the key and all decrypted data. */
 export async fn closeVault() {
   await flushVault()
   dataKey = null
-  cache.clear()
+  forget()
   closeListeners.forEach(l => l())
 }
 export async fn rewrapVault(newPasscode: string) {
@@ -200,7 +292,7 @@ export fn onAppDataCleared(appId: string, l: () => void) {
   clearListeners.get(appId)!.add(l)
 }
 export fn clearAppVault(appId: string) {
-  cache.delete(appId)
+  gone(appId)
   localStorage.removeItem(BLOB(appId))
   clearListeners.get(appId)?.forEach(l => l())
 }
@@ -215,6 +307,8 @@ export fn onVaultClose(l: () => void) {
 # passphrase, and imported on the other device into its own vault.
 export type VaultExport = Record<string, Record<string, unknown>>
 
+# A name that ends in a dot stands for everything that starts with it.
+const named = (appId: string, names: string[]) => names.some(n => n.endsWith('.') ? appId.startsWith(n) : appId == n)
 /** Every app's decrypted records, or null while locked. System namespaces are left out, except the ones a backup asks for by name. */
 export fn exportVaultData(also: string[] = []): VaultExport | null {
   if not dataKey {
@@ -222,7 +316,11 @@ export fn exportVaultData(also: string[] = []): VaultExport | null {
   }
   const out: VaultExport = {}
   for [appId, record] in cache {
-    if (not appId.startsWith('system.') or also.includes(appId)) and Object.keys(record).length {
+    # Something deleted for good in another window a moment ago must not come back through a file.
+    if appId.startsWith(TRASH) and localStorage.getItem(BLOB(appId)) == null {
+      continue
+    }
+    if (not appId.startsWith('system.') or named(appId, also)) and Object.keys(record).length {
       out[appId] = structuredClone(record)
     }
   }
@@ -237,12 +335,8 @@ export async fn replaceVaultData(data: VaultExport, also: string[] = []) {
   if not key {
     throw new Error('Vault is locked')
   }
-  const entries = Object.entries(data).filter(([appId]) => not appId.startsWith('system.') or also.includes(appId))
-  const blobs = await Promise.all(entries.map(async ([appId, record]) => {
-    const iv = crypto.getRandomValues(new Uint8Array(12))
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(record)))
-    return [BLOB(appId), JSON.stringify({ iv: b64(iv), ct: b64(ct) })] as const
-  }))
+  const entries = Object.entries(data).filter(([appId]) => not appId.startsWith('system.') or named(appId, also))
+  const blobs = await Promise.all(entries.map(async ([appId, record]) => [BLOB(appId), await sealRecord(record, key)] as const))
   const before = blobs.map(([name]) => [name, localStorage.getItem(name)] as const)
   try {
     blobs.forEach(([name, blob]) => localStorage.setItem(name, blob))
@@ -251,10 +345,13 @@ export async fn replaceVaultData(data: VaultExport, also: string[] = []) {
     before.forEach(([name, old]) => { if old != null { localStorage.setItem(name, old) } })
     throw e
   }
-  for [appId, record] in entries {
+  entries.forEach(([appId, record], i) => {
     changes.set(appId, (changes.get(appId) ?? 0) + 1)
+    saved.set(appId, changes.get(appId)!)
     cache.set(appId, structuredClone(record))
-  }
+    seen.set(appId, blobs[i][1])
+  })
+  recordListeners.forEach(l => l())
   openListeners.forEach(tell)
 }
 
@@ -279,17 +376,146 @@ fn persist(appId: string) {
     return
   }
   changes.set(appId, (changes.get(appId) ?? 0) + 1)
-  const snapshot = JSON.stringify(cache.get(appId) ?? {})
-  const prev = writes.get(appId) ?? Promise.resolve()
-  const next = prev.then(async () => {
-    const iv = crypto.getRandomValues(new Uint8Array(12))
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(snapshot))
-    try {
-      localStorage.setItem(BLOB(appId), JSON.stringify({ iv: b64(iv), ct: b64(ct) }))
-    } catch {
+  write(appId, key)
+}
+/** Writes what this window holds when its turn comes. First it joins what another window wrote since we last looked. */
+fn write(appId: string, key: CryptoKey) {
+  void queue(appId, async () => {
+    # Wait for a delete outside the lock: another window may need that lock to finish what the delete is waiting for.
+    let done = false
+    while not done {
+      while holds.get(appId)?.size {
+        await Promise.all(holds.get(appId)!)
+      }
+      done = await oneAtATime(`veynor-save:${appId}`, () => writeOut(appId, key))
     }
   })
-  writes.set(appId, next)
+}
+/** One turn of writing. False when a delete started meanwhile, so that it has to wait again. */
+async fn writeOut(appId: string, key: CryptoKey): Promise<boolean> {
+  let joined = false
+  for (let round = 0; round < 8; round++) {
+    if holds.get(appId)?.size {
+      if joined { tellApp(appId) }
+      return false
+    }
+    const raw = localStorage.getItem(BLOB(appId))
+    const before = seen.get(appId) ?? null
+    if raw != before {
+      # Only this window changes a Trash record it holds, so one that is gone was deleted for good.
+      if not raw and appId.startsWith(TRASH) {
+        gone(appId)
+        return true
+      }
+      const base = before ? await openRecord(before, key) : null
+      const theirs = raw ? await openRecord(raw, key) : {}
+      if holds.get(appId)?.size {
+        return false
+      }
+      if dataKey != key or not cache.has(appId) {
+        return true
+      }
+      if theirs {
+        cache.set(appId, mergeRecords(base ?? {}, cache.get(appId)!, theirs))
+        joined = true
+      }
+      if raw { seen.set(appId, raw) } else { seen.delete(appId) }
+    }
+    if dataKey != key or not cache.has(appId) {
+      return true
+    }
+    const version = changes.get(appId) ?? 0
+    const blob = await sealRecord(cache.get(appId), key)
+    # Cleared while it was being encrypted: do not bring it back.
+    if dataKey == key and not cache.has(appId) {
+      return true
+    }
+    if localStorage.getItem(BLOB(appId)) != raw and round < 7 {
+      continue
+    }
+    try {
+      localStorage.setItem(BLOB(appId), blob)
+    } catch {
+      # No room. `saved` stays behind, so whoever asks hears that it failed, and the next save tries everything again.
+    }
+    if localStorage.getItem(BLOB(appId)) == blob {
+      seen.set(appId, blob)
+      saved.set(appId, Math.max(version, saved.get(appId) ?? 0))
+    }
+    break
+  }
+  if joined {
+    tellApp(appId)
+  }
+  return true
+}
+
+export type SaveResult = 'saved' | 'failed' | 'locked'
+/** Waits until everything this window asked to save for an app is on disk, and says whether it is. `locked`: Veynor locked meanwhile, so nobody can tell. */
+export async fn vaultSaved(appId: string): Promise<SaveResult> {
+  const key = dataKey
+  const want = changes.get(appId) ?? 0
+  await writes.get(appId)
+  if not key or dataKey != key {
+    return 'locked'
+  }
+  return (saved.get(appId) ?? 0) >= want ? 'saved' : 'failed'
+}
+/** What is on disk now, not what is in memory. Null when there is nothing or it cannot be read. */
+export async fn readStored(appId: string): Promise<Record<string, unknown> | null> {
+  const raw = localStorage.getItem(BLOB(appId))
+  return raw and dataKey ? await openRecord(raw, dataKey) : null
+}
+
+/** Makes a change now, but writes this app's data only after `first` came true. If that or the write itself fails, the
+ * change is taken back, and only that change: what was saved meanwhile stays. */
+export async fn changeAfter(appId: string, first: Promise<boolean>, change: () => void): Promise<SaveResult> {
+  const key = dataKey
+  if not key {
+    return 'locked'
+  }
+  const copy = () => structuredClone(cache.get(appId) ?? {})
+  const before = copy()
+  let after = before
+  const takeBack = () => {
+    if dataKey == key {
+      cache.set(appId, mergeRecords(after, cache.get(appId) ?? {}, before))
+      tellApp(appId)
+    }
+  }
+  const settled = first.catch(() => false).then(ok => {
+    if not ok {
+      takeBack()
+    }
+    return ok
+  }).finally(() => { holds.get(appId)?.delete(settled) })
+  if not holds.has(appId) {
+    holds.set(appId, new Set())
+  }
+  holds.get(appId)!.add(settled)
+  change()
+  after = copy()
+  const result = vaultSaved(appId)
+  if not await settled {
+    return 'failed'
+  }
+  if await result == 'failed' {
+    takeBack()
+    persist(appId)
+    return 'failed'
+  }
+  return result
+}
+
+/** The Trash records in memory, by name. */
+export const trashNames = (): string[] => [...cache.keys()].filter(name => name.startsWith(TRASH))
+/** Takes one record away for good, after any write of it that is still under way. */
+export fn dropRecord(name: string): Promise<void> {
+  gone(name)
+  return queue(name, () => oneAtATime(`veynor-save:${name}`, async () => {
+    gone(name)
+    localStorage.removeItem(BLOB(name))
+  }))
 }
 
 /** Same API as storageFor, but encrypted at rest. Reads return the fallback while locked. */

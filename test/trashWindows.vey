@@ -1,0 +1,87 @@
+import { registerHooks } from 'node:module'
+
+# Several real Veynor windows for a test: each one loads its own copy of the code, and they share one disk, the same
+# locks and the storage events a browser sends to every window except the one that wrote.
+import type * as VaultModule from '../src/kernel/vault'
+import type * as TrashModule from '../src/kernel/trash'
+import type * as BackModule from '../src/kernel/trashRestore'
+type Vault = typeof VaultModule
+type Trash = typeof TrashModule
+type Back = typeof BackModule
+type Listener = (e: { key: string | null }) => void
+export const values = new Map<string, string>()
+let full: (key: string) => boolean = () => false
+let watch: () => void = () => {}
+let writer = ''            # the window whose code is running a write; events go to the others
+const listeners = new Map<string, Set<Listener>>()
+let loading = ''
+export const events = { on: true }
+fn announce(key: string) {
+  const from = writer
+  if not events.on {
+    return
+  }
+  for [name, set] in listeners {
+    if name != from {
+      setTimeout(() => set.forEach(l => l({ key })), 0)
+    }
+  }
+}
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  get length() { return values.size },
+  key: (i: number) => [...values.keys()][i] ?? null,
+  getItem: (key: string) => values.get(key) ?? null,
+  setItem(key: string, value: string) {
+    if full(key) {
+      throw new Error('full')
+    }
+    values.set(key, String(value))
+    watch()
+    announce(key)
+  },
+  removeItem(key: string) {
+    if values.delete(key) {
+      watch()
+      announce(key)
+    }
+  },
+} })
+;(globalThis as { window?: unknown }).window = { addEventListener(type: string, l: Listener) {
+  if type == 'storage' {
+    if not listeners.has(loading) {
+      listeners.set(loading, new Set())
+    }
+    listeners.get(loading)!.add(l)
+  }
+}, removeEventListener() {} }
+/** Which writes fail because the disk is full. */
+export fn fullFor(test: (key: string) => boolean) {
+  full = test
+}
+/** Runs after every single write, so a test can look at each moment the power could go out. */
+export fn onEveryWrite(l: () => void) {
+  watch = l
+}
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const from = context.parentURL ?? ''
+    const mark = from.includes('?w=') ? from.slice(from.indexOf('?w=')) : ''
+    const found = nextResolve(specifier, { ...context, parentURL: from.split('?w=')[0] })
+    return mark and found.url.includes('/src/') and not found.url.includes('?w=') ? { ...found, url: found.url + mark } : found
+  },
+  load(url, context, nextLoad) {
+    return url.includes('?w=') ? nextLoad(url.split('?w=')[0], context) : nextLoad(url, context)
+  },
+})
+let count = 0
+export async fn openWindow() {
+  const name = loading = `w${++count}`
+  const load = (path: string) => import(new URL(`../src/${path}?w=${name}`, import.meta.url).href)
+  const vault = await load('kernel/vault.vey') as Vault
+  const trash = await load('kernel/trash.vey') as Trash
+  const back = await load('kernel/trashRestore.vey') as Back
+  return { name, vault, trash, back, load }
+}
+export type VeynorWindow = Awaited<ReturnType<typeof openWindow>>
+export const settle = (ms = 30) => new Promise(r => setTimeout(r, ms))

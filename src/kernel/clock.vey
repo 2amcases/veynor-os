@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'react'
-import { onOtherWindow, storageFor } from './storage'
+import { sameData } from './merge'
+import { onOtherWindow, onStorageChange, storageFor } from './storage'
+import { moveToTrash } from './trash'
 export interface Alarm { id: string; time: string; at: number; enabled: boolean }
 interface ClockState { alarms: Alarm[]; deadline: number | null; remaining: number; alerts: string[] }
 const storage = storageFor('clock')
@@ -13,12 +15,16 @@ const load = (): ClockState => {
   }
 }
 let state = load()
+let stored = true   # what is in memory is also on disk
 const listeners = new Set<() => void>()
 # A timer started in one window shows, rings and stops in every window.
-onOtherWindow('clock', () => {
+fn reload() {
   state = load()
+  stored = true
   listeners.forEach(listener => listener())
-})
+}
+onOtherWindow('clock', reload)
+onStorageChange('clock', reload)
 /** For code outside a screen (background alerts). */
 export const clockState = {
   get: () => state,
@@ -56,9 +62,14 @@ export fn playClockTone() {
     gain.disconnect()
   }
 }
-fn update(patch: Partial<ClockState>) {
-  state = { ...state, ...patch }
+# Reads what is on disk first, so an old list never undoes a change from another window or the Trash.
+fn update(change: (now: ClockState) => Partial<ClockState>) {
+  if stored {
+    state = load()
+  }
+  state = { ...state, ...change(state) }
   storage.set('schedule', state)
+  stored = sameData(load(), state)
   listeners.forEach(listener => listener())
 }
 export fn useClock() {
@@ -84,40 +95,48 @@ export const clock = {
       return
     }
     enableAudio()
-    update({ alarms: [...state.alarms, { id: crypto.randomUUID(), time, at: nextAlarm(time), enabled: true }] })
+    update(s => ({ alarms: [...s.alarms, { id: crypto.randomUUID(), time, at: nextAlarm(time), enabled: true }] }))
   },
   toggleAlarm(id: string) {
     enableAudio()
-    update({ alarms: state.alarms.map(a => a.id == id ? { ...a, enabled: not a.enabled, at: nextAlarm(a.time) } : a) })
+    update(s => ({ alarms: s.alarms.map(a => a.id == id ? { ...a, enabled: not a.enabled, at: nextAlarm(a.time) } : a) }))
   },
-  deleteAlarm(id: string) {
-    update({ alarms: state.alarms.filter(a => a.id != id) })
-  },
+  /** Moves it to the Trash. */
+  deleteAlarm: (id: string) => moveToTrash('alarm', [id]),
   startTimer(ms: number) {
     if Number.isFinite(ms) and ms > 0 {
       enableAudio()
-      update({ deadline: Date.now() + ms, remaining: ms })
+      update(() => ({ deadline: Date.now() + ms, remaining: ms }))
     }
   },
   pauseTimer() {
-    update({ remaining: Math.max(0, (state.deadline ?? Date.now()) - Date.now()), deadline: null })
+    update(s => ({ remaining: Math.max(0, (s.deadline ?? Date.now()) - Date.now()), deadline: null }))
   },
   resetTimer() {
-    update({ deadline: null, remaining: 0 })
+    update(() => ({ deadline: null, remaining: 0 }))
   },
   dismiss() {
-    update({ alerts: [] })
+    update(() => ({ alerts: [] }))
   },
 }
 export fn checkClock(now = Date.now()) {
-  const due = state.alarms.filter(a => a.enabled and a.at <= now)
-  const timerDue = state.deadline != null and state.deadline <= now
-  if not due.length and not timerDue {
+  const isDue = (s: ClockState) => s.alarms.some(a => a.enabled and a.at <= now) or (s.deadline != null and s.deadline <= now)
+  if not isDue(state) {
     return
   }
-  update({
-    alarms: state.alarms.map(a => due.includes(a) ? { ...a, enabled: false } : a),
+  # Another window may have rung it, or moved it to the Trash, a moment ago.
+  if stored {
+    state = load()
+  }
+  if not isDue(state) {
+    listeners.forEach(listener => listener())
+    return
+  }
+  const due = state.alarms.filter(a => a.enabled and a.at <= now)
+  const timerDue = state.deadline != null and state.deadline <= now
+  update(s => ({
+    alarms: s.alarms.map(a => due.some(d => d.id == a.id) ? { ...a, enabled: false } : a),
     ...(timerDue ? { deadline: null, remaining: 0 } : {}),
-    alerts: [...state.alerts, ...due.map(a => `Alarm · ${a.time}`), ...(timerDue ? ['Timer finished'] : [])],
-  })
+    alerts: [...s.alerts, ...due.map(a => `Alarm · ${a.time}`), ...(timerDue ? ['Timer finished'] : [])],
+  }))
 }

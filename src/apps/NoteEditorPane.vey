@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
 import { createPage, pagesStore, writePage } from '../kernel/pagesStore'
+import { saidMoved } from '../shell/TrashHost'
 import { onBeforeVaultClose } from '../kernel/vault'
 import { backlinks, childrenOf, deletePage, linkSuggestions, linksOf, moveBlock, newBlock, pagePath, pagePreview, removeBlock, resolveLink, setBlockType, toggleTodo, type Block, type BlockType, type Page } from '../kernel/pages'
 import { applyShortcut, applySlash, completeLink, ensureTrailingText, linkQueryAt, neighborId, numberOf, pressBackspaceAtStart, pressEnter, shortcutFor, slashMatches, slashQuery, typeInBlock, type EditResult } from '../kernel/pagesEditor'
@@ -189,6 +190,7 @@ export default fn NoteEditorPane({ id, narrow, backLabel, onOpen, flushRef }: Pr
   }
   const remove = () => {
     change(all => deletePage(all, id))
+    saidMoved()
     onOpen(parent ? parent.id : null)
   }
 

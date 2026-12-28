@@ -42,6 +42,7 @@ const APP_KEYWORDS: Record<string, string> = {
   maps: 'map directions navigation route location places',
   'background-remover': 'background remover cutout image photo',
   maintenance: 'clean guides help maintenance',
+  trash: 'trash bin recycle deleted restore undelete recover undo empty',
 }
 interface CatalogInput {
   unlocked: boolean;

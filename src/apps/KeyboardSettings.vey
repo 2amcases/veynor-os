@@ -78,7 +78,7 @@ export fn KeyboardSection() {
       <span className="row gap-sm">
         <button type="button" className="btn ghost compact" aria-label={`Edit shortcut ${s.from}`} onClick={() => setEditing(s)}>Edit</button>
         <button type="button" className="btn ghost compact" aria-label={`Delete shortcut ${s.from}`} onClick={() => {
-          removeShortcut(s.id)
+          void removeShortcut(s.id)
           if editing?.id == s.id {
             setEditing(null)
           }

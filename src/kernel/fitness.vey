@@ -1,5 +1,6 @@
 import { createStore } from './store'
 import { system } from './system'
+import { moveToTrash } from './trash'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor, vaultOpen } from './vault'
 export const WORKOUT_KINDS = ['Walk', 'Run', 'Cycle', 'Strength', 'Stretch', 'Other'] as const
 export type WorkoutKind = typeof WORKOUT_KINDS[number]
@@ -34,13 +35,9 @@ export const fitness = {
     fitnessStore.set({ workouts })
     return true
   },
+  /** Moves it to the Trash. */
   remove(id: string) {
-    if system.get().locked or not vaultOpen() {
-      return
-    }
-    const workouts = fitnessStore.get().workouts.filter(item => item.id != id)
-    disk.set('workouts', workouts)
-    fitnessStore.set({ workouts })
+    return system.get().locked ? Promise.resolve('locked' as const) : moveToTrash('workout', [id])
   },
   setGoal(value: number): boolean {
     if system.get().locked or not vaultOpen() or not Number.isInteger(value) or value <= 0 or value > 10080 {

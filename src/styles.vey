@@ -2640,6 +2640,25 @@ body { background: #0c0d10; }
 .os:has(.linux-launcher) .search-close { display: none; }
 .os:not(.eink):has(.linux-launcher) .smart-search::backdrop { background: var(--bg); }
 
+/* Trash */
+.toast { max-width: min(460px, calc(100vw - 32px)); width: max-content; text-wrap: balance; }
+.nt-sure { display: block; white-space: normal; }
+.trash-list { flex: 0 0 auto; margin-top: 14px; }
+.trash-row { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.trash-icon { flex: 0 0 auto; display: grid; color: var(--muted); }
+.trash-text { flex: 1 1 220px; min-width: 0; }
+.trash-row > .row { margin-left: auto; }
+.trash-text .list-title { overflow-wrap: anywhere; }
+.trash-problem { margin: 6px 0 0; color: var(--red); }
+.os:not(.eink) .btn.ghost.trash-remove, .os .trash-ask .trash-yes { color: var(--red); }
+.trash-ask { margin: auto; padding: 0; width: min(340px, calc(100vw - 32px)); }
+.os.scheme-light:not(.eink) .btn.ghost.trash-remove { color: #b3192d; }
+.os .trash-ask .strong { color: var(--text); }
+.trash-ask::backdrop { background: rgba(0,0,0,0.4); }
+.trash-ask p { white-space: normal; overflow-wrap: anywhere; }
+
+.clear-note { display: block; color: var(--red); }
+
 /* Settings: night light */
 .night { display: grid; gap: 14px; }
 .night .segmented { margin: 0; max-width: 420px; }

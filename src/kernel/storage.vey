@@ -30,6 +30,15 @@ export fn onOtherWindow(appId: string, l: () => void) {
     })
   }
 }
+const changeListeners = new Map<string, Set<() => void>>()
+/** Runs when the Trash puts something back into, or takes it out of, this app's plain storage in this window. */
+export fn onStorageChange(appId: string, l: () => void) {
+  if not changeListeners.has(appId) {
+    changeListeners.set(appId, new Set())
+  }
+  changeListeners.get(appId)!.add(l)
+}
+export const tellStorage = (appId: string) => changeListeners.get(appId)?.forEach(l => l())
 export fn storageFor(appId: string): AppStorage {
   const prefix = `${ROOT}${appId}:`
   return {

@@ -1,0 +1,923 @@
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { after, beforeEach, test } from 'node:test'
+import { events, fullFor, onEveryWrite, openWindow, settle, values, type VeynorWindow } from './trashWindows.vey'
+import type * as CalendarModule from '../src/kernel/calendar'
+
+# The Trash: what goes in, what comes back, and that nothing is ever lost on the way. No browser, no network.
+process.env.TZ = 'America/New_York'
+const DAY = 86_400_000
+const a = await openWindow()
+const b = await openWindow()
+type Data = Record<string, unknown>
+const open: VeynorWindow[] = []
+const start = async (w: VeynorWindow) => {
+  assert.equal(await w.vault.openVault('1234'), true)
+  if not open.includes(w) { open.push(w) }
+}
+const reopen = async (w: VeynorWindow = a) => {
+  await w.vault.closeVault()
+  assert.deepEqual(w.trash.trashStore.get().items, [], 'locking empties the Trash list from memory')
+  await start(w)
+}
+beforeEach(async () => {
+  fullFor(() => false)
+  onEveryWrite(() => {})
+  events.on = true
+  for w in open { await w.vault.closeVault() }
+  await settle(5)
+  values.clear()
+  await a.vault.createVault('1234')
+  await start(a)
+})
+after(async () => {
+  for w in open { await w.vault.closeVault() }
+})
+
+const EVENT = { id: 'e1', title: 'Dentist', allDay: false, startDate: '2030-03-10', startTime: '15:00', endDate: '2030-03-10', endTime: '16:00', place: 'Main Street 5', notes: 'Bring the card', alert: '10min', created: 1, rung: null }
+const LOGIN = { id: 'l1', site: 'github.test', username: 'chris', password: 'hunter22-real', notes: 'recovery 9911', updated: 5 }
+# One of each kind: where it is kept, and what it looks like after it comes back.
+const CONF = { address: '10.0.0.2/32', dns: ['1.1.1.1'], endpoint: 'vpn.test:51820' }
+const SAMPLES: Record<string, { item: Data; other: Data; back?: Data; secret?: string[] }> = {
+  event: { item: EVENT, other: { ...EVENT, id: 'e2', title: 'Stays' } },
+  entry: { item: { id: 'j1', title: 'Monday', body: 'a private thought', mood: '🙂', created: 1, updated: 2 }, other: { id: 'j2', title: 'Tuesday', body: 'b', mood: '😐', created: 3, updated: 4 }, secret: ['a private thought'] },
+  workout: { item: { id: 'w1', kind: 'Run', minutes: 30, date: '2026-10-08', note: 'knee hurts' }, other: { id: 'w2', kind: 'Walk', minutes: 10, date: '2026-10-09', note: '' }, secret: ['knee hurts'] },
+  task: { item: { id: 't1', title: 'Homework', due: '2026-10-08T16:00', minutes: 25, done: true }, other: { id: 't2', title: 'Dishes', due: '', minutes: 10, done: false } },
+  reminder: { item: { id: 'r1', title: 'Call mom', at: 4e12, repeat: 'none', done: false, created: 1, notified: null }, other: { id: 'r2', title: 'Water', at: null, repeat: 'none', done: true, created: 2, notified: 3 } },
+  card: { item: { id: 'c1', label: 'Bank card', kind: 'payment', number: '4000 1234 5678 9010', color: '#334155', note: 'pin 4711' }, other: { id: 'c2', label: 'Library', kind: 'loyalty', number: '77', color: '#334155', note: '' }, secret: ['4000 1234 5678 9010', 'pin 4711', '9010'] },
+  transaction: { item: { id: 'x1', type: 'expense', amount: 12.5, category: 'Food', note: 'pizza with Sam', date: 5 }, other: { id: 'x2', type: 'income', amount: 20, category: '', note: '', date: 6 }, secret: ['pizza with Sam'] },
+  budget: { item: { id: 'b1', name: 'Snacks', limit: 10 }, other: { id: 'b2', name: 'Games', limit: 20 } },
+  goal: { item: { name: 'Phone fund', target: 100, current: 40 }, other: {} },
+  login: { item: LOGIN, other: { ...LOGIN, id: 'l2', site: 'other.test', password: 'other-pass-77' }, secret: ['hunter22-real', 'recovery 9911', 'chris'] },
+  profile: { item: { id: 'p1', name: 'Home VPN', privateKey: 'PRIVATE-KEY-abc', killSwitch: true, autoConnect: 'always', ...CONF }, other: { id: 'p2', name: 'School', privateKey: 'k2', killSwitch: false, autoConnect: 'off', ...CONF }, back: { id: 'p1', name: 'Home VPN', privateKey: 'PRIVATE-KEY-abc', killSwitch: true, autoConnect: 'off', ...CONF }, secret: ['PRIVATE-KEY-abc', 'vpn.test', '10.0.0.2'] },
+  alarm: { item: { id: 'a1', time: '07:00', at: 5, enabled: true }, other: { id: 'a2', time: '09:30', at: 6, enabled: false }, back: { id: 'a1', time: '07:00', at: 5, enabled: false } },
+  playlist: { item: { id: 'pl-1', name: 'Gym', keys: ['song a|1', 'song b|2'] }, other: { id: 'pl-2', name: 'Sleep', keys: [] } },
+  routine: { item: { id: 'ro1', name: 'Morning', enabled: true, trigger: { type: 'unlock' }, actions: [{ type: 'toast', text: 'hi' }] }, other: { id: 'ro2', name: 'Night', enabled: true, trigger: { type: 'manual' }, actions: [] }, back: { id: 'ro1', name: 'Morning', enabled: false, trigger: { type: 'unlock' }, actions: [{ type: 'toast', text: 'hi' }] } },
+  source: { item: { id: 's1', title: 'Moon facts', fileName: 'moon.md', text: 'The moon is far away.', added: 1 }, other: { id: 's2', title: 'Tea', fileName: 'tea.md', text: 'Hot.', added: 2 }, secret: ['far away'] },
+  shortcut: { item: { id: 'k1', from: 'adr', to: '5 Secret Street' }, other: { id: 'k2', from: 'omw', to: 'On my way' }, secret: ['5 Secret Street'] },
+  'home-folder': { item: { id: 'f1', name: 'School', appIds: ['notes', 'calculator'] }, other: { id: 'f2', name: 'Fun', appIds: ['chess'] } },
+}
+test('every kind the Trash knows is tested here', () => {
+  # A note folder has its own tests below: it also remembers its notes.
+  assert.deepEqual([...Object.keys(SAMPLES), 'folder'].sort(), [...a.trash.KINDS].sort())
+})
+const fill = async (w: VeynorWindow, kind: string, items: Data[]) => {
+  const place = w.trash.PLACES[kind as 'event']
+  w.trash.putList(place, items)
+  if not place.plain { assert.equal(await w.vault.vaultSaved(place.app), 'saved') }
+}
+const inApp = (w: VeynorWindow, kind: string) => w.trash.listOf(w.trash.PLACES[kind as 'event']) as Data[]
+const inTrash = (w: VeynorWindow) => w.trash.trashStore.get().items
+const move = (w: VeynorWindow, kind: string, id: string, now?: number) => w.trash.moveToTrash(kind as 'event', [id], now)
+
+for kind in Object.keys(SAMPLES) {
+  const { item, other, back = item, secret = [] } = SAMPLES[kind]
+  const id = a.trash.PLACES[kind as 'event'].single ? 'the one' : item.id as string
+  const rest = a.trash.PLACES[kind as 'event'].single ? [] : [other]
+
+  test(`${kind}: delete, lock, unlock, restore gives the same content back`, async () => {
+    await fill(a, kind, [item, ...rest])
+    assert.equal(await move(a, kind, id), 'trashed')
+    assert.deepEqual(inApp(a, kind), rest)
+    await reopen()
+    assert.deepEqual(inApp(a, kind), rest)
+    assert.equal(inTrash(a).length, 1)
+    assert.ok(inTrash(a)[0].name, 'it has a name to know it by')
+    for word in secret {
+      assert.ok(not JSON.stringify(inTrash(a)).includes(word), `${word} is in the Trash list`)
+    }
+    for word in [...secret, String(inTrash(a)[0].name)] {
+      assert.ok(not JSON.stringify([...values]).includes(word), `${word} can be read on disk`)
+    }
+    const r = await a.back.restore(inTrash(a)[0].id)
+    assert.equal(r.ok, true, r.message)
+    await reopen()
+    assert.deepEqual(inApp(a, kind), [back, ...rest], 'in its old place in the list')
+    assert.deepEqual(inTrash(a), [])
+  })
+
+  test(`${kind}: with a full disk nothing is deleted, and nothing stays behind in the Trash`, async () => {
+    await fill(a, kind, [item, ...rest])
+    fullFor(key => key.includes('system.trash.'))
+    assert.equal(await move(a, kind, id), 'kept')
+    assert.deepEqual(inApp(a, kind), [item, ...rest])
+    assert.deepEqual(inTrash(a), [])
+    assert.deepEqual([...values.keys()].filter(k => k.includes('system.trash.')), [])
+    # There is room for the copy, but the app itself cannot be saved.
+    fullFor(key => not key.includes('system.trash.'))
+    assert.equal(await move(a, kind, id), 'kept')
+    assert.deepEqual(inTrash(a), [])
+    fullFor(() => false)
+    await reopen()
+    assert.deepEqual(inApp(a, kind), [item, ...rest])
+    assert.deepEqual(inTrash(a), [])
+  })
+
+  test(`${kind}: whenever the power goes out, it is in the app or in the Trash`, async () => {
+    await fill(a, kind, [item, ...rest])
+    const moments: [string, string][][] = []
+    onEveryWrite(() => { moments.push([...values]) })
+    # Writing the copy takes long here, so a delete that does not wait for it is caught.
+    const encrypt = crypto.subtle.encrypt.bind(crypto.subtle)
+    let first = true
+    crypto.subtle.encrypt = (async (...args: Parameters<typeof encrypt>) => {
+      if first {
+        first = false
+        await settle()
+      }
+      return encrypt(...args)
+    }) as typeof encrypt
+    await move(a, kind, id)
+    crypto.subtle.encrypt = encrypt
+    const deleting = moments.length
+    const entry = inTrash(a)[0].id
+    await a.back.restore(entry)
+    onEveryWrite(() => {})
+    assert.ok(deleting >= 2 and moments.length >= deleting + 2, 'every step was seen')
+    let both = 0
+    for moment in moments {
+      await b.vault.closeVault()
+      events.on = false
+      values.clear()
+      moment.forEach(([k, v]) => values.set(k, v))
+      await start(b)
+      const there = inApp(b, kind).filter(x => b.trash.idIn(b.trash.PLACES[kind as 'event'], x) == id).length
+      assert.ok(there + inTrash(b).length >= 1, 'lost')
+      if there and inTrash(b).length {
+        both += 1
+        # Both are there: restoring sees that it is the same and only tidies up.
+        const r = await b.back.restore(inTrash(b)[0].id)
+        assert.equal(r.ok, true, r.message)
+        assert.equal(inApp(b, kind).length, 1 + rest.length)
+        assert.deepEqual(inTrash(b), [])
+      }
+    }
+    assert.ok(both >= 2, 'the copy came first in both directions')
+  })
+
+  test(`${kind}: restored twice and from two windows it is there once`, async () => {
+    await fill(a, kind, [item, ...rest])
+    await start(b)
+    await move(a, kind, id)
+    await settle()
+    assert.deepEqual(inTrash(b), inTrash(a), 'the other window shows it too')
+    assert.deepEqual(inApp(b, kind), rest)
+    const entry = inTrash(a)[0].id
+    const all = await Promise.all([a.back.restore(entry), a.back.restore(entry), b.back.restore(entry), b.back.restore(entry)])
+    assert.ok(all.every(r => r.ok))
+    await settle()
+    for w in [a, b] {
+      assert.deepEqual(inApp(w, kind), [back, ...rest])
+      assert.deepEqual(inTrash(w), [])
+    }
+  })
+
+  test(`${kind}: Restore in another window while the delete is not finished loses nothing`, async () => {
+    await start(b)
+    await settle()
+    await fill(a, kind, [item, ...rest])
+    await settle()
+    # Everything written after the Trash copy is slow, and the other window restores the moment the copy is there.
+    const encrypt = crypto.subtle.encrypt.bind(crypto.subtle)
+    let pressed: Promise<unknown> | null = null
+    onEveryWrite(() => {
+      const copy = [...values.keys()].find(k => k.includes('system.trash.'))
+      if copy and not pressed { pressed = b.back.restore(copy.split('system.trash.')[1]) }
+    })
+    crypto.subtle.encrypt = (async (...args: Parameters<typeof encrypt>) => {
+      if pressed { await settle() }
+      return encrypt(...args)
+    }) as typeof encrypt
+    await move(a, kind, id)
+    await pressed
+    crypto.subtle.encrypt = encrypt
+    onEveryWrite(() => {})
+    assert.ok(pressed)
+    await settle()
+    await reopen()
+    assert.equal(inApp(a, kind).filter(x => a.trash.idIn(a.trash.PLACES[kind as 'event'], x) == id).length + inTrash(a).length, 1, 'it is in exactly one place')
+  })
+
+  test(`${kind}: a window with an old list does not save over what was restored`, async () => {
+    await fill(a, kind, [item, ...rest])
+    await move(a, kind, id)
+    await start(b)
+    events.on = false   # window b hears nothing: its list stays old
+    const entry = inTrash(a)[0].id
+    assert.equal((await a.back.restore(entry)).ok, true)
+    if not rest.length {
+      return
+    }
+    const place = b.trash.PLACES[kind as 'event']
+    if not place.plain {
+      assert.deepEqual(inApp(b, kind), rest)
+      b.trash.putList(place, [{ ...other, id: 'new' }, ...inApp(b, kind)])
+      assert.equal(await b.vault.vaultSaved(place.app), 'saved')
+      const ids = (await b.trash.storedList(place) as Data[]).map(x => x.id).sort()
+      assert.deepEqual(ids, [item.id, other.id, 'new'].sort())
+      assert.deepEqual(inApp(b, kind).map(x => x.id).sort(), ids, 'and the old window shows it now')
+    }
+  })
+
+  test(`${kind}: another one with the same id stays, and the Trash keeps its copy`, async () => {
+    await fill(a, kind, [item, ...rest])
+    await move(a, kind, id)
+    const changed = { ...item, ...(kind == 'shortcut' ? { to: 'changed' } : { title: 'Changed', name: 'Changed', site: 'changed.test' }) }
+    await fill(a, kind, [changed, ...rest])
+    const r = await a.back.restore(inTrash(a)[0].id)
+    assert.equal(r.ok, false)
+    assert.match(r.message, kind == 'goal' ? /Remove your current goal first/ : /changed since/)
+    assert.deepEqual(inApp(a, kind), [changed, ...rest])
+    assert.equal(inTrash(a).length, 1)
+  })
+
+  test(`${kind}: no room to restore keeps it in the Trash`, async () => {
+    await fill(a, kind, [item, ...rest])
+    await move(a, kind, id)
+    fullFor(key => not key.includes('system.trash.'))
+    const r = await a.back.restore(inTrash(a)[0].id)
+    assert.equal(r.ok, false)
+    assert.match(r.message, /room/)
+    fullFor(() => false)
+    await reopen()
+    assert.deepEqual(inApp(a, kind), rest)
+    assert.equal((await a.back.restore(inTrash(a)[0].id)).ok, true)
+    assert.equal(inApp(a, kind).length, 1 + rest.length)
+  })
+}
+
+test('locked: nothing moves and nothing can be read', async () => {
+  await fill(a, 'login', [LOGIN])
+  await a.vault.closeVault()
+  assert.equal(await move(a, 'login', 'l1'), 'locked')
+  assert.equal((await a.back.restore('x')).ok, false)
+  await start(a)
+  assert.deepEqual(inApp(a, 'login'), [LOGIN])
+  # Locking right after pressing delete waits for both writes.
+  const moved = move(a, 'login', 'l1')
+  await a.vault.closeVault()
+  await moved
+  await start(a)
+  assert.deepEqual([inApp(a, 'login').length, inTrash(a).length], [0, 1])
+})
+
+test('no room: the person is asked, and only a yes deletes for good', async () => {
+  await fill(a, 'login', [LOGIN])
+  fullFor(key => key.includes('system.trash.'))
+  const asked: string[][] = []
+  let answer = false
+  let toasts = 0
+  let said = ''
+  a.trash.setTrashHost({ moved: (_count, kind) => { toasts++; said = kind }, ask: names => { asked.push(names); return Promise.resolve(answer) } })
+  assert.equal(await move(a, 'login', 'l1'), 'kept')
+  assert.deepEqual(inApp(a, 'login'), [LOGIN])
+  answer = true
+  assert.equal(await move(a, 'login', 'l1'), 'deleted')
+  await reopen()
+  assert.deepEqual([inApp(a, 'login'), inTrash(a), toasts], [[], [], 0])
+  assert.deepEqual(asked, [['github.test'], ['github.test']], 'only the name of the site')
+  # The window hears which kind it was: cards and VPN profiles get the longer message.
+  fullFor(() => false)
+  await fill(a, 'card', [SAMPLES.card.item])
+  await move(a, 'card', 'c1')
+  assert.deepEqual([said, toasts], ['card', 1])
+  a.trash.setTrashHost({ moved() {}, ask: () => Promise.resolve(false) })
+})
+
+test('a failed delete takes back only the delete: what was saved meanwhile stays', async () => {
+  const two = { ...LOGIN, id: 'l2', site: 'two.test' }
+  await fill(a, 'login', [LOGIN, two])
+  fullFor(key => key.includes('system.trash.'))
+  const moved = move(a, 'login', 'l1')
+  assert.deepEqual(inApp(a, 'login').map(x => x.id), ['l2'], 'it leaves the screen at once')
+  a.trash.putList(a.trash.PLACES.login, [...inApp(a, 'login'), { ...two, id: 'l3' }])
+  assert.equal(await moved, 'kept')
+  assert.deepEqual(inApp(a, 'login').map(x => x.id), ['l1', 'l2', 'l3'])
+  await reopen()
+  assert.deepEqual(inApp(a, 'login').map(x => x.id), ['l1', 'l2', 'l3'])
+})
+
+test('deleted for good in one window is gone from every window, its saves and its backups', async () => {
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1')
+  await start(b)
+  events.on = false
+  const id = inTrash(b)[0].id
+  await a.back.deleteForGood([id])
+  assert.equal(JSON.stringify(b.vault.exportVaultData(['system.trash.'])).includes('hunter22-real'), false, 'a backup made right now')
+  # A late save of the old copy must not write it again.
+  b.vault.secureStorageFor(`system.trash.${id}`).set('entry', { ...b.trash.readEntry(id)!, marked: 1 })
+  await b.vault.vaultSaved(`system.trash.${id}`)
+  assert.equal([...values.keys()].some(k => k.includes('system.trash.')), false)
+  assert.equal(b.trash.readEntry(id), null)
+})
+
+test('a past alert of a restored event stays quiet, a coming one still rings', async () => {
+  const past = { ...EVENT, startDate: '2026-03-10', endDate: '2026-03-10' }
+  const C = await a.load('kernel/calendar.vey') as typeof CalendarModule
+  await fill(a, 'event', [past, { ...EVENT, id: 'e2' }])
+  await a.trash.moveToTrash('event', ['e1', 'e2'])
+  const due = new Date(2026, 2, 10, 14, 50).getTime()
+  for item in [...inTrash(a)] { assert.equal((await a.back.restore(item.id, due + DAY)).ok, true) }
+  assert.deepEqual(C.checkCalendar(due + DAY), [])
+  assert.deepEqual(C.waitingAlerts(due + DAY).map(w => w.event.id), ['e2'])
+})
+
+# ── The delete buttons themselves: one test for each, through the function the button calls ──
+type Load = Record<string, any>
+const DELETES: [string, string, string, (m: Load, id: string) => unknown][] = [
+  ['Calendar, Delete event', 'event', 'kernel/calendar.vey', (m, id) => m.calendar.remove(id)],
+  ['Journal, Delete', 'entry', 'kernel/journal.vey', (m, id) => m.removeEntry(m.journalStore.get().entries.find((e: Data) => e.id == id))],
+  ['Fitness, Delete', 'workout', 'kernel/fitness.vey', (m, id) => m.fitness.remove(id)],
+  ['Tasks, Delete and Remove', 'task', 'kernel/tasks.vey', (m, id) => m.removeTask(id)],
+  ['Reminders, the x', 'reminder', 'kernel/reminders.vey', (m, id) => m.reminders.remove(id)],
+  ['Wallet, card', 'card', 'kernel/wallet.vey', (m, id) => m.deleteCard(id)],
+  ['Wallet, transaction', 'transaction', 'kernel/wallet.vey', (m, id) => m.deleteTransaction(id)],
+  ['Wallet, budget', 'budget', 'kernel/wallet.vey', (m, id) => m.deleteBudget(id)],
+  ['Wallet, savings goal', 'goal', 'kernel/wallet.vey', m => m.deleteGoal()],
+  ['Passwords, Delete login', 'login', 'kernel/logins.vey', (m, id) => m.removeLogin(id)],
+  ['VPN, Delete profile', 'profile', 'kernel/vpn.vey', (m, id) => m.removeProfile(id)],
+  ['Clock, Delete alarm', 'alarm', 'kernel/clock.vey', (m, id) => m.clock.deleteAlarm(id)],
+  ['Music, Delete playlist', 'playlist', 'kernel/music.vey', (m, id) => m.libraryControls.deletePlaylist(id)],
+  ['Routines, Delete', 'routine', 'kernel/automation.vey', (m, id) => m.routines.remove(id)],
+  ['Second Brain, Delete', 'source', 'kernel/secondBrain.vey', (m, id) => m.removeSource(id)],
+  ['Settings, Delete shortcut', 'shortcut', 'kernel/keyboardMemory.vey', (m, id) => m.removeShortcut(id)],
+  ['Settings, Delete home folder', 'home-folder', 'kernel/system.vey', (m, id) => m.commands.deleteFolder(id)],
+]
+test('every kind has a delete button that is tested', () => {
+  assert.deepEqual([...new Set(DELETES.map(d => d[1])), 'folder'].sort(), [...a.trash.KINDS].sort())
+})
+for [button, kind, path, press] in DELETES {
+  test(`${button}: goes to the Trash`, async () => {
+    const m = await a.load(path) as Load
+    const sys = await a.load('kernel/system.vey') as Load
+    sys.commands.unlock()
+    const { item, other } = SAMPLES[kind]
+    const single = a.trash.PLACES[kind as 'event'].single
+    await fill(a, kind, single ? [item] : [item, other])
+    assert.equal(await press(m, item.id as string) ?? 'trashed', 'trashed')
+    assert.deepEqual(inApp(a, kind), single ? [] : [other])
+    assert.deepEqual(inTrash(a).map(i => i.kind), [kind])
+    assert.deepEqual(a.trash.readEntry(inTrash(a)[0].id)!.item, item)
+  })
+}
+test('Clear completed and Second Brain Delete all move everything they take', async () => {
+  const R = await a.load('kernel/reminders.vey') as Load
+  const B = await a.load('kernel/secondBrain.vey') as Load
+  const done = { ...SAMPLES.reminder.other }
+  await fill(a, 'reminder', [SAMPLES.reminder.item, done, { ...done, id: 'r3' }])
+  assert.equal(await R.reminders.clearDone(), 'trashed')
+  assert.deepEqual(inApp(a, 'reminder').map(r => r.id), ['r1'])
+  await fill(a, 'source', [SAMPLES.source.item, SAMPLES.source.other])
+  assert.equal(await B.clearBrain(), 'trashed')
+  assert.deepEqual(inApp(a, 'source'), [])
+  assert.equal(inTrash(a).length, 4)
+  await reopen()
+  assert.equal(inTrash(a).length, 4)
+})
+test('the journal keeps what was typed last, and a deleted example shortcut stays deleted', async () => {
+  const J = await a.load('kernel/journal.vey') as Load
+  const K = await a.load('kernel/keyboardMemory.vey') as Load
+  await fill(a, 'entry', [SAMPLES.entry.item])
+  await J.removeEntry({ ...SAMPLES.entry.item, body: 'typed just now' })
+  assert.equal(a.trash.readEntry(inTrash(a)[0].id)!.item.body, 'typed just now')
+  const examples = K.keyboardMemory.get().shortcuts.length
+  const first = K.keyboardMemory.get().shortcuts[0]
+  assert.equal(await K.removeShortcut(first.id), 'trashed')
+  await reopen()
+  assert.equal(K.keyboardMemory.get().shortcuts.length, examples - 1)
+  const entry = a.trash.entries().find(e => e.kind == 'shortcut')!
+  assert.equal((await a.back.restore(entry.id)).ok, true)
+  assert.equal(K.keyboardMemory.get().shortcuts.length, examples)
+})
+test('nothing rings or runs after a restore', async () => {
+  const now = new Date(2026, 9, 9, 12).getTime()
+  const yesterday = now - DAY
+  const R = await a.load('kernel/reminders.vey') as Load
+  const base = SAMPLES.reminder.item
+  await fill(a, 'reminder', [{ ...base, id: 'once', at: yesterday }, { ...base, id: 'daily', at: yesterday, repeat: 'daily' }, { ...base, id: 'later', at: now + DAY }])
+  await a.trash.moveToTrash('reminder', ['once', 'daily', 'later'])
+  for item in [...inTrash(a)] { assert.equal((await a.back.restore(item.id, now)).ok, true) }
+  assert.deepEqual(R.checkReminders(now), [], 'past reminders are quiet')
+  const by = (id: string) => inApp(a, 'reminder').find(r => r.id == id)! as any
+  assert.equal(R.bucketOf(by('once'), now), 'overdue')
+  assert.equal(by('daily').at > now and by('daily').at <= now + DAY, true, 'the repeating one waits for its next time')
+  assert.deepEqual([by('later').at, by('later').notified], [now + DAY, null])
+  const C = await a.load('kernel/clock.vey') as Load
+  await fill(a, 'alarm', [SAMPLES.alarm.item])
+  await C.clock.deleteAlarm('a1')
+  await a.back.restore(a.trash.entries().find(e => e.kind == 'alarm')!.id)
+  C.checkClock(now)
+  assert.deepEqual(C.clockState.get().alerts, [])
+  assert.equal(C.clockState.get().alarms[0].enabled, false)
+})
+test('an open Clock, Music or home screen with an old list keeps what was restored, and rings once', async () => {
+  const A = await a.load('kernel/clock.vey') as Load
+  const M = await a.load('kernel/music.vey') as Load
+  const S = await a.load('kernel/system.vey') as Load
+  await start(b)
+  const B = await b.load('kernel/clock.vey') as Load
+  const BM = await b.load('kernel/music.vey') as Load
+  const BS = await b.load('kernel/system.vey') as Load
+  await fill(a, 'alarm', [SAMPLES.alarm.item])
+  await fill(a, 'playlist', [SAMPLES.playlist.item])
+  await fill(a, 'home-folder', [SAMPLES['home-folder'].item])
+  await A.clock.deleteAlarm('a1')
+  await M.libraryControls.deletePlaylist('pl-1')
+  await S.commands.deleteFolder('f1')
+  await settle()
+  assert.deepEqual([B.clockState.get().alarms.length, BM.library.get().playlists.length, BS.system.get().folders.length], [0, 0, 0])
+  events.on = false
+  for item in [...inTrash(a)] { assert.equal((await a.back.restore(item.id)).ok, true) }
+  B.clock.addAlarm('08:15')
+  BM.libraryControls.createPlaylist('New')
+  BS.commands.createFolder('New')
+  assert.deepEqual(inApp(a, 'alarm').map(x => x.time), ['07:00', '08:15'])
+  assert.deepEqual(inApp(a, 'playlist').map(x => x.name), ['Gym', 'New'])
+  assert.deepEqual(inApp(a, 'home-folder').map(x => x.name), ['School', 'New'])
+  events.on = true
+  B.clock.toggleAlarm('a1')
+  await settle()
+  events.on = false   # both windows know the alarm; only one of them may ring it
+  const due = B.clockState.get().alarms.find((x: Data) => x.id == 'a1').at
+  B.checkClock(due)
+  A.checkClock(due)
+  assert.equal(A.clockState.get().alerts.filter((x: string) => x.includes('07:00')).length, 1)
+})
+test('limits and doubles: it says why and stays in the Trash', async () => {
+  const refuse = async (kind: string, full: Data[], why: RegExp) => {
+    await fill(a, kind, [SAMPLES[kind].item])
+    await move(a, kind, SAMPLES[kind].item.id as string)
+    await fill(a, kind, full)
+    const id = a.trash.entries().find(e => e.kind == kind)!.id
+    const r = await a.back.restore(id)
+    assert.equal(r.ok, false)
+    assert.match(r.message, why)
+    assert.ok(a.trash.readEntry(id))
+    assert.equal(inApp(a, kind).length, full.length)
+  }
+  const many = (kind: string, n: number) => Array.from({ length: n }, (_, i) => ({ ...SAMPLES[kind].other, id: `n${i}` }))
+  await refuse('profile', many('profile', 10), /10 profiles/)
+  await refuse('playlist', many('playlist', 50), /50 playlists/)
+  await refuse('shortcut', [{ id: 'other', from: 'ADR', to: 'else' }], /another shortcut/)
+})
+test('a restored home folder leaves apps that moved to another folder where they are', async () => {
+  await fill(a, 'home-folder', [SAMPLES['home-folder'].item])
+  await move(a, 'home-folder', 'f1')
+  await fill(a, 'home-folder', [{ id: 'f3', name: 'Work', appIds: ['notes'] }])
+  assert.equal((await a.back.restore(inTrash(a)[0].id)).ok, true)
+  assert.deepEqual(inApp(a, 'home-folder').map(f => [f.name, f.appIds]), [['School', ['calculator']], ['Work', ['notes']]])
+})
+test('clearing an app wipes its Trash too, and only its own; Optimize leaves the Trash alone', async () => {
+  const O = await a.load('kernel/optimize.vey') as Load
+  for kind in ['login', 'task'] {
+    await fill(a, kind, [SAMPLES[kind].item])
+    await move(a, kind, SAMPLES[kind].item.id as string)
+  }
+  O.optimizeNow()
+  await settle()
+  assert.equal(inTrash(a).length, 2)
+  O.clearAppData('passwords')
+  await settle()
+  assert.deepEqual(inTrash(a).map(i => i.kind), ['task'])
+  await reopen()
+  assert.deepEqual(inTrash(a).map(i => i.kind), ['task'])
+})
+test('the Trash app is found by name, and what is in it is not a search result', async () => {
+  const S = await a.load('kernel/searchCatalog.vey') as Load
+  const F = await a.load('kernel/search.vey') as Load
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1')
+  await fill(a, 'task', [SAMPLES.task.item])
+  await move(a, 'task', 't1')
+  const catalog = S.buildSearchCatalog({ unlocked: true, apps: [{ id: 'trash', name: 'Trash', icon: '' }, { id: 'todo', name: 'Planner', icon: '' }], tasks: a.vault.secureStorageFor('todo').get('items', []) })
+  assert.equal(F.searchDocuments(catalog, 'trash')[0].appId, 'trash')
+  assert.deepEqual(F.searchDocuments(catalog, 'homework'), [])
+  assert.deepEqual(F.searchDocuments(catalog, 'github'), [])
+})
+
+# ── Notes: the bin that was there already, and folders ──
+const page = (id: string, more: Data = {}) => ({ id, parentId: null, order: 0, title: id, blocks: [{ id: `${id}-1`, type: 'text', text: 'private words' }], updated: 1, rev: 1, ...more })
+const notesOf = async (w: VeynorWindow) => ({
+  store: (await w.load('kernel/pagesStore.vey') as Load).pagesStore,
+  bin: await w.load('kernel/trashNotes.vey') as Load,
+  purge: await w.load('kernel/trashPurge.vey') as Load,
+  pages: await w.load('kernel/pages.vey') as Load,
+})
+const saveNotes = async (w: VeynorWindow, pages: Data[], folders: Data[] = []) => {
+  const { store } = await notesOf(w)
+  store.set({ pages, folders })
+  assert.equal(await w.vault.vaultSaved('notes'), 'saved')
+}
+test('notes: the bin shows up by title only, goes back with its pages, and Delete now takes just that one', async () => {
+  const N = await notesOf(a)
+  await saveNotes(a, [page('Plan'), page('Inside', { parentId: 'Plan' }), page('Table', { database: { columns: [], filters: [], sort: null } }), page('x', { title: '' }), page('Kept')])
+  for id in ['Plan', 'Table', 'x'] { N.store.set((s: any) => ({ pages: N.pages.deletePage(s.pages, id, Date.now() - (id == 'x' ? 5 : 0)) })) }
+  const rows = N.bin.binnedNotes(N.store.get().pages)
+  assert.deepEqual(rows.map((r: any) => [r.name, r.what, r.inside, r.days]).sort(), [['', 'note', 0, 30], ['Plan', 'note', 1, 30], ['Table', 'table', 0, 30]])
+  assert.ok(not JSON.stringify(rows).includes('private words'))
+  assert.deepEqual(inTrash(a), [], 'nothing is copied')
+  assert.equal((await N.bin.restoreNote('Plan')).ok, true)
+  assert.equal((await N.bin.restoreNote('Plan')).ok, true, 'a second press changes nothing')
+  await a.back.deleteForGood([], [{ id: 'Table', deleted: N.store.get().pages.find((p: any) => p.id == 'Table').deleted }, { id: 'x', deleted: 1 }])
+  await reopen()
+  assert.deepEqual(N.store.get().pages.map((p: any) => [p.id, Boolean(p.deleted)]), [['Plan', false], ['Inside', false], ['x', true], ['Kept', false]], 'x was deleted at another time than the question said')
+  N.store.set((s: any) => ({ pages: N.pages.deletePage(s.pages, 'Kept') }))
+  await a.vault.vaultSaved('notes')
+  fullFor(() => true)
+  const r = await N.bin.restoreNote('Kept')
+  assert.deepEqual([r.ok, /room/.test(r.message)], [false, true])
+  assert.ok(N.store.get().pages.find((p: any) => p.id == 'Kept').deleted, 'the screen says what the disk says')
+})
+test('note folders: delete keeps the notes, restore refiles only those still in no folder', async () => {
+  const N = await notesOf(a)
+  const folder = (id: string, more: Data = {}) => ({ id, name: id, order: 0, updated: 1, rev: 1, ...more })
+  await saveNotes(a, [page('one', { folderId: 'School' }), page('two', { folderId: 'School' }), page('three', { folderId: 'School' }), page('free')], [folder('School'), folder('Home')])
+  fullFor(key => key.includes('system.trash.'))
+  assert.equal(await N.bin.removeFolder('School'), 'kept')
+  assert.equal(N.store.get().pages.filter((p: any) => p.folderId == 'School').length, 3)
+  assert.ok(N.store.get().folders.some((f: any) => f.id == 'School' and not f.deleted))
+  fullFor(() => false)
+  assert.equal(await N.bin.removeFolder('School'), 'trashed')
+  assert.equal(N.store.get().pages.length, 4)
+  assert.ok(N.store.get().pages.every((p: any) => not p.folderId))
+  assert.deepEqual(inTrash(a).map(i => [i.kind, i.name]), [['folder', 'School']])
+  N.store.set((s: any) => ({ pages: s.pages.filter((p: any) => p.id != 'three').map((p: any) => p.id == 'two' ? { ...p, folderId: 'Home' } : p) }))
+  await reopen()
+  const id = inTrash(a)[0].id
+  const all = await Promise.all([a.back.restore(id), a.back.restore(id)])
+  assert.ok(all.every(r => r.ok))
+  await reopen()
+  assert.deepEqual(N.store.get().pages.map((p: any) => [p.id, p.folderId]), [['one', 'School'], ['two', 'Home'], ['free', undefined]])
+  assert.deepEqual(N.store.get().folders.map((f: any) => [f.name, f.deleted]), [['School', undefined], ['Home', undefined]])
+  assert.deepEqual(inTrash(a), [])
+})
+
+# ── 30 days ──
+const HOUR = 3_600_000
+const START = new Date(2027, 0, 1, 9).getTime()
+/** Lets the hourly check run from one moment to another, as an open computer would. */
+const run = async (from: number, to: number, step = 12 * HOUR) => {
+  const { checkTrash } = (await notesOf(a)).purge
+  for (let t = from; t <= to; t += step) { await checkTrash(t) }
+}
+const names = () => inTrash(a).map(i => i.name)
+test('days left: rounded up, never more than 30, never less than 0', () => {
+  assert.deepEqual([0, 1, HOUR, DAY, 29 * DAY, 29.5 * DAY, 30 * DAY, 99 * DAY, -5 * DAY].map(age => a.trash.daysLeft(START, START + age)), [30, 30, 30, 29, 1, 1, 0, 0, 30])
+})
+test('after 30 days a thing is marked, and removed a day later; a younger one stays', async () => {
+  await fill(a, 'login', [LOGIN, { ...LOGIN, id: 'l2', site: 'young.test' }])
+  await move(a, 'login', 'l1', START)
+  await move(a, 'login', 'l2', START + 5 * DAY)
+  await run(START, START + 30 * DAY - 1)
+  assert.equal(names().length, 2)
+  assert.ok(a.trash.entries().every(e => e.marked == undefined))
+  await run(START + 30 * DAY, START + 30 * DAY)
+  assert.deepEqual(a.trash.entries().filter(e => e.marked).map(e => e.name), ['github.test'])
+  await run(START + 30 * DAY + 12 * HOUR, START + 31 * DAY - 1)
+  assert.equal(names().length, 2, 'not before a full day has passed')
+  await reopen()
+  await run(START + 31 * DAY, START + 31 * DAY)
+  assert.deepEqual(names(), ['young.test'])
+  await reopen()
+  assert.deepEqual(names(), ['young.test'])
+  assert.ok(not JSON.stringify([...values]).includes('github'))
+})
+test('a clock that jumps forward, or back, removes nothing for a week', async () => {
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1', START)
+  const N = await notesOf(a)
+  await saveNotes(a, [page('Old', { deleted: START })])
+  await run(START, START + DAY)
+  # The clock is 40 days ahead for a while, and then right again.
+  await run(START + 41 * DAY, START + 47 * DAY)
+  await run(START + 2 * DAY, START + 20 * DAY)
+  assert.equal(names().length, 1)
+  assert.equal(N.store.get().pages.length, 1)
+  # The computer was off for a month: a week first, then the two steps.
+  await run(START + 60 * DAY, START + 67 * DAY - 1)
+  assert.equal(names().length, 1)
+  assert.ok(a.trash.entries().every(e => e.marked == undefined))
+  await run(START + 67 * DAY, START + 67 * DAY)
+  assert.equal(names().length, 1)
+  await run(START + 67.5 * DAY, START + 68 * DAY)
+  assert.deepEqual(names(), [])
+  assert.deepEqual(N.store.get().pages, [])
+})
+test('marks start again when the clock jumped after marking', async () => {
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1', START)
+  await run(START, START + 30 * DAY)
+  assert.ok(a.trash.entries()[0].marked)
+  await run(START + 41 * DAY, START + 47 * DAY)
+  assert.equal(names().length, 1)
+  assert.equal(a.trash.entries()[0].marked, undefined)
+})
+# A login and a note, deleted at the same moment: both have to follow the same rules.
+const both = async (deleted: number) => {
+  const N = await notesOf(a)
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1', deleted)
+  await saveNotes(a, [page('Old', { deleted })])
+  return {
+    left: () => [names().length, N.store.get().pages.length],
+    marked: () => [a.trash.entries().filter(e => e.marked).length, Object.keys(N.bin.readMarks().marked).length],
+  }
+}
+test('a computer used only on Saturday and Sunday still gets rid of what is old', async () => {
+  # START is a Friday. The weekends are the days after it: 10 in the morning until 4 in the afternoon.
+  const saturday = START + DAY + HOUR
+  const weekend = async (n: number) => {
+    for day in [0, 1] { await run(saturday + (7 * n + day) * DAY, saturday + (7 * n + day) * DAY + 6 * HOUR, HOUR) }
+  }
+  const T = await both(saturday)
+  for n in [0, 1, 2, 3, 4] { await weekend(n) }
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]], '29 days old')
+  await run(saturday + 35 * DAY, saturday + 35 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [1, 1]], 'marked on Saturday')
+  await reopen()
+  await run(saturday + 36 * DAY, saturday + 36 * DAY)
+  assert.deepEqual(T.left(), [0, 0], 'gone on Sunday')
+})
+test('weekends only, after six weeks away: a week of waiting, then marked, then removed', async () => {
+  const saturday = START + DAY + HOUR
+  const T = await both(saturday)
+  await run(saturday, saturday)
+  await run(saturday + 42 * DAY, saturday + 42 * DAY)
+  await run(saturday + 43 * DAY, saturday + 43 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]], 'the first weekend back removes and marks nothing')
+  await run(saturday + 49 * DAY, saturday + 49 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [1, 1]])
+  await run(saturday + 50 * DAY, saturday + 50 * DAY)
+  assert.deepEqual(T.left(), [0, 0])
+})
+test('marked on Sunday and used again next Saturday: the mark still counts', async () => {
+  const T = await both(START)
+  await run(START, START + 28 * DAY)
+  await run(START + 30 * DAY, START + 30 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [1, 1]])
+  await run(START + 36 * DAY, START + 36 * DAY)
+  assert.deepEqual(T.left(), [0, 0])
+})
+test('a clock that is 9 days ahead never removes what is younger than 21 days', async () => {
+  const T = await both(START)
+  await run(START, START + 19 * DAY)
+  # Real time goes from day 19 to just before day 21, while the clock says 28 to just before 30.
+  for (let real = 19 * DAY + HOUR; real < 21 * DAY; real += HOUR) { await run(START + real + 9 * DAY, START + real + 9 * DAY) }
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]])
+  await run(START + 30 * DAY, START + 30 * DAY)
+  await run(START + 31 * DAY - 1, START + 31 * DAY - 1)
+  assert.deepEqual(T.left(), [1, 1], 'marked at 21 real days, and never gone before 22')
+})
+test('a clock that is 9 days ahead removes nothing when it is right again before the second check', async () => {
+  const T = await both(START)
+  await run(START, START + 25 * DAY)
+  await run(START + 34 * DAY, START + 34 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [1, 1]])
+  await run(START + 25.5 * DAY, START + 25.5 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]], 'the marks are gone')
+  await run(START + 26 * DAY, START + 32.4 * DAY)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]], 'and nothing is marked for a week')
+})
+for [name, jump] in [['31 days', 31 * DAY], ['a year', 365 * DAY]] as [string, number][] {
+  test(`a jump of ${name} removes nothing for 7 days`, async () => {
+    const T = await both(START)
+    await run(START, START + DAY)
+    const back = START + DAY + jump
+    await run(back, back + 7 * DAY - 1, 6 * HOUR)
+    assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]])
+    await run(back + 7 * DAY, back + 7 * DAY)
+    assert.deepEqual([T.left(), T.marked()], [[1, 1], [1, 1]])
+    await run(back + 8 * DAY, back + 8 * DAY)
+    assert.deepEqual(T.left(), [0, 0])
+  })
+}
+test('a gap of 10 days is normal, a longer one is not', async () => {
+  const T = await both(START)
+  await run(START, START + 25 * DAY)
+  await run(START + 35 * DAY, START + 35 * DAY)
+  assert.deepEqual(T.marked(), [1, 1])
+  await run(START + 45 * DAY + 1, START + 45 * DAY + 1)
+  assert.deepEqual([T.left(), T.marked()], [[1, 1], [0, 0]])
+})
+test('the words never promise less or more than is true', () => {
+  const src = new URL('../src/', import.meta.url)
+  const read = (f: string) => readFileSync(new URL(f, src), 'utf8')
+  const all = ['apps/Trash.vey', 'apps/PagesScreen.vey', 'apps/SecondBrainLibrary.vey', 'apps/Passwords.vey', 'shell/TrashHost.vey'].map(read)
+  for text in all {
+    for line in text.split('\n').filter(l => /(30|\{KEEP_DAYS\}) days/.test(l)) { assert.match(line, /at least (30|\{KEEP_DAYS\}) days/) }
+    assert.doesNotMatch(text, /up to 30|permanently erased|all copies/)
+  }
+  assert.match(all[3], /The password stays there, encrypted, for at least 30 days\. To remove it now, open Trash and press Delete now\./)
+  assert.match(all[4], /kept, encrypted, for at least 30 days\. Delete now in Trash removes it sooner\./)
+  for f in ['apps/SettingsPanel.vey', 'apps/Shop.vey', 'apps/ShopAppRunner.vey'] { assert.match(read(f), /Older backup files may still hold it\./, f) }
+})
+test('notes that were in the bin before the update get a fresh 30 days, and one deleted again starts over', async () => {
+  const N = await notesOf(a)
+  await saveNotes(a, [page('Ancient', { deleted: START - 400 * DAY }), page('Below', { parentId: 'Ancient', deleted: START - 400 * DAY }), page('Again', { deleted: START - 50 * DAY }), page('Live')])
+  assert.deepEqual(N.bin.binnedNotes(N.store.get().pages, START).map((r: any) => r.days), [30, 30], 'also before the first check')
+  await run(START, START + 20 * DAY)
+  assert.deepEqual(N.bin.binnedNotes(N.store.get().pages, START + 20 * DAY).map((r: any) => r.days), [10, 10])
+  await N.bin.restoreNote('Again')
+  N.store.set((s: any) => ({ pages: N.pages.deletePage(s.pages, 'Again', START + 20 * DAY) }))
+  await run(START + 20.5 * DAY, START + 30.5 * DAY)
+  assert.equal(N.store.get().pages.length, 4)
+  await reopen()
+  await run(START + 31 * DAY, START + 31 * DAY)
+  await reopen()
+  assert.deepEqual(N.store.get().pages.map((p: any) => p.id), ['Again', 'Live'])
+  await run(START + 31.5 * DAY, START + 51 * DAY)
+  assert.deepEqual(N.store.get().pages.map((p: any) => p.id), ['Live'])
+})
+test('two windows check at the same time: it counts once', async () => {
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1', START)
+  await run(START, START + 30 * DAY)
+  await start(b)
+  const B = (await notesOf(b)).purge
+  await Promise.all([run(START + 31 * DAY, START + 31 * DAY), B.checkTrash(START + 31 * DAY)])
+  await settle()
+  assert.deepEqual([inTrash(a), inTrash(b)], [[], []])
+})
+test('a backup carries the Trash to a clean computer, without this one\'s clock', async () => {
+  const K = await a.load('kernel/backup.vey') as Load
+  const H = await a.load('kernel/homeCloud.vey') as Load
+  const N = await notesOf(a)
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1', START)
+  await fill(a, 'alarm', [SAMPLES.alarm.item])
+  await move(a, 'alarm', 'a1', START)
+  await saveNotes(a, [page('Binned', { deleted: START })])
+  await run(START, START + 30 * DAY)
+  assert.ok(a.trash.entries().every(e => e.marked))
+  assert.equal(JSON.stringify(H.buildSnapshot('me', true)).includes('system.trash'), false, 'device sync leaves the Trash here')
+  const file = await K.makeBackupFile('Old laptop', 'three small red boats')
+  assert.ok(not file.includes('hunter22'))
+  await a.vault.closeVault()
+  values.clear()
+  await a.vault.createVault('1234')
+  await start(a)
+  await fill(a, 'task', [SAMPLES.task.item])
+  await move(a, 'task', 't1')
+  assert.deepEqual(await K.restoreBackup(await K.readBackupFile(file, 'three small red boats')), { ok: true })
+  assert.deepEqual(names().sort(), ['7:00 AM', 'Homework', 'github.test'].sort(), 'and what was in the Trash here stays')
+  await reopen()
+  assert.equal(names().length, 3)
+  assert.ok(a.trash.entries().every(e => e.marked == undefined), 'an old mark does not count here')
+  assert.equal(a.vault.trashNames().includes('system.trash.check'), false)
+  await run(START + 31 * DAY, START + 31 * DAY)
+  assert.equal(names().length, 3, 'nothing goes at the first look')
+  const id = a.trash.entries().find(e => e.kind == 'login')!.id
+  assert.equal((await a.back.restore(id)).ok, true)
+  assert.deepEqual(inApp(a, 'login'), [LOGIN])
+  assert.equal(N.store.get().pages.length, 1)
+})
+test('Empty Trash takes only what was in it when it asked', async () => {
+  await fill(a, 'login', [LOGIN, { ...LOGIN, id: 'l2', site: 'later.test' }])
+  await move(a, 'login', 'l1')
+  const asked = inTrash(a).map(i => i.id)
+  await move(a, 'login', 'l2')
+  await a.back.deleteForGood(asked)
+  assert.deepEqual(names(), ['later.test'])
+})
+
+# ── Found by the reviews ──
+test('a note deleted for good also leaves the old copy from before the upgrade; the other old notes stay', async () => {
+  const N = await notesOf(a)
+  const K = await a.load('kernel/backup.vey') as Load
+  const old = (id: string) => ({ id, title: id, body: `text of ${id}`, updated: 5 })
+  const disk = a.vault.secureStorageFor('notes')
+  disk.remove('pages')
+  disk.set('notes', ['One', 'Two', 'Three', 'Four'].map(old))
+  await reopen()
+  assert.deepEqual(N.store.get().pages.map((p: any) => p.id), ['One', 'Two', 'Three', 'Four'], 'the upgrade made pages of them')
+  # Inside One: a page that goes with it.
+  N.store.set((s: any) => ({ pages: s.pages.map((p: any) => p.id == 'Two' ? { ...p, parentId: 'One' } : p) }))
+  N.store.set((s: any) => ({ pages: N.pages.deletePage(N.pages.deletePage(s.pages, 'One', START), 'Three', START) }))
+  await a.vault.vaultSaved('notes')
+  const legacy = async () => (await a.vault.readStored('notes') as any).notes.map((n: Data) => n.id)
+  assert.deepEqual(await legacy(), ['One', 'Two', 'Three', 'Four'], 'the bin alone changes nothing there')
+  fullFor(() => true)
+  assert.equal(await a.back.deleteForGood([], [{ id: 'One', deleted: START }]), false, 'a full disk is reported')
+  fullFor(() => false)
+  assert.deepEqual(await legacy(), ['One', 'Two', 'Three', 'Four'], 'the copy stays until the pages are really saved')
+  assert.equal(await a.back.deleteForGood([], [{ id: 'One', deleted: START }]), true)
+  assert.deepEqual(await legacy(), ['Three', 'Four'])
+  await run(START, START + 31 * DAY)
+  assert.deepEqual(await legacy(), ['Four'], 'after 30 days too')
+  await reopen()
+  assert.deepEqual(N.store.get().pages.map((p: any) => p.id), ['Four'])
+  const backup = JSON.stringify(K.collectBackup('me'))
+  for id in ['One', 'Two', 'Three'] { assert.ok(not backup.includes(`text of ${id}`), id) }
+  assert.ok(backup.includes('text of Four'))
+})
+test('Optimize never takes a storage name that the code uses for leftovers', async () => {
+  const S = await a.load('kernel/system.vey') as Load
+  const R = await a.load('apps/registry.vey') as Load
+  const O = await a.load('kernel/optimize.vey') as Load
+  S.registerApps(R.APPS)
+  const src = new URL('../src/', import.meta.url)
+  const code = readdirSync(src, { recursive: true }).map(String).filter(f => f.endsWith('.vey')).map(f => readFileSync(new URL(f, src), 'utf8')).join('\n')
+  const consts = new Map([...code.matchAll(/const (\w+) = '([^']+)'/g)].map(m => [m[1], m[2]]))
+  # A name in quotes, or a constant that holds one. These few are not names of their own.
+  const computed = ['appId', 'place.app', 'TRASH + id', 'TRASH + entry.id', 'NOTE_MARKS', 'TRASH_CHECK']
+  const names = new Set<string>()
+  for m in code.matchAll(/(?:secureStorageFor|storageFor)\(([^()]*)\)/g) {
+    const arg = m[1].trim()
+    if arg.startsWith("'") { names.add(arg.slice(1, -1)) } elif consts.has(arg) { names.add(consts.get(arg)!) } else {
+      assert.ok(computed.includes(arg.split(':')[0].trim()), `new storage name ${arg}: say here which app it belongs to`)
+    }
+  }
+  assert.ok(names.size > 40 and names.has('music.library') and names.has('dev-run'))
+  for name in names { values.set(`veynor:${name}:probe`, '"keep me"') }
+  values.set('veynor:long-gone:probe', '"x"')
+  O.optimizeNow()
+  assert.deepEqual([...names].filter(name => not values.has(`veynor:${name}:probe`)), [])
+  assert.equal(values.has('veynor:long-gone:probe'), false, 'real leftovers still go')
+  assert.deepEqual(O.storageReport().apps.map((x: any) => x.name).filter((n: string) => n.includes('removed app') and not n.startsWith('dev-run')), [])
+})
+test('Storage calls it Music, and Clear takes the playlists, the favorites and their Trash', async () => {
+  const O = await a.load('kernel/optimize.vey') as Load
+  const M = await a.load('kernel/music.vey') as Load
+  const S = await a.load('kernel/system.vey') as Load
+  const R = await a.load('apps/registry.vey') as Load
+  S.registerApps(R.APPS)
+  await fill(a, 'playlist', [SAMPLES.playlist.item, SAMPLES.playlist.other])
+  M.libraryControls.toggleFavorite('song a|1')
+  await M.libraryControls.deletePlaylist('pl-1')
+  await fill(a, 'task', [SAMPLES.task.item])
+  await move(a, 'task', 't1')
+  assert.deepEqual(O.storageReport().apps.filter((x: any) => x.appId.startsWith('music')).map((x: any) => [x.appId, x.name]), [['music', 'Music']])
+  O.optimizeNow()
+  assert.deepEqual([M.library.get().playlists.length, M.library.get().favorites.length, inTrash(a).length], [1, 1, 2])
+  O.clearAppData('music')
+  await settle()
+  assert.deepEqual([M.library.get().playlists, M.library.get().favorites, inTrash(a).map(i => i.kind)], [[], [], ['task']])
+})
+test('what comes back switched off says so', async () => {
+  for [kind, words] in [['alarm', /is off/], ['routine', /is off/], ['profile', /Automatic connect is off/], ['task', /^Restored to Tasks$/]] as [string, RegExp][] {
+    await fill(a, kind, [SAMPLES[kind].item])
+    await move(a, kind, SAMPLES[kind].item.id as string)
+    assert.match((await a.back.restore(a.trash.entries().find(e => e.kind == kind)!.id)).message, words)
+  }
+})
+test('Clear during the hourly check does not bring a login back', async () => {
+  const O = await a.load('kernel/optimize.vey') as Load
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1', START)
+  await fill(a, 'task', [SAMPLES.task.item])
+  await move(a, 'task', 't1', START)
+  await run(START, START + 29.5 * DAY)
+  let cleared = false
+  onEveryWrite(() => {
+    if not cleared and [...values.keys()].some(k => k.includes('system.trash.')) {
+      cleared = true
+      O.clearAppData('passwords')
+    }
+  })
+  await run(START + 30 * DAY, START + 30 * DAY)
+  onEveryWrite(() => {})
+  await settle()
+  await reopen()
+  assert.ok(cleared)
+  assert.deepEqual(inTrash(a).map(i => i.kind), ['task'])
+})
+
+for withLocks in [true, false] {
+  test(`quick deletes and a restore in one app do not wait for each other, ${withLocks ? 'with' : 'without'} browser locks`, async () => {
+    const locks = navigator.locks
+    if not withLocks { Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined }) }
+    try {
+      const card = (id: string) => ({ ...SAMPLES.card.item, id, label: id })
+      await fill(a, 'card', ['c1', 'c2', 'c3', 'c4'].map(card))
+      await fill(a, 'budget', [SAMPLES.budget.item])
+      await move(a, 'card', 'c4')
+      const began = Date.now()
+      # Two cards, the same card again, a budget of the same app, and a restore, all at once.
+      const moves = [move(a, 'card', 'c1'), move(a, 'card', 'c2'), move(a, 'card', 'c1'), move(a, 'budget', 'b1')]
+      const back = a.back.restore(a.trash.entries().find(e => e.name == 'c4')!.id)
+      const results = await Promise.race([Promise.all([...moves, back.then(r => r.ok)]), settle(3000).then(() => 'stuck')])
+      assert.deepEqual(results, ['trashed', 'trashed', 'gone', 'trashed', true])
+      assert.ok(Date.now() - began < 2000, 'nobody waited for the 5 seconds')
+      # Locking right after two quick deletes loses nothing either.
+      const more = [move(a, 'card', 'c3'), move(a, 'card', 'c4')]
+      await reopen()
+      await Promise.all(more)
+      a.trash.listTrash()
+      assert.deepEqual([...new Set([...inApp(a, 'card').map(c => c.id), ...inTrash(a).filter(i => i.kind == 'card').map(i => i.name)])].sort(), ['c1', 'c2', 'c3', 'c4'])
+    } finally {
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: locks })
+    }
+  })
+}
+test('a restore says so when another window is still busy deleting', async () => {
+  await fill(a, 'login', [LOGIN])
+  await move(a, 'login', 'l1')
+  let free = () => {}
+  void navigator.locks.request('veynor-move:passwords', () => new Promise<void>(resolve => { free = resolve }))
+  const r = await a.back.restore(inTrash(a)[0].id)
+  free()
+  assert.equal(r.ok, false)
+  assert.match(r.message, /still deleting/)
+  assert.equal(inTrash(a).length, 1)
+})

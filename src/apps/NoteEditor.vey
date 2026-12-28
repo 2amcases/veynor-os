@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { AppProps } from '../kernel/system'
+import { saidMoved } from '../shell/TrashHost'
 import { useAppNavigation } from '../kernel/navigation'
 import { pagesStore } from '../kernel/pagesStore'
 import { applyNoteList, flatNotes } from '../kernel/pagesCompat'
@@ -77,6 +78,7 @@ export default fn Notes({ target, windowId }: AppProps) {
       <button className={editing.pinned ? 'btn ghost on' : 'btn ghost'} aria-label={editing.pinned ? 'Unpin note' : 'Pin note'} onClick={() => setEditing({ ...editing, pinned: not editing.pinned })}><Icon name="star" size={18} /></button>
       <button className="btn ghost" onClick={() => {
         deleteNote(editing.id)
+        saidMoved()
         setEditing(null)
       }}>Delete</button>
       <button className="btn" onClick={() => {

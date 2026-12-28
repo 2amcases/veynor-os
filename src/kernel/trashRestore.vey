@@ -1,0 +1,146 @@
+import { alertAt, alertKey, readEvent } from './calendar'
+import { SHORTCUT_LIMITS } from './keyboardLearned'
+import { sameData } from './merge'
+import { MAX_PLAYLISTS } from './musicLogic'
+import { nextOccurrence, type Repeat } from './reminders'
+import { MAX_SOURCES } from './secondBrain'
+import { getAppOwner } from './system'
+import { purgeNotes, putFolderBack } from './trashNotes'
+import type { Folder } from './folders'
+import { MAX_PROFILES } from './vpn'
+import { changeAfter, flushVault, oneAtATime, refreshVault, TRASH, trashNames, vaultOpen } from './vault'
+import { dropEntry, idIn, listOf, listTrash, PLACES, putList, readEntry, storedList, inTurn, whileMoving, type Kind, type Place, type TrashEntry } from './trash'
+
+# The other half of trash.vey: putting things back, and removing them for good.
+type Data = Record<string, unknown>
+export interface Restored { ok: boolean; message: string }
+const LOCKED = 'Unlock Veynor first.'
+const NO_ROOM = 'There is no room to put it back. It stays in the Trash. Make some room and try again.'
+const changedSince = (place: Place) => `This ${place.what} is in ${place.label} already, and was changed since. The older one stays in the Trash.`
+
+# What changes when a thing comes back, so that nothing rings or starts by itself.
+fn ready(kind: Kind, item: Data, now: number, list: unknown[]): Data {
+  if kind == 'alarm' or kind == 'routine' {
+    return { ...item, enabled: false }
+  }
+  if kind == 'profile' {
+    return { ...item, autoConnect: 'off' }
+  }
+  if kind == 'reminder' {
+    if item.done == true or typeof item.at != 'number' or item.at > now {
+      return item
+    }
+    const next = nextOccurrence(item.at, (item.repeat ?? 'none') as Repeat, now)
+    return next == null ? { ...item, notified: item.notified ?? now } : { ...item, at: next, notified: null }
+  }
+  # An app that is in another folder by now stays there.
+  if kind == 'home-folder' {
+    const taken = new Set((list as { id?: string; appIds?: string[] }[]).filter(f => f?.id != item.id).flatMap(f => f?.appIds ?? []).map(getAppOwner))
+    return { ...item, appIds: (Array.isArray(item.appIds) ? item.appIds as string[] : []).filter(id => not taken.has(getAppOwner(id))) }
+  }
+  if kind == 'event' {
+    const event = readEvent(item)
+    const at = event ? alertAt(event) : null
+    return event and at != null and at <= now ? { ...item, rung: alertKey(event) } : item
+  }
+  return item
+}
+# Fields that restoring changes by itself. They do not make it another thing.
+const OWN_CHANGES: Partial<Record<Kind, string[]>> = { event: ['rung'], alarm: ['enabled', 'at'], routine: ['enabled', 'lastRun'], profile: ['autoConnect'], reminder: ['notified'] }
+fn same(kind: Kind, a: Data, b: Data): boolean {
+  const plain = (x: Data) => Object.fromEntries(Object.entries(x).filter(([k]) => not (OWN_CHANGES[kind] ?? []).includes(k)))
+  return sameData(plain(a), plain(b))
+}
+# What comes back switched off says so, or somebody waits for an alarm that never rings.
+const BACK_OFF: Partial<Record<Kind, string>> = { alarm: '. It is off.', routine: '. It is off.', profile: '. Automatic connect is off.' }
+/** Why it cannot go back now, in words for the person. Null when it can. */
+fn refusal(kind: Kind, item: Data, list: unknown[]): string | null {
+  const place = PLACES[kind]
+  if place.single and list.length {
+    return 'Remove your current goal first. It goes to the Trash too.'
+  }
+  if list.some(x => idIn(place, x) == idIn(place, item)) {
+    return changedSince(place)
+  }
+  const limit = ({ profile: MAX_PROFILES, playlist: MAX_PLAYLISTS, shortcut: SHORTCUT_LIMITS.count, source: MAX_SOURCES } as Partial<Record<Kind, number>>)[kind]
+  if limit != undefined and list.length >= limit {
+    return `${place.label} is full: it can keep ${limit} ${place.what}s. Delete one first. This one stays in the Trash.`
+  }
+  # Two shortcuts with the same letters: only one of them would work.
+  if kind == 'shortcut' and list.some(x => String((x as Data).from).toLowerCase() == String(item.from).toLowerCase()) {
+    return `There is another shortcut “${item.from}” now. Delete that one first. This one stays in the Trash.`
+  }
+  return null
+}
+
+/** Puts one thing back in its app. The Trash copy goes only after the thing was read back from disk. */
+export fn restore(id: string, now = Date.now()): Promise<Restored> {
+  # One at a time over all windows, so two presses restore once.
+  return oneAtATime('veynor-trash', async () => {
+    if not vaultOpen() {
+      return { ok: false, message: LOCKED }
+    }
+    await refreshVault(TRASH + id)
+    const entry = readEntry(id)
+    if not entry {
+      listTrash()
+      return { ok: true, message: 'It was already restored or deleted.' }
+    }
+    const { app, label } = PLACES[entry.kind]
+    return inTurn(app, () => whileMoving(app, () => putBack(entry, now), async () => ({ ok: false, message: `Veynor is still deleting something in ${label}. Try again in a moment.` })))
+  })
+}
+async fn putBack(entry: TrashEntry, now: number): Promise<Restored> {
+  const place = PLACES[entry.kind]
+  if entry.kind == 'folder' {
+    const result = await putFolderBack(entry.item as unknown as Folder, entry.more, now)
+    if result == 'back' and vaultOpen() {
+      await dropEntry(entry.id)
+      return { ok: true, message: 'Restored to Notes' }
+    }
+    return { ok: false, message: not vaultOpen() ? LOCKED : result == 'other' ? changedSince(place) : NO_ROOM }
+  }
+  if not place.plain {
+    await refreshVault(place.app)
+  }
+  const item = ready(entry.kind, entry.item, now, listOf(place))
+  # As it goes back, or as it was: after a crash halfway it can be there already.
+  const isIt = (x: unknown) => idIn(place, x) == idIn(place, item) and (same(entry.kind, x as Data, item) or same(entry.kind, x as Data, entry.item))
+  const done = async (extra = ''): Promise<Restored> => {
+    await dropEntry(entry.id)
+    return { ok: true, message: `Restored to ${place.label}${extra}` }
+  }
+  # Read from disk, not from memory.
+  if (await storedList(place)).some(isIt) {
+    return done()
+  }
+  const no = refusal(entry.kind, item, listOf(place))
+  if no {
+    return { ok: false, message: no }
+  }
+  const change = () => {
+    const list = listOf(place)
+    const at = Math.max(0, Math.min(entry.index, list.length))
+    putList(place, [...list.slice(0, at), item, ...list.slice(at)])
+  }
+  let result: 'saved' | 'failed' | 'locked' = 'saved'
+  if place.plain { change() } else { result = await changeAfter(place.app, Promise.resolve(true), change) }
+  if result == 'locked' or not vaultOpen() {
+    return { ok: false, message: LOCKED }
+  }
+  if result == 'saved' and (await storedList(place)).some(isIt) {
+    return done(BACK_OFF[entry.kind])
+  }
+  return { ok: false, message: NO_ROOM }
+}
+
+/** Deletes these for good, and says whether that is on disk. Only these: something that came into the Trash while the question was open stays. */
+export fn deleteForGood(ids: string[], notes: { id: string; deleted: number }[] = []): Promise<boolean> {
+  return oneAtATime('veynor-trash', async () => {
+    await flushVault()
+    await Promise.all(ids.filter(id => trashNames().includes(TRASH + id)).map(dropEntry))
+    const ok = await purgeNotes(notes)
+    listTrash()
+    return ok
+  })
+}

@@ -1,0 +1,87 @@
+import { binRoots } from './pages'
+import { pagesStore } from './pagesStore'
+import { dropEntry, entries, KEEP_DAYS, keepEntry, readEntry } from './trash'
+import { binnedSince, NOTE_MARKS, purgeNotes, readMarks } from './trashNotes'
+import { oneAtATime, refreshVault, secureStorageFor, TRASH, trashNames, vaultOpen } from './vault'
+
+# After 30 days things leave the Trash by themselves, in two steps: a check marks what is too old, and a check at least a
+# day later removes it. A clock that is wrong for a while must not empty the Trash. So when the time went backwards, or
+# jumped more than 10 days (also: the computer was off), nothing is removed for a week and the marks start again. Shorter
+# gaps are normal: a computer used only at weekends must also get rid of what is old. So a clock that is 9 days ahead can
+# at worst remove something 9 days early, after at least 21 days, and only if it stays wrong for a day.
+const MINUTE = 60_000
+const DAY = 86_400_000
+const LONGEST_GAP = 10 * DAY
+export const TRASH_CHECK = `${TRASH}check`
+const KEEP = KEEP_DAYS * DAY
+
+/** Runs at unlock and every hour, in every window; the first one does it. */
+export fn checkTrash(now = Date.now()): Promise<void> {
+  return oneAtATime('veynor-trash', async () => {
+    if not vaultOpen() {
+      return
+    }
+    await Promise.all([refreshVault(TRASH_CHECK), refreshVault('notes'), refreshVault(NOTE_MARKS), ...trashNames().map(refreshVault)])
+    const check = secureStorageFor(TRASH_CHECK)
+    const last = check.get<unknown>('last', null)
+    const known = typeof last == 'number' ? last : null
+    if known != null and now > known - 5 * MINUTE and now < known + 50 * MINUTE {
+      return
+    }
+    const strange = known != null and (now < known or now - known > LONGEST_GAP)
+    if strange {
+      check.set('wait', now + 7 * DAY)
+    }
+    check.set('last', now)
+    const wait = check.get<unknown>('wait', 0)
+    const waiting = strange or (typeof wait == 'number' and now < wait)
+
+    # ── Everything but notes ──
+    for entry in entries() {
+      # Cleared while this was going on: writing a mark would bring it back.
+      if not readEntry(entry.id) {
+        continue
+      }
+      const old = not waiting and now - entry.deleted >= KEEP
+      if entry.marked != undefined and (not old or entry.marked > now) {
+        const { marked: _, ...rest } = entry
+        await keepEntry(rest)
+      } elif old and entry.marked == undefined {
+        await keepEntry({ ...entry, marked: now })
+      } elif old and now - entry.marked! >= DAY {
+        await dropEntry(entry.id)
+      }
+    }
+
+    # ── The notes bin ──
+    const before = readMarks()
+    const seen: Record<string, number> = {}
+    const marked: typeof before.marked = {}
+    const gone: { id: string; deleted: number }[] = []
+    const pages = pagesStore.get().pages
+    for page in pages {
+      if page.deleted {
+        seen[page.id] = typeof before.seen[page.id] == 'number' ? before.seen[page.id] : now
+      }
+    }
+    for page in binRoots(pages) {
+      const deleted = page.deleted!
+      if waiting or now - binnedSince(page, { seen, marked }, now) < KEEP {
+        continue
+      }
+      const mark = before.marked[page.id]
+      if not mark or mark.deleted != deleted or mark.at > now {
+        marked[page.id] = { at: now, deleted }
+      } else {
+        marked[page.id] = mark
+        if now - mark.at >= DAY { gone.push({ id: page.id, deleted }) }
+      }
+    }
+    if Object.keys(seen).length or Object.keys(before.seen).length {
+      const disk = secureStorageFor(NOTE_MARKS)
+      disk.set('seen', seen)
+      disk.set('marked', marked)
+    }
+    await purgeNotes(gone)
+  })
+}

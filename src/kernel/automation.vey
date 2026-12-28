@@ -1,4 +1,5 @@
 import { createStore } from './store'
+import { moveToTrash } from './trash'
 import { commands, getApp, system, type Perf, type TuningProfile, type WallpaperId, type Win } from './system'
 import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
 import { platform } from './platform'
@@ -74,9 +75,8 @@ export const routines = {
   update(id: string, patch: Partial<Routine>) {
     save({ routines: automation.get().routines.map(r => r.id == id ? { ...r, ...patch } : r) })
   },
-  remove(id: string) {
-    save({ routines: automation.get().routines.filter(r => r.id != id) })
-  },
+  /** Moves it to the Trash. */
+  remove: (id: string) => moveToTrash('routine', [id]),
   clearLog() {
     save({ log: [] })
   },
@@ -195,7 +195,7 @@ export fn perform(a: Action): void | Promise<void> {
       if not vaultOpen() {
         throw new Error('Unlock Veynor first.')
       }
-      return import('../apps/JournalEntries').then(m => { m.addJournalEntry(a.text) })
+      return import('./journal').then(m => { m.addJournalEntry(a.text) })
     case 'playback':
       return playback(a.what)
     case 'web':

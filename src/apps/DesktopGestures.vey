@@ -295,7 +295,7 @@ fn HandTracking() {
         if cmd { postDesktop('hand:' + cmd) }
       }}>Record shape</button>}
       {status.learning and <button className="btn ghost" onClick={() => send('learn-cancel')}>Cancel</button>}
-      {status.customAction and not status.learning and <button className="btn ghost" onClick={() => send('custom-delete')}>Delete</button>}
+      {status.customAction and not status.learning and <button className="btn ghost" onClick={() => { if confirm('Delete your own gesture? It does not go to Trash. You can teach it again.') { send('custom-delete') } }}>Delete</button>}
     </div>
     <h4>Holo desk</h4>
     <label className="small">

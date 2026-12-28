@@ -1,0 +1,4 @@
+# Words the Trash and the Notes bin share.
+export const daysText = (days: number): string => days == 0 ? 'removed soon' : `${days} day${days == 1 ? '' : 's'} left`
+export const insideText = (count: number): string => count > 0 ? `, with ${count} page${count == 1 ? '' : 's'} inside` : ''
+export const NOT_DELETED = 'There is no room to save this, so nothing was deleted. Make some room and try again.'

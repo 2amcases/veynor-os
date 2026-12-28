@@ -1,0 +1,44 @@
+import { sameData } from './merge'
+import { createStore } from './store'
+import { moveToTrash } from './trash'
+import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from './vault'
+
+# Journal entries, in the encrypted vault.
+export interface JournalEntry { id: string; title: string; body: string; mood: string; created: number; updated: number }
+const disk = secureStorageFor('journal')
+export const journalStore = createStore<{ entries: JournalEntry[] }>({ entries: [] })
+let loading = false
+onVaultOpen(() => {
+  loading = true
+  journalStore.set({ entries: disk.get<JournalEntry[]>('entries', []) })
+  loading = false
+})
+onVaultClose(() => {
+  loading = true
+  journalStore.set({ entries: [] })
+  loading = false
+})
+onAppDataCleared('journal', () => {
+  loading = true
+  journalStore.set({ entries: [] })
+  loading = false
+})
+journalStore.subscribe(() => {
+  if not loading {
+    disk.set('entries', journalStore.get().entries)
+  }
+})
+export const saveEntry = (entry: JournalEntry) => journalStore.set(state => ({ entries: [{ ...entry, updated: Date.now() }, ...state.entries.filter(item => item.id != entry.id)] }))
+/** Used by routines and workflows. */
+export fn addJournalEntry(body: string) {
+  const now = Date.now()
+  saveEntry({ id: crypto.randomUUID(), title: '', body, mood: '😐', created: now, updated: now })
+}
+/** Moves an entry to the Trash, as it is on the screen now. */
+export fn removeEntry(entry: JournalEntry) {
+  const stored = journalStore.get().entries.find(item => item.id == entry.id)
+  if stored and not sameData(stored, entry) {
+    journalStore.set(state => ({ entries: state.entries.map(item => item.id == entry.id ? entry : item) }))
+  }
+  return moveToTrash('entry', [entry.id])
+}

@@ -114,9 +114,10 @@ export default fn VoiceJournal({ appId }: AppProps) {
       urls.current = urls.current.filter(url => url != entry.url)
     }
     setRecordings(items => items.filter(item => item.id != id))
+    setStatus('Deleted from this session. It does not go to Trash.')
   }
   return <AppPage title="Voice Journal" actions={<button className={`voice-record ${recording ? 'active' : ''}`} disabled={starting} onClick={recording ? stop : () => void start()} aria-label={recording ? 'Stop recording' : 'Start recording'}>{starting ? 'Connecting…' : recording ? 'Stop' : 'Record'}</button>}>
-    <Section label="Private voice entry"><div className="voice-hero"><div className={`voice-orb ${recording ? 'active' : ''}`}><Icon name="mic" size={34} weight={1.6} /></div><strong>{recording ? 'Listening' : 'Ready when you are'}</strong><p className="muted small" role="status">{status}</p></div><p className="muted small voice-note">Audio is kept in memory for this session and never uploaded. Download entries you want to keep before locking VeynorOS.</p></Section>
+    <Section label="Private voice entry"><div className="voice-hero"><div className={`voice-orb ${recording ? 'active' : ''}`}><Icon name="mic" size={34} weight={1.6} /></div><strong>{recording ? 'Listening' : 'Ready when you are'}</strong><p className="muted small" role="status">{status}</p></div><p className="muted small voice-note">Audio is kept in memory for this session and never uploaded. Download entries you want to keep before locking VeynorOS. Deleted entries do not go to Trash.</p></Section>
     {!!recordings.length and <Section label={`${recordings.length} voice entr${recordings.length == 1 ? 'y' : 'ies'}`}><div className="voice-list">{recordings.map(entry => <div className="voice-entry" key={entry.id}><div><strong>{new Date(entry.created).toLocaleDateString([], { month: 'short', day: 'numeric' })}</strong><span className="muted small">· {entry.seconds}s</span></div><audio controls src={entry.url} /><div className="row gap"><a className="btn ghost" href={entry.url} download={`veynor-voice-${new Date(entry.created).toISOString().replaceAll(':', '-')}.${entry.blob.type.includes('mp4') ? 'm4a' : 'webm'}`}>Download</a><button className="btn danger" onClick={() => remove(entry.id)}>Delete</button></div></div>)}</div></Section>}
   </AppPage>
 }

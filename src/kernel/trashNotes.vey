@@ -1,0 +1,112 @@
+import { deleteFolder, type Folder } from './folders'
+import { binRoots, descendantIds, purgePage, restorePage, type Page } from './pages'
+import { forgetLegacyNotes, pagesStore } from './pagesStore'
+import { daysLeft, moveSecure, newEntry, type Moved } from './trash'
+import { changeAfter, oneAtATime, readStored, refreshVault, secureStorageFor, TRASH, vaultOpen, vaultSaved, type SaveResult } from './vault'
+
+# Notes have had their own bin from the start: a deleted page stays where it is and carries the time it was deleted. The
+# Trash shows that bin beside everything else, so nothing is moved or copied. Only this small record is new:
+#  - seen: when the Trash first saw a page in the bin. Its 30 days start then, or when it was deleted if that is later. So
+#    notes that were in the bin before this version, or came from another device, get all of their 30 days.
+#  - marked: pages that were found to be too old, and for which delete. They go a day later (trashPurge.vey).
+export interface NoteMarks { seen: Record<string, number>; marked: Record<string, { at: number; deleted: number }> }
+export const NOTE_MARKS = `${TRASH}notes`
+const numbers = (x: unknown): Record<string, any> => x and typeof x == 'object' and not Array.isArray(x) ? x as Record<string, any> : {}
+export const readMarks = (): NoteMarks => ({ seen: numbers(secureStorageFor(NOTE_MARKS).get<unknown>('seen', {})), marked: numbers(secureStorageFor(NOTE_MARKS).get<unknown>('marked', {})) })
+/** When the 30 days of a page in the bin started. */
+export const binnedSince = (page: Page, marks: NoteMarks, now: number): number => Math.max(page.deleted ?? now, typeof marks.seen[page.id] == 'number' ? marks.seen[page.id] : now)
+
+/** One line of the bin: a page, with the pages inside that were deleted together with it. */
+export interface BinnedNote { id: string; name: string; what: string; deleted: number; days: number; inside: number }
+/** The name is the title only. The text of a note is never shown in the Trash. */
+export fn binnedNotes(pages: Page[], now = Date.now()): BinnedNote[] {
+  const marks = vaultOpen() ? readMarks() : { seen: {}, marked: {} }
+  return binRoots(pages).map(page => ({
+    id: page.id,
+    name: page.title.trim(),
+    what: page.database ? 'table' : 'note',
+    deleted: page.deleted!,
+    days: daysLeft(binnedSince(page, marks, now), now),
+    inside: [...descendantIds(pages, page.id)].filter(id => pages.find(p => p.id == id)?.deleted == page.deleted).length,
+  }))
+}
+
+const storedPages = async () => ((await readStored('notes'))?.pages ?? []) as Page[]
+const change = (run: () => void): Promise<SaveResult> => changeAfter('notes', Promise.resolve(true), run)
+export fn restoreNote(id: string): Promise<{ ok: boolean; message: string }> {
+  return oneAtATime('veynor-trash', async () => {
+    if not vaultOpen() {
+      return { ok: false, message: 'Unlock Veynor first.' }
+    }
+    await refreshVault('notes')
+    if not pagesStore.get().pages.some(p => p.id == id and p.deleted) {
+      return { ok: true, message: 'It was already restored or deleted.' }
+    }
+    await change(() => pagesStore.set(s => ({ pages: restorePage(s.pages, id) })))
+    return (await storedPages()).some(p => p.id == id and not p.deleted)
+      ? { ok: true, message: 'Restored to Notes' }
+      : { ok: false, message: 'There is no room to save this. It stays in the Trash. Make some room and try again.' }
+  })
+}
+/** Deletes these pages for good, but only if they are still in the bin from the same delete. */
+export async fn purgeNotes(notes: { id: string; deleted: number }[]): Promise<boolean> {
+  if not notes.length {
+    return true
+  }
+  await refreshVault('notes')
+  const before = pagesStore.get().pages
+  const after = notes.reduce((pages, n) => pages.some(p => p.id == n.id and p.deleted == n.deleted) ? purgePage(pages, n.id) : pages, before)
+  if after == before {
+    return true
+  }
+  const left = new Set(after.map(p => p.id))
+  const gone = before.filter(p => not left.has(p.id)).map(p => p.id)
+  if await change(() => pagesStore.set({ pages: after })) != 'saved' {
+    return false
+  }
+  # Read from disk that they are really out of the pages, then clear the copy from before the upgrade.
+  const stored = new Set((await storedPages()).map(p => p.id))
+  forgetLegacyNotes(gone.filter(id => not stored.has(id)))
+  return await vaultSaved('notes') == 'saved'
+}
+/** Delete forever, from the bin inside Notes. */
+export const purgeNote = (id: string, deleted: number): Promise<boolean> => oneAtATime('veynor-trash', () => purgeNotes([{ id, deleted }]))
+
+# ── Note folders ────────────────────────────────────────────────────────────
+/** Moves a folder to the Trash. Its notes stay, in no folder, and the Trash remembers which ones they were. */
+export fn removeFolder(id: string, now = Date.now()): Promise<Moved> {
+  return moveSecure('notes', () => {
+    const { folders, pages } = pagesStore.get()
+    const folder = folders.find(f => f.id == id and not f.deleted)
+    if not folder {
+      return null
+    }
+    const copy = newEntry('folder', folder.name, { ...folder }, 0, now, pages.filter(p => p.folderId == id).map(p => p.id))
+    return {
+      copies: [copy],
+      change: () => pagesStore.set(s => deleteFolder(s.folders, s.pages, id, now)),
+      stillThere: async () => new Set(((await readStored('notes'))?.folders as Folder[] | undefined ?? []).some(f => f.id == id and not f.deleted) ? [copy.id] : []),
+    }
+  })
+}
+export type FolderBack = 'back' | 'other' | 'failed'
+/** Puts a folder back, and in it the notes that are still in no folder. */
+export async fn putFolderBack(folder: Folder, inside: unknown, now: number): Promise<FolderBack> {
+  await refreshVault('notes')
+  const live = pagesStore.get().folders.find(f => f.id == folder.id and not f.deleted)
+  if live {
+    return live.name == folder.name ? 'back' : 'other'
+  }
+  const were = new Set(Array.isArray(inside) ? inside : [])
+  await change(() => pagesStore.set(s => {
+    const free = (p: Page) => not s.folders.some(f => f.id == p.folderId and not f.deleted)
+    const old = s.folders.find(f => f.id == folder.id)
+    const back: Folder = { ...folder, updated: now, rev: Math.max(folder.rev, old?.rev ?? 0) + 1 }
+    delete back.deleted
+    return {
+      folders: old ? s.folders.map(f => f.id == folder.id ? back : f) : [...s.folders, back],
+      pages: s.pages.map(p => were.has(p.id) and free(p) ? { ...p, folderId: folder.id, rev: p.rev + 1 } : p),
+    }
+  }))
+  return ((await readStored('notes'))?.folders as Folder[] | undefined ?? []).some(f => f.id == folder.id and not f.deleted) ? 'back' : 'failed'
+}

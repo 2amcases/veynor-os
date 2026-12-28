@@ -99,7 +99,7 @@ export default fn Shop(_: AppProps) {
         <div className="webapp-card-copy"><strong>{item.name}</strong><small>{gone.includes(item.sku) ? 'Taken down from the shop. It does not run any more.' : `Version ${item.version}${updates.includes(item.sku) ? ' · update available' : ''}`}</small></div>
         {updates.includes(item.sku) and not gone.includes(item.sku) and <button className="btn primary compact" disabled={busy == item.sku} onClick={() => { const l = apps.find(a => a.sku == item.sku); if l { void get(l) } }}>{busy == item.sku ? 'Updating…' : 'Update'}</button>}
         {not gone.includes(item.sku) and <button className="btn compact" onClick={() => commands.openApp(shopAppId(item.sku))}>Open</button>}
-        <button className="btn ghost compact" onClick={() => { uninstallShopApp(item.sku); clearAppData(shopAppId(item.sku)); refresh(); commands.toast(`${item.name} removed`) }}>Remove</button>
+        <button className="btn ghost compact" onClick={() => { if not confirm(`Remove ${item.name}? Its data is deleted too, for good. It does not go to Trash. Older backup files may still hold it.`) { return }; uninstallShopApp(item.sku); clearAppData(shopAppId(item.sku)); refresh(); commands.toast(`${item.name} removed`) }}>Remove</button>
       </div>)}</div>
     </Section>}
     <Section label="All apps">

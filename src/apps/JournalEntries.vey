@@ -1,41 +1,11 @@
 import { useMemo, useState } from 'react'
 import type { AppProps } from '../kernel/system'
 import { useAppNavigation } from '../kernel/navigation'
-import { onAppDataCleared, onVaultClose, onVaultOpen, secureStorageFor } from '../kernel/vault'
-import { createStore } from '../kernel/store'
+import { journalStore, removeEntry, saveEntry, type JournalEntry } from '../kernel/journal'
 import { AppPage } from './ui'
 import { Icon } from '../shell/icons'
-export interface JournalEntry { id: string; title: string; body: string; mood: string; created: number; updated: number }
-const disk = secureStorageFor('journal')
-export const journalStore = createStore<{ entries: JournalEntry[] }>({ entries: [] })
-let loading = false
-onVaultOpen(() => {
-  loading = true
-  journalStore.set({ entries: disk.get<JournalEntry[]>('entries', []) })
-  loading = false
-})
-onVaultClose(() => {
-  loading = true
-  journalStore.set({ entries: [] })
-  loading = false
-})
-onAppDataCleared('journal', () => {
-  loading = true
-  journalStore.set({ entries: [] })
-  loading = false
-})
-journalStore.subscribe(() => {
-  if not loading {
-    disk.set('entries', journalStore.get().entries)
-  }
-})
+export { addJournalEntry, journalStore, type JournalEntry } from '../kernel/journal'
 const prompts = ['What felt meaningful today?', 'What are you carrying that you can put down?', 'What is one small win from today?', 'What do you want tomorrow-you to remember?']
-const saveEntry = (entry: JournalEntry) => journalStore.set(state => ({ entries: [{ ...entry, updated: Date.now() }, ...state.entries.filter(item => item.id != entry.id)] }))
-/** Used by routines and workflows. */
-export fn addJournalEntry(body: string) {
-  const now = Date.now()
-  saveEntry({ id: crypto.randomUUID(), title: '', body, mood: '😐', created: now, updated: now })
-}
 export default fn Journal({ target, windowId }: AppProps) {
   const entries = journalStore.use(state => state.entries)
   const [editing, setEditing] = useState<JournalEntry | null>(() => target ? journalStore.get().entries.find(entry => entry.id == target.id) ?? null : null)
@@ -56,7 +26,7 @@ export default fn Journal({ target, windowId }: AppProps) {
   const filtered = useMemo(() => entries.filter(entry => `${entry.title} ${entry.body} ${entry.mood}`.toLowerCase().includes(query.toLowerCase())), [entries, query])
   if editing {
     return <AppPage title={editing.title or 'New entry'} actions={<><button className="btn ghost" onClick={() => {
-      journalStore.set(state => ({ entries: state.entries.filter(entry => entry.id != editing.id) }))
+      void removeEntry(editing)
       setEditing(null)
     }}>Delete</button><button className="btn" onClick={() => {
       saveEntry(editing)

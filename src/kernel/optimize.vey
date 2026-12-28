@@ -1,10 +1,18 @@
 import { commands, getApp, getRegisteredApps, system } from './system'
+import { DEV_APP_ID } from './devProgram'
+import { tellStorage } from './storage'
+import { clearTrashOf } from './trash'
 import { clearAppVault } from './vault'
 
 # User-facing optimization: see what each app stores, clear an app's data,
 # and a one-tap "Optimize" that frees what's safe to free. Nothing here
 # deletes user data without the user asking for that specific app.
 export interface AppUsage { appId: string; name: string; bytes: number }
+# Data that is kept under another name than the id of its app. Without this, Optimize would take it for the leftovers of a
+# removed app and wipe it.
+const KEPT_BY: Record<string, string> = { 'music.library': 'music' }
+/** The app that this stored data belongs to. */
+export const ownerOf = (name: string): string => KEPT_BY[name] ?? name
 const appIdOf = (key: string): string | null => {
   const vault = key.match(/^veynor-vault:data:(.+)$/)
   if vault {
@@ -24,7 +32,8 @@ export fn storageReport(): { apps: AppUsage[]; system: number; total: number } {
     if not key.startsWith('veynor') {
       continue
     }
-    const id = appIdOf(key)
+    const name = appIdOf(key)
+    const id = name and ownerOf(name)
     if not id or id.startsWith('system.') or key == 'veynor-vault:key' {
       systemBytes += sizeOf(key)
     } else {
@@ -34,17 +43,23 @@ export fn storageReport(): { apps: AppUsage[]; system: number; total: number } {
   const apps = [...perApp].map(([appId, bytes]) => ({ appId, name: getApp(appId)?.name ?? `${appId} (removed app)`, bytes })).sort((a, b) => b.bytes - a.bytes)
   return { apps, system: systemBytes, total: systemBytes + apps.reduce((n, a) => n + a.bytes, 0) }
 }
-export fn clearAppData(appId: string) {
+/** Wipes an app: its data, and what it has in the Trash. */
+export fn clearAppData(appId: string, trashToo = true) {
   commands.closeApp(appId)
+  const names = [appId, ...Object.keys(KEPT_BY).filter(name => ownerOf(name) == appId)]
   const plain: string[] = []
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i)!
-    if k.startsWith(`veynor:${appId}:`) {
+    if names.some(name => k.startsWith(`veynor:${name}:`)) {
       plain.push(k)
     }
   }
   plain.forEach(k => localStorage.removeItem(k))
-  clearAppVault(appId)
+  for name in names {
+    clearAppVault(name)
+    tellStorage(name)
+    if trashToo { clearTrashOf(name) }
+  }
 }
 
 /** Closes background apps and removes data left behind by apps that are no longer installed. */
@@ -52,10 +67,11 @@ export fn optimizeNow(): { closedApps: number; freedBytes: number } {
   const { windows, focused } = system.get()
   const background = windows.filter(w => w.id != focused)
   background.forEach(w => commands.closeWindow(w.id))
-  const installed = new Set(getRegisteredApps().map(a => a.id))
+  # A program sent from the developer kit is only registered while it is loaded. Its data waits for the next time.
+  const installed = new Set([DEV_APP_ID, ...getRegisteredApps().map(a => a.id)])
   const orphans = storageReport().apps.filter(a => not installed.has(a.appId))
   const freedBytes = orphans.reduce((n, a) => n + a.bytes, 0)
-  orphans.forEach(a => clearAppData(a.appId))
+  orphans.forEach(a => clearAppData(a.appId, false))
   return { closedApps: background.length, freedBytes }
 }
 export const formatBytes = (b: number) => (b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`)

@@ -1,7 +1,8 @@
 import type { ComponentType } from 'react'
 import { lazy } from 'react'
 import { createStore } from './store'
-import { storageFor } from './storage'
+import { onOtherWindow, onStorageChange, storageFor } from './storage'
+import { moveToTrash } from './trash'
 import { closeVault } from './vault'
 import { track } from './analytics'
 import { isHexColor, type Appearance } from './theme'
@@ -168,6 +169,29 @@ export const system = createStore<SystemState>({
   toastAction: null,
   ...readPrefs(),
 })
+# Home screen folders. If another window or the Trash changed them on disk, that list is the one to go on from, so an old
+# list never undoes it.
+const onDisk = () => JSON.stringify(prefs.get<unknown>('folders', []))
+let lastFolders = onDisk()
+fn currentFolders(): AppFolder[] {
+  const now = onDisk()
+  if now == lastFolders {
+    return system.get().folders
+  }
+  lastFolders = now
+  return readPrefs().folders
+}
+fn saveFolders(folders: AppFolder[]) {
+  prefs.set('folders', folders)
+  lastFolders = onDisk()
+  system.set({ folders })
+}
+for listen in [onOtherWindow, onStorageChange] {
+  listen('system.prefs', () => {
+    const folders = currentFolders()
+    if folders != system.get().folders { system.set({ folders }) }
+  })
+}
 const reloadListeners = new Set<() => void>()
 /** Fires after Home Cloud Sync rewrites preferences, so modules that keep their own copy can re-read. */
 export const onPrefsReload = (l: () => void) => {
@@ -475,37 +499,31 @@ export const commands = {
     if not trimmed {
       return
     }
-    const folders = [...system.get().folders, { id: `folder-${Date.now()}`, name: trimmed, appIds: [] }]
-    prefs.set('folders', folders)
-    system.set({ folders })
+    const folders = [...currentFolders(), { id: `folder-${Date.now()}`, name: trimmed, appIds: [] }]
+    saveFolders(folders)
   },
   renameFolder(id: string, name: string) {
     const trimmed = name.trim().slice(0, 24)
     if not trimmed {
       return
     }
-    const folders = system.get().folders.map(folder => folder.id == id ? { ...folder, name: trimmed } : folder)
-    prefs.set('folders', folders)
-    system.set({ folders })
+    const folders = currentFolders().map(folder => folder.id == id ? { ...folder, name: trimmed } : folder)
+    saveFolders(folders)
   },
-  deleteFolder(id: string) {
-    const folders = system.get().folders.filter(folder => folder.id != id)
-    prefs.set('folders', folders)
-    system.set({ folders })
-  },
+  /** Moves a home screen folder to the Trash. The apps in it stay. */
+  deleteFolder: (id: string) => moveToTrash('home-folder', [id]),
   setFolderApp(folderId: string, appId: string, enabled: boolean) {
     if not getApp(appId) {
       return
     }
     appId = getAppOwner(appId)
-    const folders = getHomeFolders().map(folder => {
+    const folders = getHomeFolders(currentFolders()).map(folder => {
       if folder.id != folderId {
         return { ...folder, appIds: folder.appIds.filter(id => id != appId) }
       }
       return { ...folder, appIds: enabled ? [...new Set([...folder.appIds, appId])] : folder.appIds.filter(id => id != appId) }
     })
-    prefs.set('folders', folders)
-    system.set({ folders })
+    saveFolders(folders)
   },
   setPerf(patch: Partial<Perf>) {
     const perf = { ...system.get().perf, ...patch }
@@ -554,13 +572,14 @@ export const commands = {
     enforceWindowLimit()
     reloadListeners.forEach(l => l())
   },
-  toast(message: string, action: { label: string; run: () => void } | null = null) {
+  /** `ms`: how long it stays. Give a longer message more time to be read. */
+  toast(message: string, action: { label: string; run: () => void } | null = null, ms = action ? 6000 : 2600) {
     system.set({ toast: message, toastAction: action })
     setTimeout(() => {
       if system.get().toast == message {
         system.set({ toast: null, toastAction: null })
       }
-    }, action ? 6000 : 2600)
+    }, ms)
   },
 }
 

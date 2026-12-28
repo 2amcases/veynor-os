@@ -52,6 +52,7 @@ const Maps = lazy(() => import('./Maps'))
 const News = lazy(() => import('./News'))
 const LiveScores = lazy(() => import('./LiveScores'))
 const Reminders = lazy(() => import('./Reminders'))
+const Trash = lazy(() => import('./Trash'))
 
 # Main apps appear in the launcher. Embedded utility definitions retain
 # permission identities, saved data, and old search/automation shortcuts.
@@ -104,5 +105,6 @@ export const APPS: AppDef[] = [
   { id: 'news', name: 'News', icon: '▤', tint: ['#d6a64f', '#9b522e'], component: News, permissions: ['network'] },
   { id: 'live-scores', name: 'Live Scores', icon: '◉', tint: ['#e87943', '#a83238'], component: LiveScores, permissions: ['network'] },
   { id: 'wallet', name: 'Wallet', icon: '◈', tint: ['#059669', '#047857'], component: Wallet },
+  { id: 'trash', name: 'Trash', icon: '⌫', tint: ['#94a3b8', '#475569'], component: Trash },
   { id: 'settings', name: 'Settings', icon: '⚙', tint: ['#64748b', '#334155'], component: Settings, inDock: true },
 ]

@@ -40,7 +40,7 @@ export default fn Clock() {
         {schedule.alarms.map(alarm => <div className="row between clock-controls" key={alarm.id}>
           <div><strong>{alarm.time}</strong><div className="muted small">{alarm.enabled ? `Next: ${new Date(alarm.at).toLocaleDateString([], { month: 'short', day: 'numeric' })}` : 'Off'}</div></div>
           <button className={`switch ${alarm.enabled ? 'on' : ''}`} role="switch" aria-checked={alarm.enabled} aria-label={`Alarm ${alarm.time}`} onClick={() => clock.toggleAlarm(alarm.id)} />
-          <button className="btn ghost" aria-label={`Delete alarm ${alarm.time}`} onClick={() => clock.deleteAlarm(alarm.id)}>Delete</button>
+          <button className="btn ghost" aria-label={`Delete alarm ${alarm.time}`} onClick={() => void clock.deleteAlarm(alarm.id)}>Delete</button>
         </div>)}
         {not schedule.alarms.length and <p className="muted small">No alarms yet. Alarms ring once; turn them on again to reschedule.</p>}
       </div>

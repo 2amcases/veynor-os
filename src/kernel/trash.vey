@@ -1,0 +1,232 @@
+import { sameData } from './merge'
+import { storageFor, tellStorage } from './storage'
+import { createStore } from './store'
+import { timeText } from './when'
+import { changeAfter, dropRecord, oneAtATime, onTrashRecords, onVaultClose, onVaultOpen, readStored, secureStorageFor, tellApp, TRASH, trashNames, vaultOpen, vaultSaved } from './vault'
+
+# One Trash for every app: moving things in. Putting them back and removing them for good is in trashRestore.vey.
+# The order that keeps things safe: the Trash copy is on disk first, only then does the thing leave its app. A crash in
+# between leaves both. Each thing is one encrypted record, `system.trash.<id>`, also for apps that save in plain text.
+# The list holds names only. What is inside a record is read when it is restored and is never put in a store.
+type Data = Record<string, unknown>
+export type Kind = 'event' | 'entry' | 'workout' | 'task' | 'reminder' | 'card' | 'transaction' | 'budget' | 'goal' | 'login' | 'profile' | 'alarm' | 'playlist' | 'routine' | 'source' | 'shortcut' | 'home-folder' | 'folder'
+/** Where an app keeps its list: under `key`, or in the field `field` of the object there. `icon` is an app id. */
+export interface Place { app: string; label: string; icon: string; what: string; key: string; field?: string; plain?: boolean; single?: boolean; name(item: Data): unknown }
+const title = (item: Data) => item.title
+const name = (item: Data) => item.name
+export const PLACES: Record<Kind, Place> = {
+  event: { app: 'calendar', label: 'Calendar', icon: 'calendar', what: 'event', key: 'events', name: title },
+  entry: { app: 'journal', label: 'Journal', icon: 'journal', what: 'entry', key: 'entries', name: title },
+  workout: { app: 'fitness', label: 'Fitness', icon: 'fitness', what: 'workout', key: 'workouts', name: w => `${w.kind}, ${w.minutes} min` },
+  task: { app: 'todo', label: 'Tasks', icon: 'todo', what: 'task', key: 'items', name: title },
+  reminder: { app: 'reminders', label: 'Reminders', icon: 'reminders', what: 'reminder', key: 'items', name: title },
+  card: { app: 'wallet', label: 'Wallet', icon: 'wallet', what: 'card', key: 'data', field: 'cards', name: c => c.label },
+  transaction: { app: 'wallet', label: 'Wallet', icon: 'wallet', what: 'transaction', key: 'data', field: 'transactions', name: t => t.category or (t.type == 'income' ? 'Income' : 'Expense') },
+  budget: { app: 'wallet', label: 'Wallet', icon: 'wallet', what: 'budget', key: 'data', field: 'budgets', name },
+  goal: { app: 'wallet', label: 'Wallet', icon: 'wallet', what: 'savings goal', key: 'data', field: 'goal', single: true, name },
+  login: { app: 'passwords', label: 'Passwords', icon: 'passwords', what: 'login', key: 'items', name: l => l.site },
+  profile: { app: 'vpn', label: 'VPN', icon: 'vpn', what: 'profile', key: 'profiles', name },
+  alarm: { app: 'clock', label: 'Clock', icon: 'clock', what: 'alarm', key: 'schedule', field: 'alarms', plain: true, name: a => typeof a.time == 'string' ? timeText(a.time) : '' },
+  playlist: { app: 'music.library', label: 'Music', icon: 'music', what: 'playlist', key: 'state', field: 'playlists', plain: true, name },
+  routine: { app: 'automation', label: 'Routines', icon: 'automation', what: 'routine', key: 'routines', name },
+  source: { app: 'system.secondbrain', label: 'Second Brain', icon: 'document', what: 'source', key: 'sources', name: title },
+  shortcut: { app: 'system.keyboard', label: 'Keyboard', icon: 'settings', what: 'text shortcut', key: 'shortcuts', name: s => s.from },
+  'home-folder': { app: 'system.prefs', label: 'Home screen', icon: 'home', what: 'folder', key: 'folders', plain: true, name },
+  folder: { app: 'notes', label: 'Notes', icon: 'folder', what: 'folder', key: 'folders', name },   # see trashNotes.vey
+}
+export const KEEP_DAYS = 30
+const DAY = 86_400_000
+/** Rounded up. Never more than 30, also when the clock was wrong. */
+export const daysLeft = (deleted: number, now = Date.now()): number => Math.max(0, Math.min(KEEP_DAYS, Math.ceil((deleted + KEEP_DAYS * DAY - now) / DAY)))
+export const KINDS = Object.keys(PLACES) as Kind[]
+/** `index`: where it was in its list. */
+export interface TrashEntry { v: 1; id: string; kind: Kind; name: string; deleted: number; index: number; item: Data; more?: unknown; marked?: number }
+export interface TrashItem { id: string; kind: Kind; name: string; deleted: number }
+
+const isData = (x: unknown): x is Data => !!x and typeof x == 'object' and not Array.isArray(x)
+export const disk = (place: Place) => place.plain ? storageFor(place.app) : secureStorageFor(place.app)
+/** The list inside an app's record. Broken entries are part of it, so that saving never throws them away. */
+fn listIn(value: unknown, place: Place): unknown[] {
+  const inside = place.field ? (isData(value) ? value[place.field] : null) : value
+  return inside == null or inside == undefined ? [] : Array.isArray(inside) ? inside : [inside]
+}
+export const listOf = (place: Place): unknown[] => listIn(disk(place).get<unknown>(place.key, null), place)
+export fn putList(place: Place, list: unknown[]) {
+  const value = place.single ? list[0] ?? null : list
+  if place.field {
+    const now = disk(place).get<unknown>(place.key, null)
+    disk(place).set(place.key, { ...(isData(now) ? now : {}), [place.field]: value })
+  } else {
+    disk(place).set(place.key, value)
+  }
+  if place.plain { tellStorage(place.app) } else { tellApp(place.app) }
+}
+/** The same list as it is on disk now. */
+export async fn storedList(place: Place): Promise<unknown[]> {
+  return place.plain ? listOf(place) : listIn((await readStored(place.app))?.[place.key], place)
+}
+# Wallet has one savings goal, without an id.
+export const idIn = (place: Place, item: unknown): string | null => not isData(item) ? null : place.single ? 'the one' : typeof item.id == 'string' ? item.id : null
+
+# ── The list ────────────────────────────────────────────────────────────────
+export const trashStore = createStore<{ items: TrashItem[] }>({ items: [] })
+export fn readEntry(id: string): TrashEntry | null {
+  if not trashNames().includes(TRASH + id) {
+    return null
+  }
+  const e = secureStorageFor(TRASH + id).get<Partial<TrashEntry> | null>('entry', null)
+  return e and e.id == id and KINDS.includes(e.kind as Kind) and isData(e.item) and typeof e.deleted == 'number' ? { ...e, name: typeof e.name == 'string' ? e.name : '', index: typeof e.index == 'number' ? e.index : 0 } as TrashEntry : null
+}
+export const entries = (): TrashEntry[] => trashNames().map(name => readEntry(name.slice(TRASH.length))).filter((e): e is TrashEntry => e != null)
+export fn listTrash() {
+  trashStore.set({ items: entries().map(({ id, kind, name, deleted }) => ({ id, kind, name, deleted })).sort((a, b) => b.deleted - a.deleted) })
+}
+onVaultOpen(listTrash)
+onTrashRecords(listTrash)
+onVaultClose(() => trashStore.set({ items: [] }))
+
+/** Puts a copy in the Trash and waits until it is on disk. */
+export async fn keepEntry(entry: TrashEntry): Promise<boolean> {
+  secureStorageFor(TRASH + entry.id).set('entry', entry)
+  return await vaultSaved(TRASH + entry.id) == 'saved' and sameData((await readStored(TRASH + entry.id))?.entry, JSON.parse(JSON.stringify(entry)))
+}
+export async fn dropEntry(id: string) {
+  await dropRecord(TRASH + id)
+  listTrash()
+}
+
+# ── Moving in ───────────────────────────────────────────────────────────────
+/** `kept`: there was no room and it stays where it was. `gone`: there was nothing to delete any more. */
+export type Moved = 'trashed' | 'deleted' | 'kept' | 'locked' | 'gone'
+interface Host { moved(count: number, kind: Kind): void; ask(names: string[]): Promise<boolean> }
+# The window shows "Moved to Trash" and asks what to do when the disk is full. Without it nothing is ever deleted for good.
+let host: Host = { moved() {}, ask: () => Promise.resolve(false) }
+export fn setTrashHost(h: Host) {
+  host = h
+}
+export fn newEntry(kind: Kind, name: unknown, item: Data, index: number, now: number, more?: unknown): TrashEntry {
+  return { v: 1, id: crypto.randomUUID(), kind, name: typeof name == 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 120) : '', deleted: now, index, item: structuredClone(item), ...(more == undefined ? {} : { more }) }
+}
+
+# A copy may only go when the thing itself is certainly still in its app.
+async fn takeBackCopies(copies: TrashEntry[], stillThere: () => Promise<Set<string>>) {
+  const there = await stillThere()
+  for copy in copies {
+    if there.has(copy.id) {
+      await dropEntry(copy.id)
+    }
+  }
+  listTrash()
+}
+async fn finish(copies: TrashEntry[], result: 'saved' | 'failed' | 'locked', stillThere: () => Promise<Set<string>>, forGood: () => Promise<boolean>): Promise<Moved> {
+  if result == 'saved' {
+    listTrash()
+    host.moved(copies.length, copies[0].kind)
+    return 'trashed'
+  }
+  # Locked halfway: both copies stay. The next restore sees that they are the same.
+  if result == 'locked' {
+    return 'locked'
+  }
+  await takeBackCopies(copies, stillThere)
+  if not vaultOpen() {
+    return 'locked'
+  }
+  return await host.ask(copies.map(c => c.name)) and await forGood() ? 'deleted' : 'kept'
+}
+/** One move at a time for an app, over all windows. Restore uses it too: a thing whose delete is only half done is still
+ * in its app, and restoring it then would drop the copy just before the app lets go of it. */
+export const whileMoving = <T,>(app: string, job: () => Promise<T>, late: () => Promise<T> = job): Promise<T> => oneAtATime(`veynor-move:${app}`, job, late)
+const turns = new Map<string, Promise<unknown>>()
+/** The same inside this window, where a second delete must not even start: the first one's save would wait for its copies,
+ * and those would wait for the first one. With nothing going on, the job starts at once. */
+export fn inTurn<T>(app: string, job: () => Promise<T>): Promise<T> {
+  const before = turns.get(app)
+  const mine = before ? before.then(job) : job()
+  const over = mine.then(() => {}, () => {}).then(() => {
+    if turns.get(app) == over { turns.delete(app) }
+  })
+  turns.set(app, over)
+  return mine
+}
+const keepAll = (copies: TrashEntry[]) => Promise.all(copies.map(keepEntry)).then(all => all.every(Boolean)).catch(() => false)
+export interface Move { copies: TrashEntry[]; change(): void; stillThere(): Promise<Set<string>> }
+/** Moves things that live in the encrypted storage. `prepare` says which, when it is their turn; null when they are gone.
+ * `change` takes them out of the app at once, but that is written only after the copies are on disk, and undone when it fails. */
+export async fn moveSecure(app: string, prepare: () => Move | null): Promise<Moved> {
+  # Nothing to do takes no turn, so that a real delete right after it still starts at once.
+  const now = turns.has(app) or not vaultOpen() ? undefined : prepare()
+  if now === null {
+    return 'gone'
+  }
+  const turn = await inTurn(app, async () => {
+    if not vaultOpen() {
+      return 'locked' as const
+    }
+    const move = now ?? prepare()
+    if not move {
+      return 'gone' as const
+    }
+    let copied: (ok: boolean) => void = () => {}
+    const done = changeAfter(app, new Promise<boolean>(resolve => { copied = resolve }), () => move.change())
+    const result = await whileMoving(app, async () => {
+      copied(await keepAll(move.copies))
+      return done
+    })
+    return { move, result }
+  })
+  if typeof turn == 'string' {
+    return turn
+  }
+  const { copies, change, stillThere } = turn.move
+  return finish(copies, turn.result, stillThere, async () => await changeAfter(app, Promise.resolve(true), change) == 'saved')
+}
+const moving = new Set<string>()
+/** Moves the things with these ids from their app to the Trash. Every remove function of a store ends here. */
+export async fn moveToTrash(kind: Kind, ids: string[], now = Date.now()): Promise<Moved> {
+  const place = PLACES[kind]
+  const prepare = (): Move | null => {
+    const wanted = new Set(ids.filter(id => not moving.has(`${kind} ${id}`)))
+    const copies: TrashEntry[] = []
+    listOf(place).forEach((item, index) => {
+      const id = idIn(place, item)
+      if id != null and wanted.has(id) {
+        copies.push(newEntry(kind, place.name(item as Data), item as Data, index, now))
+      }
+    })
+    const own = new Map(copies.map(c => [idIn(place, c.item)!, c.id]))
+    return copies.length ? {
+      copies,
+      change: () => putList(place, listOf(place).filter(item => not own.has(idIn(place, item) ?? ''))),
+      stillThere: async () => new Set((await storedList(place)).map(item => own.get(idIn(place, item) ?? '')).filter((id): id is string => id != undefined)),
+    } : null
+  }
+  if not place.plain {
+    return moveSecure(place.app, prepare)
+  }
+  # Plain storage is written at once, so here the copy comes first and the thing leaves a moment later.
+  const move = vaultOpen() ? prepare() : null
+  if not move {
+    return vaultOpen() ? 'gone' : 'locked'
+  }
+  const { copies, change, stillThere } = move
+  const keys = copies.map(c => `${kind} ${idIn(place, c.item)}`)
+  keys.forEach(k => moving.add(k))
+  try {
+    const leave = async () => {
+      change()
+      return (await stillThere()).size == 0
+    }
+    const result = await whileMoving(place.app, async () => {
+      const kept = await keepAll(copies)
+      return not vaultOpen() ? 'locked' : kept and await leave() ? 'saved' : 'failed'
+    })
+    return await finish(copies, result, stillThere, leave)
+  } finally {
+    keys.forEach(k => moving.delete(k))
+  }
+}
+/** Clearing an app's data also removes what it has in the Trash. */
+export fn clearTrashOf(app: string) {
+  entries().filter(e => PLACES[e.kind].app == app).forEach(e => { void dropEntry(e.id) })
+}

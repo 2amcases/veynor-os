@@ -37,9 +37,9 @@ export default fn SecondBrainLibrary(_props: AppProps) {
       <div className="muted small">{s.fileName} · {s.text.length.toLocaleString()} characters</div>
       <div className="note-meta">
         <button className="btn ghost" onClick={() => { const f = exportSourceFile(s.id); if f { download(f.fileName, f.text) } }}>Export</button>
-        <button className="btn ghost" onClick={() => removeSource(s.id)}>Delete</button>
+        <button className="btn ghost" onClick={() => void removeSource(s.id)}>Delete</button>
       </div>
     </div>))}</div>
-    {sources.length > 0 and <button className="btn ghost" onClick={() => { if confirm('Delete everything in Second Brain? This cannot be undone. Export first if you want a copy.') { clearBrain() } }}>Delete all</button>}
+    {sources.length > 0 and <button className="btn ghost" onClick={() => { if confirm(`Move everything in Second Brain (${sources.length}) to the Trash? It waits there for at least 30 days, and you can restore it.`) { void clearBrain() } }}>Delete all</button>}
   </AppPage>)
 }

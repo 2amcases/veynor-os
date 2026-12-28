@@ -20,6 +20,8 @@ type Caps = { zoom: NumRange | null; exposure: NumRange | null; torch: boolean; 
 const noCaps: Caps = { zoom: null, exposure: null, torch: false, focus: false }
 type Sheet = 'exposure' | 'quality' | null
 
+# Photos, videos and albums live in memory only, so the Trash could not keep them.
+const NOT_IN_TRASH = 'Deleted from this session. It does not go to Trash.'
 export default fn Camera(_props: AppProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -365,7 +367,7 @@ export default fn Camera(_props: AppProps) {
     removeFile(item.id)
     setConfirmDelete(false)
     setSelectedId(neighbour?.id ?? null)
-    setStatus(`${item.file.name} was deleted from this session.`)
+    setStatus(`${item.file.name}: ${NOT_IN_TRASH}`)
   }
   const step = (item: LocalFile, direction: number) => {
     const index = shown.findIndex(entry => entry.id == item.id)
@@ -390,13 +392,14 @@ export default fn Camera(_props: AppProps) {
           <button className="btn ghost" onClick={() => shareItem(selected)}>Share or save</button>
           <button className="btn ghost camera-danger" onClick={() => deleteItem(selected)}>{confirmDelete ? 'Tap again to delete' : 'Delete'}</button>
         </div>
+        {confirmDelete and <p className="muted small" role="status">It does not go to Trash. Share or save it first if you want to keep it.</p>}
         {library.albums.length > 0 and <div className="camera-chip-row" role="group" aria-label="Albums for this item">{library.albums.map(album => <button key={album.id} className={`camera-chip ${albumsContaining(selected.id, library).some(a => a.id == album.id) ? 'active' : ''}`} aria-pressed={album.items.includes(selected.id)} onClick={() => toggleInAlbum(album.id, selected.id)}>{album.items.includes(selected.id) ? '✓ ' : '+ '}{album.name}</button>)}</div>}
       </div> : <>
         <div className="camera-chip-row" role="group" aria-label="Filter">
           {[['all', 'All'], ['photo', 'Photos'], ['video', 'Videos'], ['favorites', '★ Favorites']].map(([id, label]) => <button key={id} className={`camera-chip ${filter == id ? 'active' : ''}`} aria-pressed={filter == id} onClick={() => setFilter(id)}>{label}</button>)}
           {library.albums.map(album => <button key={album.id} className={`camera-chip ${filter == `album:${album.id}` ? 'active' : ''}`} aria-pressed={filter == `album:${album.id}`} onClick={() => setFilter(`album:${album.id}`)}>{album.name} ({album.items.length})</button>)}
         </div>
-        <div className="camera-album-row"><input className="field" value={albumName} maxLength={40} placeholder="New album name" aria-label="New album name" onChange={event => setAlbumName(event.target.value)} onKeyDown={event => { if event.key == 'Enter' { addAlbum() } }} /><button className="btn ghost" onClick={addAlbum}>Create album</button>{activeAlbum and <button className="btn ghost camera-danger" onClick={() => { deleteAlbum(activeAlbum.id); setFilter('all') }}>Delete album “{activeAlbum.name}”</button>}</div>
+        <div className="camera-album-row"><input className="field" value={albumName} maxLength={40} placeholder="New album name" aria-label="New album name" onChange={event => setAlbumName(event.target.value)} onKeyDown={event => { if event.key == 'Enter' { addAlbum() } }} /><button className="btn ghost" onClick={addAlbum}>Create album</button>{activeAlbum and <button className="btn ghost camera-danger" onClick={() => { deleteAlbum(activeAlbum.id); setFilter('all'); setStatus(`Album “${activeAlbum.name}”: ${NOT_IN_TRASH} Its photos stay.`) }}>Delete album “{activeAlbum.name}”</button>}</div>
         {shown.length ? <div className="camera-gallery-grid">{shown.map(item => <button className="camera-gallery-card" key={item.id} onClick={() => setSelectedId(item.id)} aria-label={`View ${item.file.name}`}>
           {kindOf(item.file.type) == 'video' ? <video src={item.url} muted preload="metadata" playsInline aria-hidden="true" /> : <img src={item.url} alt="" loading="lazy"/>}
           {library.favorites.includes(item.id) and <b className="camera-badge" aria-label="Favorite">★</b>}{kindOf(item.file.type) == 'video' and <b className="camera-badge camera-badge-video">▶ Video</b>}
