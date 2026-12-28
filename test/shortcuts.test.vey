@@ -1,0 +1,306 @@
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { settingsCategoryFor } from '../src/apps/settingsNavigation.vey'
+import { deviceShortcut } from '../src/kernel/homeScreen.vey'
+import { keyPress, linkQueryAt, shortcutFor, slashQuery } from '../src/kernel/pagesEditor.vey'
+import { searchDocuments } from '../src/kernel/search.vey'
+import { buildSearchCatalog, settingsDocuments } from '../src/kernel/searchCatalog.vey'
+import { ariaKeys, GROUPS, HANDLERS, keysText, matches, parseDesktopKeys, pressed, released, shortcut, SHORTCUTS, shortcutsFor, withModifier, type Handler, type Here, type Press } from '../src/kernel/shortcuts.vey'
+import { LINUX_STEPS, SCREEN_STEPS } from '../src/kernel/welcomeTour.vey'
+
+const read = (path: string) => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+const filesIn = (folder: string): string[] => readdirSync(new URL('../' + folder, import.meta.url), { withFileTypes: true }).flatMap(f => f.isDirectory() ? filesIn(`${folder}/${f.name}`) : [`${folder}/${f.name}`])
+const PC: Here = { linux: false, mac: false, wide: true, secondScreen: true, desktop: null }
+const ALL_KEYS = { left: true, right: true, pause: true, undo: true }
+const LINUX: Here = { ...PC, linux: true, secondScreen: false, desktop: ALL_KEYS }
+const ids = (list: { id: string }[]) => list.map(s => s.id)
+
+# ---------- 1. no handler holds keys of its own ----------
+# One line each, with the reason. A line that is gone must also go from this list.
+const ALLOWED: [file: string, line: string, why: string][] = [
+  ['src/apps/Calculator.vey', 'if event.ctrlKey or event.metaKey or event.altKey {', 'ignores every shortcut; typing in Calculator is not one'],
+  ['src/apps/Calculator.vey', "if key == 'C' {", 'a button of Calculator'],
+  ['src/apps/Calculator.vey', "if key == '=' {", 'a button of Calculator'],
+  ['src/apps/Calculator.vey', "if key == '.' {", 'a button of Calculator'],
+  ['src/apps/Calculator.vey', "if key == '%' and not", 'a button of Calculator'],
+  ['src/apps/Calculator.vey', 'const KEYS = [', 'the buttons of Calculator'],
+  ['src/apps/Calculator.vey', '<div className="calc-grid">{KEYS.map(key =>', 'the buttons of Calculator'],
+  ['src/apps/Calculator.vey', "if key == '⌫' {", 'a button of Calculator'],
+  ['src/apps/Calculator.vey', "if key == '±' {", 'a button of Calculator'],
+  ['src/apps/Calculator.vey', "'+-*/%'.includes(key)", 'the buttons of Calculator'],
+  ['src/apps/Calculator.vey', "'+*/'.includes(key)", 'the buttons of Calculator'],
+  ['src/shell/LockScreen.vey', 'const PAD = [', 'the buttons for the passcode'],
+  ['src/shell/LockScreen.vey', '} elif open and /^\\d$/.test(e.key) {', 'passcode digits'],
+  ['src/shell/LockScreen.vey', "if not open and (e.key == 'Enter' or e.key == ' ') {", 'Space on its own'],
+  ['src/shell/ExpandView.vey', "} elif event.key == 'Enter' or event.key == ' ' {", 'Space on its own'],
+  ['src/apps/Calendar.vey', 'const move = { ArrowLeft: -1', 'arrows on their own'],
+  ['src/apps/NightLightSettings.vey', 'const step = { ArrowLeft: -1', 'arrows on their own'],
+  ['src/apps/onePress.vey', "if e.key != 'Enter' and e.key != ' '", 'Enter, Space and Escape on their own'],
+  ['src/apps/NoteEditorPane.vey', "if e.key == 'Enter' and not e.shiftKey and not e.nativeEvent.isComposing {", 'Enter on its own'],
+  ['src/kernel/pagesEditor.vey', 'export const keyPress = (e: Press)', 'hands the press to the list as it is'],
+  ['src/kernel/pagesEditor.vey', 'const e = { key: press.key, code: press.code, ctrlKey: press.mod', 'hands the press to the list as it is'],
+  ['src/kernel/secondScreen.vey', "send({ t: 'key', a, key: e.key, mods: {", 'Second Screen sends every key to the other device'],
+  ['src/kernel/secondScreen.vey', 'const place = e.code or e.key', 'Second Screen remembers which keys are down'],
+  ['src/kernel/secondScreen.vey', 'KEY_NAME.test(v.key)', 'Second Screen checks what a message may hold'],
+  ['src/shell/keyboard/VeynorKeyboard.vey', 'const letter = /^[a-z]$/.test(', 'a key of the on-screen keyboard'],
+  ['src/shell/keyboard/VeynorKeyboard.vey', 'const label = (key: Key)', 'a key of the on-screen keyboard'],
+  ['src/shell/keyboard/controller.vey', 'e.keyCode != 229', 'notices a real keyboard, whatever the key'],
+  ['src/shell/keyboard/fieldEdit.vey', 'const init = { key, code:', 'the on-screen keyboard gives its key to the page'],
+  ['src/kernel/handLink.vey', "key.startsWith('zoom-')", 'the name of a hand gesture'],
+  ['src/apps/PrinterSettings.vey', 'reply.code', 'the answer of a printer'],
+  ['src/apps/PrinterSettings.vey', 'reply?.code', 'the answer of a printer'],
+  ['src/kernel/printers.vey', 'reply.code', 'the answer of a printer'],
+  ['src/kernel/printers.vey', 'words[r.code]', 'the answer of a printer'],
+  ['src/apps/TranslateText.vey', '<option key={l.code}', 'the code of a language'],
+  ['src/kernel/demoHandoff.vey', 'setDemoMadi(', 'the code of a device'],
+  ['src/kernel/secondScreenLink.vey', 'relay.cancel(room.code', 'the code of a room'],
+  ['src/kernel/secondScreenLink.vey', 'made.value.code', 'the code of a room'],
+  ['src/kernel/secondScreenLink.vey', 'waitForAnswer(relay, mine.code', 'the code of a room'],
+  ['src/shell/SOS.vey', 'failure.code == 1', 'why there is no location'],
+  ['src/apps/onePress.vey', 'held.current = e.key', 'remembers which of Enter, Space and Escape is held'],
+  ['src/kernel/secondScreenHost.vey', 'const { key, mods } = message', 'Second Screen gives the key to the page'],
+  ['src/kernel/secondScreenHost.vey', 'el.dispatchEvent(new KeyboardEvent(', 'Second Screen gives the key to the page'],
+]
+const TOUCHES_KEYS = /onKey(Down|Up|Press)|key(down|up|press)\b|KeyboardEvent|KeyPress|\bPress\b/
+const ANYWHERE = [/\b(ctrlKey|metaKey|altKey|shiftKey|getModifierState|keyCode|charCode)\b/, /(['"`])(Key[A-Z]|Digit\d|Numpad\w*|F([1-9]|1\d|2[0-4]))\1/]
+const IN_HANDLERS = [
+  /\.code\b/,
+  /\bkey\b[^=!]*(==|!=)\s*(['"`]).\2/i, /(['"`]).\1\s*(==|!=)\s*[\w.]*\bkey\b/i,   # e.key == 'x'
+  /\[\s*(['"`]).\1\s*(,|\])/, /\}\s*\[[\w.]*\bkey\b/i, /(['"`])[^'"`]+\1\.includes\([\w.]*\bkey\b/i, /\.test\([\w.]*\bkey\b/i, /\bcase\s+(['"`]).\1/,   # ['x', 'y'], { x: … }[e.key], 'xy'.includes(e.key)
+  /(?<![=!])=\s*\w+\.key\b(?!\(|\s*(==|!=))/, /\{[^{}]*\bkey\b[^{}]*\}\s*=\s*\w+$/, /\w+\[\w+\.(key|code)\b/, /\b\w*(?:key|press|shortcut)\w*\(\s*(['`]).\1\s*,/i,   # const k = e.key, const { key } = e, go[e.key], useKey('x', …)
+  /\bkey(\.\w+\(\))?\.(startsWith|endsWith|charAt|match)\(/i,
+]
+fn keysIn(file: string, source: string): string[] {
+  const handler = TOUCHES_KEYS.test(source)
+  return source.split('\n').map(line => line.trim()).filter(line => not line.startsWith('#') and (ANYWHERE.some(r => r.test(line)) or handler and IN_HANDLERS.some(r => r.test(line))))
+}
+test('no file but the list holds a key combination', () => {
+  const used = new Set<string>()
+  for file in filesIn('src').filter(f => /\.(vey|ts|tsx|js)$/.test(f) and f != 'src/kernel/shortcuts.vey') {
+    for line in keysIn(file, read(file)) {
+      const ok = ALLOWED.find(([f, text]) => f == file and line.includes(text))
+      assert.ok(ok, `${file} has a key of its own. Put it in src/kernel/shortcuts.vey:\n  ${line}`)
+      used.add(ok[0] + ok[1])
+    }
+  }
+  for [file, line] in ALLOWED { assert.ok(used.has(file + line), `not needed any more: ${file}: ${line}`) }
+})
+test('the scan sees a new key, however it is written', () => {
+  for line in ["if e.ctrlKey { save() }", "if event.code == 'KeyS' {", "if e.key == 's' {", "if 's' == e.key {", "if e.key.toLowerCase() == 's' {", "if e.key == 'F2' {", "if ['s', 'd'].includes(e.key) {", "const go = { s: save }[e.key]", "if 'sd'.includes(e.key) {", "if /^[sd]$/.test(e.key) {", "const k = e.key", "const { key } = e", "go[e.key]?.()", "useKey('s', save)"] {
+    assert.equal(keysIn('x', `window.addEventListener('keydown', e => {\n${line}\n})`).length, 1, line)
+  }
+  assert.deepEqual(keysIn('x', "onKeyDown={e => {\nif e.key == 'Escape' {\n}"), [], 'Escape on its own is no shortcut')
+})
+
+# ---------- 2. every key does what it did in 0.8.0, and nothing else does ----------
+const letters = 'abcdefghijklmnopqrstuvwxyz'
+const PLACES: [key: string, code: string][] = [
+  ...[...letters].flatMap((c): [string, string][] => [[c, `Key${c.toUpperCase()}`], [c.toUpperCase(), `Key${c.toUpperCase()}`], ['ж', `Key${c.toUpperCase()}`], [c, 'KeyQ']]),
+  ...[...'0123456789'].flatMap((c): [string, string][] => [[c, `Digit${c}`], ['¡', `Digit${c}`], [c, `Numpad${c}`]]),
+  ...['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Escape', 'Tab', 'Backspace', 'F5', 'F9', 'F10', 'ContextMenu'].map((k): [string, string] => [k, k]),
+  ['Enter', 'NumpadEnter'], ['/', 'Slash'], ['?', 'Slash'], ['/', 'Digit7'], ['/', 'NumpadDivide'], ['[', 'BracketLeft'], [' ', 'Space'], ['Dead', 'KeyN'], ['Unidentified', ''],
+]
+# Like a real KeyboardEvent, nothing is the object's own: a copy made with { ...event } would be empty.
+const real = (press: Press): Press => Object.create(press)
+const say = (e: Press) => `${e.ctrlKey ? 'Ctrl ' : ''}${e.metaKey ? 'Meta ' : ''}${e.altKey ? 'Alt ' : ''}${e.shiftKey ? 'Shift ' : ''}${e.key} (${e.code})`
+const PRESSES: Press[] = PLACES.flatMap(([key, code]) => Array.from({ length: 16 }, (_, held) => real({ key, code, ctrlKey: (held & 1) > 0, metaKey: (held & 2) > 0, altKey: (held & 4) > 0, shiftKey: (held & 8) > 0 })))
+# What the handlers of 0.8.0 checked, copied from there. Not from the list: it is what the list is measured against.
+const only = (e: Press) => e.altKey and not e.ctrlKey and not e.metaKey
+const BEFORE: Record<Handler, (e: Press) => string | null> = {
+  window: e => (e.metaKey or e.ctrlKey) and e.key.toLowerCase() == 'k' ? 'search'
+    : only(e) and e.code == 'KeyW' ? (e.shiftKey ? 'close-all' : 'close')
+    : only(e) and e.code == 'KeyM' ? 'close-minimized'
+    : only(e) and not e.shiftKey and e.code == 'ArrowLeft' ? 'left'
+    : only(e) and not e.shiftKey and e.code == 'ArrowRight' ? 'right' : null,
+  device: e => only(e) and not e.shiftKey ? (e.code == 'KeyH' ? 'home' : e.code == 'KeyL' ? 'lock' : null) : null,
+  icon: e => e.shiftKey and e.key == 'F10' ? 'app-menu' : null,
+  calendar: e => e.altKey or e.ctrlKey or e.metaKey ? null : e.key.toLowerCase() == 't' ? 'calendar-today' : e.key.toLowerCase() == 'n' ? 'calendar-new' : null,
+  notes: e => e.key == '/' and not e.metaKey and not e.ctrlKey and not e.altKey ? 'notes-search' : null,
+  line: e => {
+    const mod = e.metaKey or e.ctrlKey
+    return mod and e.altKey and not e.shiftKey and /^Digit[0-8]$/.test(e.code) ? 'notes-style'
+      : mod and not e.altKey and not e.shiftKey and e.key == 'Enter' ? 'notes-tick'
+      : e.altKey and not mod and not e.shiftKey and e.key == 'ArrowUp' ? 'notes-up'
+      : e.altKey and not mod and not e.shiftKey and e.key == 'ArrowDown' ? 'notes-down' : null
+  },
+  translate: e => e.key == 'Enter' and (e.metaKey or e.ctrlKey) ? 'translate' : null,
+  secondScreen: e => e.key == 'Escape' and e.shiftKey ? 'second-screen-leave' : null,
+}
+test('every handler answers every key press as in 0.8.0', () => {
+  for handler in Object.keys(HANDLERS) as Handler[] {
+    const seen = new Set<string>()
+    for e in PRESSES {
+      const got = pressed(handler, e)
+      assert.equal(got, BEFORE[handler](e), `${handler}: ${say(e)}`)
+      if got { seen.add(got) }
+    }
+    assert.deepEqual([...seen].sort(), [...HANDLERS[handler]].sort(), `${handler}: every shortcut was pressed`)
+  }
+})
+test('Home, Lock and the line styles go through the same list', () => {
+  const styles = ['text', 'h1', 'h2', 'h3', 'todo', 'bullet', 'number', 'quote', 'code']
+  for e in PRESSES {
+    assert.equal(deviceShortcut(e), BEFORE.device(e), say(e))
+    const was = BEFORE.line(e)
+    assert.deepEqual(shortcutFor(keyPress(e)), was == 'notes-style' ? { kind: 'type', type: styles[Number(e.code.slice(5))] } : was == 'notes-tick' ? { kind: 'tick' } : was ? { kind: 'move', by: was == 'notes-up' ? -1 : 1 } : null)
+    assert.equal(withModifier(e), e.altKey or e.ctrlKey or e.metaKey)
+  }
+  assert.ok(released({ code: 'KeyW' }, 'close') and not released({ code: 'AltLeft' }, 'close'))
+})
+test('every shortcut in the list has one handler, and the handler uses it', () => {
+  const handled = Object.values(HANDLERS).flat() as string[]
+  assert.equal(new Set(handled).size, handled.length)
+  assert.equal(new Set(ids(SHORTCUTS)).size, SHORTCUTS.length)
+  for s in SHORTCUTS {
+    const typed = s.keys.some(keys => keys.typed)
+    const outside = s.group == 'desktop' or s.group == 'browser'
+    assert.equal(handled.includes(s.id), not typed and not outside, s.id)
+    assert.equal(Boolean(s.xfce), s.group == 'desktop', s.id)
+    assert.equal(Boolean(s.command), s.group == 'browser', s.id)
+    if outside { assert.ok(not PRESSES.some(e => matches(e, s.id)), `${s.id}: a page never answers the keys of a Linux program`) }
+  }
+  const places: Record<Handler, string> = { window: 'src/kernel/windowKeys.vey', device: 'src/kernel/homeScreen.vey', icon: 'src/shell/ExpandView.vey', calendar: 'src/apps/Calendar.vey', notes: 'src/apps/PagesScreen.vey', line: 'src/kernel/pagesEditor.vey', translate: 'src/apps/TranslateText.vey', secondScreen: 'src/kernel/secondScreen.vey' }
+  for handler in Object.keys(places) as Handler[] { assert.ok(read(places[handler]).includes(`pressed('${handler}', `), handler) }
+  const app = read('src/kernel/windowKeys.vey')
+  assert.ok(read('src/App.vey').includes('windowKeys(here)'))
+  for id in HANDLERS.window { assert.ok(app.includes(`command == '${id}'`), `windowKeys.vey does nothing for ${id}`) }
+  for id in HANDLERS.calendar { assert.ok(read('src/apps/Calendar.vey').includes(`command == '${id}'`), id) }
+})
+test('what is typed in a line opens the menu and the links', () => {
+  assert.equal(shortcut('notes-menu').keys[0].typed, '/')
+  assert.notEqual(slashQuery('/'), null)
+  assert.equal(slashQuery('a/'), null)
+  const link = shortcut('notes-link').keys[0].typed!
+  assert.ok(linkQueryAt(link, link.length))
+  assert.ok(not linkQueryAt('[', 1))
+})
+
+# ---------- 3. the same keys in the Python and shell files ----------
+const desktopFiles = filesIn('linux/desktop').filter(f => not /\/vendor\/|\.(md|png|svg|json|desktop|css|html)$|__pycache__|\/test_/.test(f))
+const workspace = read('linux/desktop/workspace/veynor-workspace')
+test('Veynor Browser and the list have the same keys', () => {
+  const table = workspace.match(/\nBROWSER_KEYS = \(\n([\s\S]*?)\n\)\n/)![1].split('\n').map(line => {
+    const row = line.match(/^    \('([\w-]+)', '(\w*)', '(\w*)', \(((?:'\w+',? ?)+)\)\),$/)
+    assert.ok(row, `cannot read this row: ${line}`)
+    return JSON.stringify([row[1], row[2], row[3], [...row[4].matchAll(/'(\w+)'/g)].map(m => m[1])])
+  })
+  const listed = SHORTCUTS.flatMap(s => s.command ? s.keys.map(keys => JSON.stringify([s.command, ...keys.gtk!])) : [])
+  assert.deepEqual([...table].sort(), [...listed].sort())
+  # What the screen says is the key the Browser listens to.
+  const names: Record<string, string> = { plus: '+', minus: '-', left: 'ArrowLeft', right: 'ArrowRight', iso_left_tab: 'Tab', tab: 'Tab', f5: 'F5' }
+  for s in SHORTCUTS.filter(x => x.command) {
+    for keys in s.keys {
+      const [held, , [name]] = keys.gtk!
+      assert.equal(names[name] ?? name, keys.codes?.[0] ?? keys.key, s.id)
+      assert.deepEqual(keys.hold, [...(held ? [held] : []), ...(name == 'iso_left_tab' ? ['shift'] : [])], s.id)
+    }
+  }
+})
+test('the Browser checks no other key', () => {
+  const onKey = workspace.match(/\n    def on_key\([\s\S]*?(?=\n    def )/)![0]
+  # Word for word: a key that is not in the table would have to be added here.
+  assert.equal(onKey.trimEnd(), `
+    def on_key(self, _win, event):
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        alt = bool(event.state & Gdk.ModifierType.MOD1_MASK)
+        key = (Gdk.keyval_name(event.keyval) or '').lower()
+        held = {'ctrl': ctrl, 'alt': alt}
+        for command, hold, up, names in BROWSER_KEYS:
+            if key in names and held.get(hold, True) and not held.get(up, False):
+                return self.run_key(command)
+        return False`)
+  assert.equal(workspace.match(/keyval/g)!.length, 2, 'only on_key looks at keys')
+  for file in desktopFiles.filter(f => /workspace\//.test(f)) {
+    assert.doesNotMatch(read(file), /Gdk\.KEY_|AccelGroup|add_accelerator|accelerator_parse|set_accels_for_action/, file)
+  }
+  assert.equal([...workspace.matchAll(/connect\('key-(press|release)-event'/g)].length, 1)
+})
+test('the Super keys are the same in the installer, the keys script, the check and the list', () => {
+  const listed = SHORTCUTS.filter(s => s.xfce).map(s => s.xfce!)
+  const paths = listed.map(x => x.path).sort()
+  const script = [...read('linux/desktop/workspace/veynor-keys').matchAll(/^set_key '([^']+)' (\w+)$/gm)].map(m => ({ path: `/xfwm4/custom/${m[1]}`, runs: m[2] }))
+  assert.deepEqual(script, listed.filter(x => x.path.startsWith('/xfwm4/')))
+  const installer = read('linux/desktop/workspace/install-launchers.py')
+  const set = [...installer.matchAll(/^(?:UNDO_)?SHORTCUT = '([^']+)'/gm)].map(m => m[1])
+  assert.deepEqual(set, listed.filter(x => x.path.startsWith('/commands/')).map(x => x.path))
+  assert.match(installer, /pause = f'"\{LAUNCHER\}" gesture-cancel-and-pause'/)
+  assert.match(installer, /undo_cmd = f'"\{LAUNCHER\}" gesture-undo'/)
+  const check = [...workspace.match(/\nSUPER_KEYS = \{\n([\s\S]*?)\n\}\n/)![1].matchAll(/^    '(\w+)': \('([^']+)', f?'(?:"\{MYSELF\}" )?([\w-]+)'\),$/gm)]
+  assert.deepEqual(check.map(m => ({ path: m[2], runs: m[3] })), listed)
+  assert.deepEqual(check.map(m => m[1]), Object.keys(ALL_KEYS))
+  # Every shortcut path anywhere under linux/desktop is one of these.
+  const found = new Set(desktopFiles.flatMap(f => [...read(f).matchAll(/\/(?:commands|xfwm4)\/(?:custom|default)\/(?!\$\w)[^'"\s]+/g)].map(m => m[0])))
+  assert.deepEqual([...found].sort(), paths)
+  const users = desktopFiles.filter(f => read(f).includes('xfce4-keyboard-shortcuts')).map(f => f.split('/').pop())
+  assert.deepEqual(users.sort(), ['install-launchers.py', 'rollback-launchers.py', 'veynor-keys', 'veynor-workspace'], 'a new file that sets or reads desktop keys')
+})
+
+# ---------- 4. keys written in words ----------
+const KEY_WORDS = /(?:⌘|⌥|\b(?:Ctrl|Control|Cmd|Command|Alt|Option|Super|Shift)\b)(?:\s*(?:<\/kbd>)?\s*[+/]\s*(?:<kbd>)?\s*[\w⌘⌥↑↓]+)+|\bCtrl [A-Z]\b|⌘ ?[A-Z]\b|(['"`>])F\d+\b/
+test('no screen writes a key by hand', () => {
+  for file in filesIn('src').filter(f => /\.vey$/.test(f) and f != 'src/kernel/shortcuts.vey' and not /gestureSdk|useAppGestures/.test(f)) {
+    for line in read(file).split('\n').filter(l => not /^\s*(#|\*|\/\*|\/\/)/.test(l)) {
+      const hand = line.replace(/\s# .*$/, '').replaceAll('Alt+Tab', '').match(KEY_WORDS)   # Alt+Tab is the computer's own
+      assert.ok(not hand, `${file}: "${hand?.[0]}" must come from keysText()`)
+    }
+  }
+  for text in ['Press Alt+W', '<kbd>Super</kbd> + <kbd>G</kbd>', '⌘/Ctrl K', '⌘K', "'F10'", 'Ctrl K'] { assert.match(text, KEY_WORDS) }
+})
+test('the words in the Browser and the tour name the real keys', () => {
+  const tips = [...workspace.matchAll(/'([^'\n]+) \(((?:Ctrl|Alt|Shift|Super|F\d)[^)']*)\)'/g)]
+  assert.equal(tips.length, 7)
+  const about: Record<string, string> = { 'Back': 'browser-back', 'Forward': 'browser-forward', 'Reload': 'browser-reload', 'Bookmark this page': 'browser-bookmark', 'New tab': 'browser-new-tab', 'Close tab': 'browser-close-tab', 'Find on this page': 'browser-find' }
+  for [, what, keys] in tips { assert.ok(keysText(about[what], false).split(' or ').includes(keys), `${what} (${keys})`) }
+  assert.ok(SCREEN_STEPS.some(s => s.body.startsWith('Press Ctrl+K, or ⌘+K on a Mac')))
+  assert.ok(LINUX_STEPS.some(s => s.body.includes('The Windows key with the left or right arrow')))
+  assert.deepEqual([keysText('desktop-left', false), keysText('desktop-right', false)], ['Super+Left', 'Super+Right'])
+})
+test('keys have the names of this computer', () => {
+  assert.deepEqual(['search', 'close-all', 'left', 'notes-style', 'notes-up', 'second-screen-leave'].map(id => keysText(id, false)), ['Ctrl+K', 'Alt+Shift+W', 'Alt+Left', 'Ctrl+Alt+0 to 8', 'Alt+Up', 'Shift+Esc'])
+  assert.deepEqual(['search', 'close', 'notes-style', 'translate'].map(id => keysText(id, true)), ['⌘+K', 'Option+W', '⌘+Option+0 to 8', '⌘+Enter'])
+  assert.deepEqual(['browser-reload', 'browser-zoom-in', 'browser-previous-tab'].map(id => keysText(id, false)), ['Ctrl+R or F5', 'Ctrl+Plus', 'Ctrl+Shift+Tab'])
+  assert.deepEqual([ariaKeys('app-menu'), ariaKeys('notes-search')], ['Shift+F10', '/'])
+})
+
+# ---------- 5. only what works here ----------
+test('each device lists only its own keys', () => {
+  const pc = ids(shortcutsFor(PC)), linux = ids(shortcutsFor(LINUX))
+  assert.ok(not SHORTCUTS.some(s => pc.includes(s.id) and (s.group == 'desktop' or s.group == 'browser')))
+  for id in ['lock', 'home', 'close-minimized', 'left', 'right', 'second-screen-leave'] {
+    assert.ok(pc.includes(id), id)
+    assert.ok(not linux.includes(id), `${id} does nothing useful on installed Linux`)
+  }
+  for id in ['search', 'close', 'close-all', 'app-menu', 'browser-new-tab', 'desktop-left', 'gesture-undo', 'calendar-new', 'notes-style'] { assert.ok(linux.includes(id), id) }
+  assert.deepEqual(pc.filter(id => not ids(shortcutsFor({ ...PC, wide: false })).includes(id)), ['left', 'right'])
+  assert.ok(not ids(shortcutsFor({ ...PC, secondScreen: false })).includes('second-screen-leave'))
+  for g in GROUPS { assert.ok(SHORTCUTS.some(s => s.group == g.id), g.id) }
+  assert.match(GROUPS[0].note(LINUX), /not in other programs or in Veynor Browser/)
+  assert.match(GROUPS[0].note({ ...PC, mac: true }), /With Option, .* US keyboard/)
+})
+test('a Super key is listed only when the desktop says yes to it', () => {
+  const shown = (desktop: Here['desktop']) => shortcutsFor({ ...LINUX, desktop }).filter(s => s.group == 'desktop').map(s => s.id)
+  assert.deepEqual(shown(null), [])
+  assert.deepEqual(shown({ ...ALL_KEYS, left: false }), ['desktop-right', 'gesture-pause', 'gesture-undo'])
+  assert.deepEqual(shown({ left: true, right: false, pause: false, undo: false }), ['desktop-left'])
+  for bad in [null, undefined, 'yes', 7, [true, true]] { assert.equal(parseDesktopKeys(bad), null) }
+  assert.deepEqual(parseDesktopKeys({ left: true, right: 'true', pause: 1, extra: true }), { left: true, right: false, pause: false, undo: false })
+})
+
+# ---------- 6. search ----------
+test('Smart Search finds the section and each shortcut, and only ever opens Settings', () => {
+  const apps = [{ id: 'settings', name: 'Settings', icon: '' }]
+  const find = (query: string, shortcuts = shortcutsFor(LINUX)) => searchDocuments(buildSearchCatalog({ unlocked: true, linux: true, apps, shortcuts }), query)
+  assert.equal(find('shortcuts')[0].title, 'Keyboard shortcuts')
+  assert.equal(find('close window')[0].title, 'Close the app in front · Alt+W')
+  assert.equal(find('alt w')[0].title, 'Close the app in front · Alt+W')
+  assert.equal(find('ctrl shift tab')[0].title, 'Previous tab · Ctrl+Shift+Tab')
+  const rows = buildSearchCatalog({ unlocked: true, linux: true, apps, shortcuts: shortcutsFor(LINUX) }).filter(d => d.id.startsWith('shortcut:'))
+  assert.equal(rows.length, shortcutsFor(LINUX).length)
+  for d in rows { assert.deepEqual([d.appId, d.targetId, d.targetTool, d.category], ['settings', 'Keyboard shortcuts', undefined, 'settings']) }
+  assert.equal(settingsCategoryFor('Keyboard shortcuts'), 'apps')
+  assert.deepEqual(buildSearchCatalog({ unlocked: false, linux: true, apps, shortcuts: shortcutsFor(LINUX) }), [], 'locked: nothing')
+  assert.ok(not find('shortcuts', []).some(d => /shortcut/i.test(d.title)), 'touch only: no section and no rows')
+  assert.ok(not settingsDocuments(false, false, false).some(d => d.title == 'Keyboard shortcuts'))
+  assert.ok(settingsDocuments(false).some(d => d.title == 'Keyboard shortcuts'))
+})

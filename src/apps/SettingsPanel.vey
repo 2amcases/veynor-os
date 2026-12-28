@@ -19,6 +19,8 @@ import { BluetoothSection } from './BluetoothSettings'
 import { PrintersSection } from './PrinterSettings'
 import { NightLightSection } from './NightLightSettings'
 import { KeyboardSection } from './KeyboardSettings'
+import { ShortcutsSection } from './ShortcutSettings'
+import { hasKeyboard } from '../shell/shortcutsHere'
 import { SOSSettingsSection } from '../shell/SOS'
 import { OS_VERSION } from '../kernel/releaseCheck'
 import { openWelcomeTour } from '../kernel/welcomeTour'
@@ -142,6 +144,7 @@ export default fn Settings({ target }: AppProps) {
     </Section>
     </SettingsGroup>
     <SettingsGroup category="apps"><KeyboardSection /></SettingsGroup>
+    {hasKeyboard() and <SettingsGroup category="apps"><ShortcutsSection /></SettingsGroup>}
     <SettingsGroup category="appearance">
     <Section label="Home folders">
       <p className="muted small">Group apps into folders on your phone or tablet home screen.</p>

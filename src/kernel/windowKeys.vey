@@ -1,0 +1,67 @@
+import { deviceShortcut, sheetControls } from './homeScreen'
+import { pressed, released, shortcut, type Here, type Press } from './shortcuts'
+import { commands, system } from './system'
+
+# What the keys of a Veynor window do (App.vey listens). The keys, and where each one works, are in shortcuts.vey: a key
+# that is not listed on this device does nothing here either.
+type WindowPress = Press & { repeat: boolean; target: EventTarget | null; preventDefault(): void }
+
+export fn windowKeys(here: () => Here) {
+  const works = (id: string) => shortcut(id).works(here())
+  # Holding Alt+W repeats the key. One press is one close, so a held key can't
+  # close several apps or answer the close-all question by itself.
+  let wHeld = false
+  return {
+    letGo() { wHeld = false },
+    up(event: { code: string }) {
+      if released(event, 'close') { wHeld = false }
+    },
+    down(event: WindowPress) {
+      if system.get().locked {
+        return
+      }
+      const command = pressed('window', event)
+      if command == 'search' {
+        event.preventDefault()
+        commands.toggleSearch()
+      }
+      # No home bar or side button on a computer: one key goes home, one locks. On the Linux desktop neither does anything.
+      const action = deviceShortcut(event)
+      if action {
+        event.preventDefault()
+        if works(action) {
+          if action == 'lock' { sheetControls.closeControls(); commands.lock() } else { commands.goHome() }
+        }
+      }
+      # #74 Quick tab closer: the app in front, everything (asks first), or the minimized ones.
+      if command == 'close' or command == 'close-all' {
+        event.preventDefault()
+        if wHeld or event.repeat {
+          return
+        }
+        wHeld = true
+        if command == 'close-all' {
+          commands.confirmCloseAll()
+        } else {
+          const { focused } = system.get()
+          if focused {
+            commands.closeWindow(focused)
+          }
+        }
+      }
+      if command == 'close-minimized' {
+        event.preventDefault()
+        if works(command) { commands.closeMinimized() }
+      }
+      # One press, one move: a held key must not send the window back and forth. Linux has its own keys for this.
+      if (command == 'left' or command == 'right') and works(command) {
+        const { focused } = system.get()
+        const typing = event.target instanceof Element and event.target.closest('input, textarea, [contenteditable="true"]')
+        if focused and not typing {
+          event.preventDefault()
+          if not event.repeat { commands.snap(focused, command) }
+        }
+      }
+    },
+  }
+}

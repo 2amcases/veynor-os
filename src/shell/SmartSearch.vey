@@ -5,11 +5,13 @@ import { secureStorageFor, vaultOpen } from '../kernel/vault'
 import { calendarStore } from '../kernel/calendar'
 import { filesStore } from '../kernel/files'
 import { hasLinuxDesktop, hasNightLight } from './LinuxWorkspace'
+import { askDesktopKeys, desktopKeys, shortcutsHere } from './shortcutsHere'
 import { pagesStore } from '../kernel/pagesStore'
 import { flatNotes } from '../kernel/pagesCompat'
 import { buildSearchCatalog } from '../kernel/searchCatalog'
 import { Icon, hasIcon } from './icons'
 import { SEARCH_FILTERS, searchDocuments, type SearchFilter, type SearchResult } from '../kernel/search'
+import { keysText } from '../kernel/shortcuts'
 fn readCatalog() {
   const unlocked = not system.get().locked
   const privateContentAvailable = unlocked and vaultOpen()
@@ -17,6 +19,7 @@ fn readCatalog() {
     unlocked,
     linux: hasLinuxDesktop,
     nightLight: hasNightLight,
+    shortcuts: shortcutsHere(),
     apps: getRegisteredApps().map(app => hasLinuxDesktop and app.id == 'gesture-lab' ? { ...app, name: 'Gesture Control', desktopSetting: true } : app),
     notes: privateContentAvailable ? flatNotes(pagesStore.get().pages) : [],
     entries: privateContentAvailable ? secureStorageFor('journal').get('entries', []) : [],
@@ -85,11 +88,14 @@ export default fn SmartSearch() {
     const unsubscribeFiles = filesStore.subscribe(refresh)
     const unsubscribeEvents = calendarStore.subscribe(refresh)
     const unsubscribePages = pagesStore.subscribe(refresh)
+    const unsubscribeKeys = desktopKeys.subscribe(refresh)
+    askDesktopKeys()
     return () => {
       clearInterval(timer)
       unsubscribeFiles()
       unsubscribeEvents()
       unsubscribePages()
+      unsubscribeKeys()
     }
   }, [])
   useEffect(() => {
@@ -141,7 +147,7 @@ export default fn SmartSearch() {
     </button>)}</div>
     {canPlan and <button className="search-result search-plan" onClick={plan}><span className="search-result-icon" aria-hidden="true"><Icon name="assistant" size={20} /></span><span className="search-result-copy"><strong>Plan it: {goal}</strong><span>See the steps first. Nothing runs until you say so.</span></span></button>}
     {not results.length and not canPlan and <div className="search-empty"><span aria-hidden="true"><Icon name="search" size={40} weight={1.5} /></span><strong>{query.trim() ? 'Nothing found yet' : `No ${SEARCH_FILTERS.find(item => item.id == filter)?.label.toLowerCase()} yet`}</strong><p>Try a shorter word or a different category.{filter == 'files' and ' Import files in Files to search their names.'}</p></div>}
-    <footer className="search-footer"><span>↑ ↓ to select · Enter to open · Esc to close</span><kbd>⌘ / Ctrl K</kbd></footer>
+    <footer className="search-footer"><span>↑ ↓ to select · Enter to open · Esc to close</span><kbd>{keysText('search')}</kbd></footer>
   </div></dialog>
 }
 

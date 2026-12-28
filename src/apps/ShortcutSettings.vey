@@ -1,0 +1,19 @@
+import { GROUPS } from '../kernel/shortcuts'
+import { ShortcutKeys } from '../shell/ShortcutKeys'
+import { here, useShortcutsHere } from '../shell/shortcutsHere'
+import { Section } from './ui'
+
+# Settings → Sound & apps → Keyboard shortcuts: every shortcut that works on this device. The list is in kernel/shortcuts.vey.
+export fn ShortcutsSection() {
+  const list = useShortcutsHere()
+  const place = here()
+  return <Section label="Keyboard shortcuts">{GROUPS.map(group => {
+    const rows = list.filter(s => s.group == group.id)
+    const note = group.note(place)
+    return rows.length > 0 and <div className="keys-group" key={group.id}>
+      <h3>{group.name}</h3>
+      {note and <p className="muted small">{note}</p>}
+      <dl>{rows.map(s => <div key={s.id}><dt>{s.name}{s.detail and <span className="muted small">{s.detail}</span>}</dt><dd><ShortcutKeys id={s.id} /></dd></div>)}</dl>
+    </div>
+  })}</Section>
+}

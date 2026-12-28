@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject } from 'react'
 import { createPage, pagesStore, writePage } from '../kernel/pagesStore'
 import { saidMoved } from '../shell/TrashHost'
 import { onBeforeVaultClose } from '../kernel/vault'
 import { backlinks, childrenOf, deletePage, linkSuggestions, linksOf, moveBlock, newBlock, pagePath, pagePreview, removeBlock, resolveLink, setBlockType, toggleTodo, type Block, type BlockType, type Page } from '../kernel/pages'
-import { applyShortcut, applySlash, completeLink, ensureTrailingText, linkQueryAt, neighborId, numberOf, pressBackspaceAtStart, pressEnter, shortcutFor, slashMatches, slashQuery, typeInBlock, type EditResult } from '../kernel/pagesEditor'
+import { applyShortcut, applySlash, completeLink, ensureTrailingText, keyPress, linkQueryAt, neighborId, numberOf, pressBackspaceAtStart, pressEnter, shortcutFor, slashMatches, slashQuery, typeInBlock, type EditResult } from '../kernel/pagesEditor'
 import { folderIdOf, moveToFolder } from '../kernel/folders'
 import { isRow, isTopLevel, mergeDraft, togglePin } from '../kernel/notesView'
 import { makeDatabase, unmakeDatabase } from '../kernel/databases'
@@ -11,6 +11,8 @@ import { Icon } from '../shell/icons'
 import NoteInk from './NoteInk'
 import { RowProperties, TableView } from './DatabaseTable'
 import { FolderPicker, MenuButton, MenuItem } from './NotesMenu'
+import { SHORTCUTS } from '../kernel/shortcuts'
+import { ShortcutKeys } from '../shell/ShortcutKeys'
 
 # One open note. The first line is the title, the rest are blocks. What is typed
 # is held here and saved shortly after, and also the moment the note is left, the
@@ -342,11 +344,7 @@ export default fn NoteEditorPane({ id, narrow, backLabel, onOpen, flushRef }: Pr
         }} />
       </label>}
       {keysOpen and <section className="pg-shortcuts" aria-label="Keyboard shortcuts"><h2 className="pg-heading">Keyboard shortcuts</h2><dl>
-        <dt>⌘/Ctrl + Alt + 0 to 8</dt><dd>body, three headings, checklist, bulleted, numbered, quote, code</dd>
-        <dt>⌘/Ctrl + Enter</dt><dd>make a checklist line, or tick it</dd>
-        <dt>Alt + ↑ / ↓</dt><dd>move the line</dd>
-        <dt>/ and [[</dt><dd>line styles and note links</dd>
-        <dt>/ outside a text box</dt><dd>jump to search</dd>
+        {SHORTCUTS.filter(s => s.group == 'notes').map(s => <Fragment key={s.id}><dt><ShortcutKeys id={s.id} /></dt><dd>{s.name}{s.detail and ` (${s.detail.toLowerCase()})`}</dd></Fragment>)}
       </dl></section>}
     </div>
     {narrow and tools}
@@ -459,7 +457,7 @@ fn BlockEditor({ blocks, pages, blank, focus, setFocus, last, onTitle, onChange,
   }
   const keys = (e: KeyboardEvent<HTMLTextAreaElement>, block: Block) => {
     const el = e.currentTarget
-    const shortcut = shortcutFor({ key: e.key, code: e.code, mod: e.metaKey or e.ctrlKey, alt: e.altKey, shift: e.shiftKey })
+    const shortcut = shortcutFor(keyPress(e))
     if shortcut {
       e.preventDefault()
       apply(applyShortcut(blocks, block.id, shortcut))

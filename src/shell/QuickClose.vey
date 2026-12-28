@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { commands, getApp, system } from '../kernel/system'
 import { AppGlyph } from './icons'
-import { hasLinuxDesktop } from './LinuxWorkspace'
+import { ShortcutKeys } from './ShortcutKeys'
+import { useShortcutsHere } from './shortcutsHere'
 
 # #74 Quick tab closer. One place to see everything that's open and close it
 # in one tap: a single app, everything but this one, the minimized ones, or
@@ -9,6 +10,7 @@ import { hasLinuxDesktop } from './LinuxWorkspace'
 export fn QuickCloseList({ onDone }: { onDone?: () => void }) {
   const windows = system.use(s => s.windows)
   const focused = system.use(s => s.focused)
+  const keys = useShortcutsHere().filter(s => s.group == 'windows')
   const minimized = windows.filter(w => w.minimized).length
   const run = (fn: () => void) => {
     fn()
@@ -28,7 +30,8 @@ export fn QuickCloseList({ onDone }: { onDone?: () => void }) {
       <button className="btn ghost" disabled={not minimized} onClick={() => run(() => commands.closeMinimized())}>Close minimized{minimized ? ` (${minimized})` : ''}</button>
       <button className="btn danger" onClick={() => run(() => commands.closeAll())}>Close all</button>
     </div>)}
-    <p className="muted small quick-close-hint">Alt+W closes the app in front, Alt+Shift+W twice closes everything, Alt+M closes minimized apps. Undo from the toast. {hasLinuxDesktop ? 'Windows key' : 'Alt'}+Left or Right puts a window on half the screen.</p>
+    <p className="muted small quick-close-hint">Closed something by mistake? Press Undo in the message that appears.</p>
+    {keys.length > 0 and <dl className="quick-close-keys">{keys.map(s => <div key={s.id}><dt>{s.name}</dt><dd><ShortcutKeys id={s.id} /></dd></div>)}</dl>}
   </div>)
 }
 

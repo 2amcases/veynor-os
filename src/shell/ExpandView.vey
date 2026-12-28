@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
 import { createPressHold } from '../kernel/pressHold'
 import { Icon } from './icons'
+import { ariaKeys, keysText, pressed } from '../kernel/shortcuts'
 
 export fn useExpandView(onOpen: () => void) {
   const [expanded, setExpanded] = useState(false)
@@ -48,8 +49,8 @@ export fn useExpandView(onOpen: () => void) {
     'aria-haspopup': 'dialog',
     'aria-expanded': expanded,
     'aria-controls': expanded ? dialogId : undefined,
-    'aria-keyshortcuts': 'Shift+F10',
-    title: 'Tap to open · Hold or right-click to expand · Shift+F10',
+    'aria-keyshortcuts': ariaKeys('app-menu'),
+    title: `Tap to open · Hold or right-click to expand · ${keysText('app-menu')}`,
     onPointerDown: event => {
       if not event.isPrimary or event.button != 0 { return }
       gesture.start({ pointerId: event.pointerId, x: event.clientX, y: event.clientY })
@@ -69,7 +70,7 @@ export fn useExpandView(onOpen: () => void) {
       if not expanded { gesture.show() }
     },
     onKeyDown: event => {
-      if (event.shiftKey and event.key == 'F10') or event.key == 'ContextMenu' {
+      if pressed('icon', event) or event.key == 'ContextMenu' {
         event.preventDefault()
         gesture.show()
       } elif event.key == 'Enter' or event.key == ' ' {

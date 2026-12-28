@@ -1,3 +1,4 @@
+import { keysText } from './shortcuts'
 import type { ComponentType } from 'react'
 import { lazy } from 'react'
 import { createStore } from './store'
@@ -363,7 +364,7 @@ export const commands = {
     }
     # On the Linux desktop the other windows are outside this page, so it can't count them.
     const what = closeOthersRouter ? 'every Veynor window' : windows.length == 1 ? 'the 1 open app' : `all ${windows.length} open apps`
-    const ask = `Press Alt+Shift+W again to close ${what}`
+    const ask = `Press ${keysText('close-all')} again to close ${what}`
     if toast != ask {
       commands.toast(ask, { label: 'Close all', run: () => commands.confirmCloseAll() })
       return

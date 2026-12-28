@@ -1,5 +1,6 @@
 import { createStore } from './store'
 import { onOtherWindow, storageFor } from './storage'
+import { keysText } from './shortcuts'
 
 # Welcome tour: a few short steps, shown once to a new user and again from Settings → About.
 const NS = 'system.welcome-tour'
@@ -16,7 +17,7 @@ export const LINUX_STEPS: TourStep[] = [
 ]
 export const SCREEN_STEPS: TourStep[] = [
   { title: 'Your Home screen', body: 'Your apps live here. Click or tap one to open it.' },
-  { title: 'Find anything', body: 'Press Ctrl+K, or ⌘K on a Mac, to search apps, settings and the things you wrote.' },
+  { title: 'Find anything', body: `Press ${keysText('search', false)}, or ${keysText('search', true)} on a Mac, to search apps, settings and the things you wrote.` },
   { title: 'The control panel', body: 'Click the battery icon, or pull down from the top edge on a touchscreen, for brightness, sound and Focus.' },
   { title: 'Make it yours', body: 'Settings changes how Veynor looks and works. To see this tour again, open Settings, then About.' },
 ]

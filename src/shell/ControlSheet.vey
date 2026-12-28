@@ -8,6 +8,7 @@ import { connect, disconnect, vpn, vpnSupported } from '../kernel/vpn'
 import { antiSpy, setAntiSpy } from '../kernel/antiSpy'
 import { Icon } from './icons'
 import { SOSButton } from './SOS'
+import { keysText } from '../kernel/shortcuts'
 
 const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 
@@ -94,7 +95,7 @@ export default fn ControlSheet() {
       <div className="tile-row single" role="group" aria-label="Lock">
         <button className="tile wide" onClick={() => { sheetControls.closeControls(); commands.lock() }}>
           <Icon name="lock" size={22} /><span className="tile-name">Lock</span>
-          <span className="tile-sub">Lock now (on a computer: Alt+L; Alt+H goes home)</span>
+          <span className="tile-sub">{`Lock now (on a computer: ${keysText('lock')}; ${keysText('home')} goes home)`}</span>
         </button>
       </div>
       {spy.on and <p className="control-note" role="status">{spy.camera + spy.microphone == 0 ? 'No app has tried to use them.' : `Stopped ${spy.camera} camera and ${spy.microphone} microphone ${spy.camera + spy.microphone == 1 ? 'try' : 'tries'}.`} {spy.hostCut ? '' : 'This blocks every app in Veynor OS. Only the hardware shutters and mic switch stop a bug in the software.'}</p>}

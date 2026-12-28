@@ -1,0 +1,7 @@
+import { Fragment } from 'react'
+import { keyCaps, shortcut } from '../kernel/shortcuts'
+
+/** The keys of one shortcut, drawn as keys. */
+export fn ShortcutKeys({ id }: { id: string }) {
+  return <span className="keys">{shortcut(id).keys.map((keys, i) => <Fragment key={i}>{i > 0 and ' or '}{keyCaps(keys).map((cap, n) => <Fragment key={cap}>{n > 0 and '+'}<kbd>{cap}</kbd></Fragment>)}</Fragment>)}</span>
+}

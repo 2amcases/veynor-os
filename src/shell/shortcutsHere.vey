@@ -1,0 +1,50 @@
+import { useEffect } from 'react'
+import { formFactorFor, useFormFactor } from '../kernel/platform'
+import { supported } from '../kernel/secondScreenLink'
+import { onMac, parseDesktopKeys, shortcutsFor, type DesktopKeys, type Here, type Shortcut } from '../kernel/shortcuts'
+import { createStore } from '../kernel/store'
+import { system } from '../kernel/system'
+import { hasLinuxDesktop, postDesktop } from './LinuxWorkspace'
+
+# Which keyboard shortcuts work on this device, right now.
+# The page cannot read the Super keys, so it asks the Linux desktop. Without an answer they are not listed.
+export const desktopKeys = createStore<{ answer: DesktopKeys | null }>({ answer: null })
+let silence: ReturnType<typeof setTimeout> | undefined
+if hasLinuxDesktop {
+  window.addEventListener('veynor-keys', e => {
+    clearTimeout(silence)
+    desktopKeys.set({ answer: parseDesktopKeys((e as CustomEvent<unknown>).detail) })
+  })
+}
+export fn askDesktopKeys() {
+  if hasLinuxDesktop {
+    clearTimeout(silence)
+    silence = setTimeout(() => desktopKeys.set({ answer: null }), 5000)
+    postDesktop('keys-ask')
+  }
+}
+
+/** A phone or tablet with only a touch screen has no keys to press. */
+export const hasKeyboard = () => hasLinuxDesktop or not navigator.maxTouchPoints or matchMedia('(any-pointer: fine)').matches
+
+export const here = (): Here => ({
+  linux: hasLinuxDesktop,
+  mac: not hasLinuxDesktop and onMac(),
+  wide: formFactorFor(window.innerWidth) == 'desktop',
+  secondScreen: supported(),
+  desktop: desktopKeys.get().answer,
+})
+export const shortcutsHere = (): Shortcut[] => system.get().locked or not hasKeyboard() ? [] : shortcutsFor(here())
+
+/** The same list for a screen: it follows the window size, and asks the desktop again whenever the window comes to the front. */
+export fn useShortcutsHere(): Shortcut[] {
+  system.use(s => s.locked)
+  desktopKeys.use(s => s.answer)
+  useFormFactor()
+  useEffect(() => {
+    askDesktopKeys()
+    window.addEventListener('focus', askDesktopKeys)
+    return () => window.removeEventListener('focus', askDesktopKeys)
+  }, [])
+  return shortcutsHere()
+}

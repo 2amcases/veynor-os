@@ -11,7 +11,7 @@ export const SETTINGS_CATEGORIES = [
 export type SettingsCategory = typeof SETTINGS_CATEGORIES[number]['id']
 const GROUPS: Record<string, SettingsCategory> = {
   'Appearance': 'appearance', 'Accent color': 'appearance', 'App appearance': 'appearance', 'App icon style': 'appearance', 'Wallpaper': 'appearance', 'Music-reactive wallpaper': 'appearance', 'Music wallpaper': 'appearance', 'Home layout': 'appearance', 'Home folders': 'appearance',
-  'App volume': 'apps', 'Startup apps': 'apps', 'Keyboard': 'apps',
+  'App volume': 'apps', 'Startup apps': 'apps', 'Keyboard': 'apps', 'Keyboard shortcuts': 'apps',
   'Passcode': 'security', 'Emergency SOS': 'security', 'Auto-lock': 'security', 'Privacy · analytics': 'security', 'Privacy · app permissions': 'security',
   'Performance': 'performance', 'Performance limits': 'performance', 'Bottleneck check': 'performance', 'Refresh rate': 'performance', 'Night light': 'performance', 'E-ink display': 'performance', 'Driver updates': 'performance',
   'Storage': 'storage', 'Backup & restore': 'storage',

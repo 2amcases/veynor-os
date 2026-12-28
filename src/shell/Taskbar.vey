@@ -5,6 +5,7 @@ import { AppIcon, BatteryGlyph } from './Chrome'
 import { media, player } from '../kernel/media'
 import { QuickCloseButton } from './QuickClose'
 import { Icon } from './icons'
+import { keysText } from '../kernel/shortcuts'
 
 # Desktop taskbar: Start button, pinned + running apps, and the system tray.
 # Clicking an app opens it, restores it, or minimizes it if it's already on top.
@@ -39,7 +40,7 @@ export default fn Taskbar({ hosted = false }: { hosted?: boolean }) {
         <NowPlaying />
         <QuickCloseButton />
         <button className="menu-btn" onClick={() => commands.openApp('screen-recorder')} aria-label="Screen recording" title="Screen recording"><Icon name="screen-recorder" size={16} /></button>
-        <button className="menu-btn" onClick={() => commands.toggleSearch(true)} title="Smart Search · ⌘/Ctrl K" aria-label="Search"><Icon name="search" size={16} weight={2} /></button>
+        <button className="menu-btn" onClick={() => commands.toggleSearch(true)} title={`Smart Search · ${keysText('search')}`} aria-label="Search"><Icon name="search" size={16} weight={2} /></button>
         {not hosted and <><BatteryGlyph />
         <span className="tray-clock">
           <span>{now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import {
+import { keyCapture,
   checksum, codeProblem, createLimiter, fingerprintOf, isInput, packCode, pictureRect, readMessage, stateText, toHostPixels, toNormalized, unpackCode,
   verificationCode, writeMessage, CODE_MAX_AGE_MS, MAX_TEXT,
 } from '../src/kernel/secondScreen'
@@ -129,4 +129,21 @@ test('a real-sized connection description is squeezed to a copyable size and sti
   const code = await packCode('offer', big, NOW)
   assert.ok(code.length < big.length / 2, `code ${code.length} should be far smaller than ${big.length}`)
   assert.deepEqual(await unpackCode(code, NOW), { ok: true, kind: 'offer', sdp: big })
+})
+
+test('Shift+Esc leaves the keyboard capture and lets go of every key that is down on the other device', () => {
+  const sent: string[] = []
+  let left = 0
+  const key = keyCapture(m => { if m.t == 'key' { sent.push(`${m.a} ${m.key}${m.mods.shift ? ' shift' : ''}`) } }, () => { left++ })
+  const press = (key: string, code: string, shiftKey = false) => ({ key, code, shiftKey, ctrlKey: false, altKey: false, metaKey: false })
+  key('down', press('Escape', 'Escape')); key('up', press('Escape', 'Escape'))
+  assert.deepEqual([sent.splice(0), left], [['down Escape', 'up Escape'], 0], 'Escape alone still goes to the other device')
+  key('down', press('Shift', 'ShiftLeft', true)); key('down', press('A', 'KeyA', true)); key('up', press('a', 'KeyA')); key('down', press('W', 'KeyW', true)); key('down', press('W', 'KeyW', true))
+  sent.length = 0
+  key('down', press('Escape', 'Escape', true))
+  assert.deepEqual([sent.splice(0), left], [['up Shift', 'up W'], 1], 'A was already up; W once; Escape itself is not sent')
+  key('down', press('Escape', 'Escape', true))
+  assert.deepEqual([sent, left], [[], 2], 'nothing left to let go of')
+  key('down', press('b', 'KeyB'))
+  assert.deepEqual(sent, ['down b'], 'after a click on the picture it types there again')
 })

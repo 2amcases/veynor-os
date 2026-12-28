@@ -6,10 +6,11 @@ import { SETTINGS_CATEGORIES, settingsCategoryFor, type SettingsCategory } from 
 import { searchDocuments, type SearchDocument } from '../kernel/search'
 import { settingsDocuments } from '../kernel/searchCatalog'
 import { hasLinuxDesktop, hasNightLight } from '../shell/LinuxWorkspace'
+import { hasKeyboard } from '../shell/shortcutsHere'
 const CategoryContext = createContext<SettingsCategory>('appearance')
 
 # Each result says which category it is in; Accessibility has its own tab.
-const SETTINGS_DOCS: SearchDocument[] = settingsDocuments(hasLinuxDesktop, hasNightLight).map(item => ({ ...item, subtitle: item.targetTool ? 'Accessibility' : SETTINGS_CATEGORIES.find(c => c.id == settingsCategoryFor(item.title))?.name ?? 'Settings' }))
+const SETTINGS_DOCS: SearchDocument[] = settingsDocuments(hasLinuxDesktop, hasNightLight, hasKeyboard()).map(item => ({ ...item, subtitle: item.targetTool ? 'Accessibility' : SETTINGS_CATEGORIES.find(c => c.id == settingsCategoryFor(item.title))?.name ?? 'Settings' }))
 
 # The search box in Settings: finds a setting and goes to it.
 export fn SettingsSearch({ idPrefix = 'settings' }: { idPrefix?: string }) {
@@ -61,6 +62,8 @@ export fn SettingsLayout({ children, target, initialCompact = false }: { childre
   const [compact, setCompact] = useState(initialCompact)
   const [detail, setDetail] = useState(!!target)
   const root = useRef<HTMLDivElement>(null)
+  # The narrow layout scrolls somewhere else, and starts at the top. Go back to the section that was just asked for.
+  useEffect(() => { root.current?.querySelector('.search-revealed')?.scrollIntoView({ block: 'start' }) }, [compact])
   useEffect(() => {
     const node = root.current
     if not node or typeof ResizeObserver == 'undefined' {

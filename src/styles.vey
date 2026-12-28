@@ -1021,7 +1021,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .toast-action { color: var(--accent); font-weight: 600; white-space: nowrap; }
 .quick-close-anchor { position: relative; }
 .quick-close-count { font-size: 10px; margin-left: 3px; opacity: 0.8; }
-.quick-close-pop { position: absolute; right: 0; bottom: 36px; width: min(340px, calc(100vw - 24px)); padding: 12px; border-radius: 16px; background: var(--mat-pop); backdrop-filter: blur(30px); -webkit-backdrop-filter: blur(30px); border: 1px solid var(--hairline); box-shadow: 0 20px 60px rgba(0,0,0,0.5); z-index: 1002; animation: pop 0.15s; text-align: left; font-size: 14px; }
+.quick-close-pop { position: absolute; right: 0; bottom: 36px; max-height: calc(100vh - 90px); overflow-y: auto; width: min(340px, calc(100vw - 24px)); padding: 12px; border-radius: 16px; background: var(--mat-pop); backdrop-filter: blur(30px); -webkit-backdrop-filter: blur(30px); border: 1px solid var(--hairline); box-shadow: 0 20px 60px rgba(0,0,0,0.5); z-index: 1002; animation: pop 0.15s; text-align: left; font-size: 14px; }
 .quick-close-rows { display: flex; flex-direction: column; gap: 4px; max-height: 40vh; overflow-y: auto; }
 .quick-close-row { display: flex; align-items: center; justify-content: space-between; border-radius: 10px; padding: 2px 4px 2px 8px; }
 .quick-close-row.active { background: var(--w10); }
@@ -1029,6 +1029,23 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .quick-close-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .quick-close-actions .btn { font-size: 13px; padding: 7px 12px; }
 .quick-close-hint { margin-top: 10px; }
+
+/* Keyboard shortcuts: Settings, the Quick close popover, and keys inside a sentence. */
+.keys { white-space: nowrap; }
+.keys kbd { display: inline-block; min-width: 1.9em; padding: 1px 6px; margin: 0 2px; font: 12px/1.5 var(--font); text-align: center; color: var(--text); background: var(--fill); border: 1px solid var(--hairline); border-radius: 6px; }
+.keys-group + .keys-group { margin-top: 22px; }
+.keys-group h3 { margin: 0 0 4px; font-size: 15px; }
+.keys-group dl, .quick-close-keys { margin: 0; }
+.keys-group dl > div, .quick-close-keys > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; }
+.keys-group dl > div { padding: 8px 0; border-bottom: 1px solid var(--hairline); }
+.keys-group dl > div:last-child { border-bottom: 0; }
+.keys-group dt { flex: 1 1 180px; font-size: 14px; }
+.keys-group dt .muted { display: block; }
+.keys-group dd, .quick-close-keys dd { margin: 0 0 0 auto; color: var(--muted); }
+.quick-close-keys { margin-top: 10px; font-size: 12px; }
+.quick-close-keys > div { padding: 3px 0; flex-wrap: nowrap; }
+.os.eink .keys kbd { color: #000; background: #fff; border-color: #000; }
+.second-screen-controls { flex-wrap: wrap; border-radius: 12px; margin-bottom: 10px; }
 .switcher-actions { display: flex; gap: 10px; margin-bottom: 8px; }
 .os.reduce-transparency .quick-close-pop { background: var(--solid); }
 .os.eink .quick-close-pop { background: #fff !important; color: #000; border: 1px solid #000; }

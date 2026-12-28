@@ -1,4 +1,5 @@
 import { createStore } from './store'
+import { pressed, type Press } from './shortcuts'
 import { storageFor } from './storage'
 
 # Home screen layout. The home screen is yours to arrange: show or hide the date and time, show or hide the quick
@@ -115,7 +116,4 @@ export fn opensControls(startY: number, dx: number, dy: number): boolean {
  * Keyboard shortcuts for a computer, where there is no home bar to swipe and no side button: Alt+H goes home, Alt+L locks.
  * Alt only (no Ctrl, Command or Shift), so it never steals a browser shortcut. Uses the physical key, so it works on any keyboard layout.
  */
-export fn deviceShortcut(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; code: string }): 'home' | 'lock' | null {
-  if not e.altKey or e.ctrlKey or e.metaKey or e.shiftKey { return null }
-  return e.code == 'KeyH' ? 'home' : e.code == 'KeyL' ? 'lock' : null
-}
+export const deviceShortcut = (e: Omit<Press, 'key'>) => pressed('device', e as Press)   # both go by place, so the key name is not needed

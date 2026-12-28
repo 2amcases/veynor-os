@@ -343,6 +343,26 @@ def web_page(uri):
     return not (local and port in (47653, 47654))
 
 
+# Every key of Veynor Browser: command, what must be held, what must be up, the GTK names of the key (small letters).
+# Settings and Smart Search list them from src/kernel/shortcuts.vey; test/shortcuts.test.vey compares the two.
+BROWSER_KEYS = (
+    ('new-tab', 'ctrl', 'alt', ('t',)),
+    ('close-tab', 'ctrl', 'alt', ('w',)),
+    ('address', 'ctrl', 'alt', ('l',)),
+    ('reload', 'ctrl', 'alt', ('r',)),
+    ('reload', '', '', ('f5',)),
+    ('find', 'ctrl', 'alt', ('f',)),
+    ('bookmark', 'ctrl', 'alt', ('d',)),
+    ('next-tab', 'ctrl', '', ('tab',)),
+    ('previous-tab', 'ctrl', '', ('iso_left_tab',)),
+    ('zoom-in', 'ctrl', '', ('plus', 'equal', 'kp_add')),
+    ('zoom-out', 'ctrl', '', ('minus', 'kp_subtract')),
+    ('zoom-reset', 'ctrl', '', ('0',)),
+    ('back', 'alt', '', ('left',)),
+    ('forward', 'alt', '', ('right',)),
+)
+
+
 class Browser:
     """The browser window: tabs, an address bar, bookmarks and downloads."""
     def __init__(self, app):
@@ -678,26 +698,30 @@ class Browser:
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
         alt = bool(event.state & Gdk.ModifierType.MOD1_MASK)
         key = (Gdk.keyval_name(event.keyval) or '').lower()
+        held = {'ctrl': ctrl, 'alt': alt}
+        for command, hold, up, names in BROWSER_KEYS:
+            if key in names and held.get(hold, True) and not held.get(up, False):
+                return self.run_key(command)
+        return False
+
+    def run_key(self, command):
+        """Does what a key in BROWSER_KEYS says. False: there was nothing to do it to, so the page gets the key."""
         view = self.view()
-        zoom = {'plus': .1, 'equal': .1, 'kp_add': .1, 'minus': -.1, 'kp_subtract': -.1}
-        keys = {'t': self.new_tab, 'w': lambda: view and self.close_tab(view), 'l': self.entry.grab_focus, 'r': self.reload,
-                'f': self.start_find, 'd': self.toggle_mark}
-        if ctrl and not alt and key in keys:
-            keys[key]()
-        elif ctrl and key in ('tab', 'iso_left_tab') and self.tabs.get_n_pages():
-            step = -1 if key == 'iso_left_tab' else 1
-            self.tabs.set_current_page((self.tabs.get_current_page() + step) % self.tabs.get_n_pages())
-        elif ctrl and key in zoom and view:
-            view.set_zoom_level(min(3, max(.5, view.get_zoom_level() + zoom[key])))
-        elif ctrl and key == '0' and view:
-            view.set_zoom_level(1)
-        elif alt and key in ('left', 'right') and view:
-            view.go_back() if key == 'left' else view.go_forward()
-        elif key == 'f5':
-            self.reload()
-        else:
+        always = {'new-tab': self.new_tab, 'close-tab': lambda: view and self.close_tab(view), 'address': self.entry.grab_focus,
+                  'reload': self.reload, 'find': self.start_find, 'bookmark': self.toggle_mark}
+        in_tab = {'next-tab': lambda: self.step_tab(1), 'previous-tab': lambda: self.step_tab(-1),
+                  'zoom-in': lambda: self.zoom(view, .1), 'zoom-out': lambda: self.zoom(view, -.1),
+                  'zoom-reset': lambda: view.set_zoom_level(1), 'back': lambda: view.go_back(), 'forward': lambda: view.go_forward()}
+        if command in in_tab and not view:
             return False
+        (always.get(command) or in_tab[command])()
         return True
+
+    def step_tab(self, step):
+        self.tabs.set_current_page((self.tabs.get_current_page() + step) % self.tabs.get_n_pages())
+
+    def zoom(self, view, step):
+        view.set_zoom_level(min(3, max(.5, view.get_zoom_level() + step)))
 
 
 class Workspace(Gtk.Application):
@@ -713,6 +737,7 @@ class Workspace(Gtk.Application):
         self.printers_lock = threading.Lock()
         self.night_asked = waiting_line.Queue()
         self.night_worker = None
+        self.keys_asked = set()
         self.printers_found = {}
         self.printers_busy = ''
         self.printers_asked = 0
@@ -1075,6 +1100,8 @@ class Workspace(Gtk.Application):
                     Gio.DesktopAppInfo.new(app_id).launch([], None)
                 except (GLib.Error, AttributeError) as error:
                     print(f'Veynor could not launch {app_id}: {error}', file=sys.stderr)
+        elif message == 'keys-ask' and tool != HUD:
+            self.keys_ask(tool)
         elif tool == 'settings' and message.startswith('password-change:'):
             self.password_change(message[len('password-change:'):])
         elif tool == 'settings' and message == 'password-policy':
@@ -1248,6 +1275,29 @@ class Workspace(Gtk.Application):
             win.get_child().evaluate_javascript(
                 f"window.dispatchEvent(new CustomEvent('veynor-nightlight', {{detail: {json.dumps(state)}}}))", -1, None, None, None, None, None)
         return False
+
+    # ── Keyboard shortcuts (Settings and Smart Search) ──
+    def keys_ask(self, tool):
+        """Tells the window that asked which Super keys work now. It only reads, and says only yes or no."""
+        if tool in self.keys_asked:
+            return   # still looking: that answer is for this question too
+        self.keys_asked.add(tool)
+        def deliver(state):
+            self.keys_asked.discard(tool)
+            win = self.windows.get(tool)
+            if state is not None and win is not None:
+                win.get_child().evaluate_javascript(
+                    f"window.dispatchEvent(new CustomEvent('veynor-keys', {{detail: {json.dumps(state)}}}))", -1, None, None, None, None, None)
+            return False
+        def work():
+            state = None
+            try:
+                state = super_keys()
+            except OSError as error:
+                print(f'Veynor: keyboard shortcuts: {error}', file=sys.stderr)
+            finally:
+                GLib.idle_add(deliver, state)   # without an answer the page lists none of them
+        threading.Thread(target=work, daemon=True).start()
 
     # ── Printers (Settings → Connected services) ──
     # The page gets names, addresses to read and random ids. It never sends an address: only an id from the last
@@ -2072,6 +2122,33 @@ def run_host_action(req):
         code, _, _ = run_cmd(['bluetoothctl', '--timeout', '15', verb, mac], 20)
         return code == 0, {'connect': 'Connected.', 'disconnect': 'Disconnected.', 'remove': 'Removed.'}[verb] if code == 0 else f'Could not {verb}.'
     return False, 'That action is not allowed.'
+
+
+# ── Keyboard shortcuts ──
+# The keys Veynor sets in Xfce (veynor-keys and install-launchers.py): where each one is kept, and what it must run.
+MYSELF = Path.home() / '.local' / 'bin' / 'veynor-workspace'
+SUPER_KEYS = {
+    'left': ('/xfwm4/custom/<Super>Left', 'tile_left_key'),
+    'right': ('/xfwm4/custom/<Super>Right', 'tile_right_key'),
+    'pause': ('/commands/custom/<Super>g', f'"{MYSELF}" gesture-cancel-and-pause'),
+    'undo': ('/commands/custom/<Super>z', f'"{MYSELF}" gesture-undo'),
+}
+
+
+def super_keys():
+    """Which of them work right now: still set to Veynor's own action, and not also given to something else."""
+    code, out, error = run_cmd(['xfconf-query', '-c', 'xfce4-keyboard-shortcuts', '-l', '-v'], 5)
+    if code != 0 and 'does not exist' not in error:
+        raise OSError('Xfce did not say what its keys do')   # not the same as a free key
+    keys = {path: runs.strip() for path, _, runs in (line.partition(' ') for line in out.splitlines())} if code == 0 else {}
+    def works(path, runs):
+        other = path.replace('/xfwm4/', '/commands/') if path.startswith('/xfwm4/') else path.replace('/commands/', '/xfwm4/')
+        # The window manager keeps one key per action, and which one is luck.
+        twice = path.startswith('/xfwm4/') and any(p != path and p.startswith('/xfwm4/custom/') and r == runs for p, r in keys.items())
+        return keys.get(path) == runs and other not in keys and not twice
+    state = {name: works(path, runs) for name, (path, runs) in SUPER_KEYS.items()}
+    state['undo'] = state['undo'] and Workspace.HAND_BIN.is_file()
+    return state
 
 
 # ── Night light ──

@@ -215,23 +215,103 @@ check "with no other desktop, the login screen starts Xfce (only then)" bash -c 
 check "the file Settings runs as admin is installed for root only, and the old copy goes" bash -c 'grep -q "sudo install -o root -g root -m 755 .*veynor-password-policy\" /usr/local/lib/veynor/" "$1" && grep -q "rm -f \"\$LIN/veynor-password-policy\"" "$1"' _ "$HERE/veynor-install.sh"
 
 echo "── Half-screen window keys"
-newhome 12; K="$T/bin12"; D12="$T/xf12"; mkdir -p "$K" "$D12"
-# A pretend xfconf that keeps each setting in a file.
+K="$T/bin12"; mkdir -p "$K"
+# A pretend xfconf: one file with "path value" lines ($STORE), and a log of every change in the order it came.
 cat > "$K/xfconf-query" <<'X'
 #!/bin/bash
-while [ $# -gt 0 ]; do case "$1" in -p) p=${2//\//_}; shift;; -s) v=$2; shift;; -r) r=1;; -c|-t) shift;; esac; shift; done
-if [ -n "${r:-}" ]; then rm -f "$STORE/$p"; elif [ -n "${v:-}" ]; then echo "$v" > "$STORE/$p"; else cat "$STORE/$p" 2>/dev/null; fi
+[ -z "${XF_BROKEN:-}" ] || { echo "Failed to init libxfconf: no answer" >&2; exit 1; }
+do=read
+while [ $# -gt 0 ]; do case "$1" in -p) p=$2; shift;; -s) do=set; v=$2; shift;; -r) do=reset;; -l) do=list;; -c|-t) shift;; esac; shift; done
+has() { grep -qF -- "$p " "$STORE"; }
+# XF_STOP=3: the third change and everything after it fails.
+if [ $do = set ] || [ $do = reset ]; then [ -z "${XF_STOP:-}" ] || [ "$(wc -l < "$STORE.log")" -lt $((XF_STOP - 1)) ] || exit 1; fi
+without() { grep -vF -- "$p " "$STORE" > "$STORE.next"; cat "$STORE.next" > "$STORE"; }
+case $do in
+  list)  [ -s "$STORE" ] || { echo 'Channel "xfce4-keyboard-shortcuts" does not exist.' >&2; exit 1; }
+         while read -r path value; do printf '%-45s %s\n' "$path" "$value"; done < "$STORE" ;;
+  reset) has || exit 1; without; echo "- $p" >> "$STORE.log" ;;
+  set)   without; echo "$p $v" >> "$STORE"; echo "+ $p $v" >> "$STORE.log" ;;
+  read)  has && grep -F -- "$p " "$STORE" | cut -d' ' -f2- ;;
+esac
 X
 chmod +x "$K/xfconf-query"
-keys() { HOME="$H" XDG_CONFIG_HOME= STORE="$D12" PATH="$K:$PATH" sh "$ROOT/linux/desktop/workspace/veynor-keys" "$@"; }
-key12() { cat "$D12/_$1" 2>/dev/null; }
-keys >/dev/null; keys >/dev/null
-check "Windows key + arrows put a window on half the screen" [ "$(key12 'xfwm4_custom_<Super>Left') $(key12 'xfwm4_custom_<Super>Right')" = "tile_left_key tile_right_key" ]
-check "running it twice notes each key once" [ "$(wc -l < "$H/.config/veynor/keys" | tr -d ' ')" = 2 ]
-echo close_window_key > "$D12/_xfwm4_custom_<Super>Right"; keys --undo >/dev/null
-check "undo takes only Veynor's own key away" [ ! -e "$D12/_xfwm4_custom_<Super>Left" -a "$(key12 'xfwm4_custom_<Super>Right')" = close_window_key ]
-rm -f "$D12"/*; echo firefox > "$D12/_commands_custom_<Super>Left"; keys >/dev/null
-check "a key someone already uses stays theirs" [ ! -e "$D12/_xfwm4_custom_<Super>Left" -a "$(key12 'xfwm4_custom_<Super>Right')" = tile_right_key ]
+keys() { HOME="$H" XDG_CONFIG_HOME= STORE="$XF" PATH="$K:$PATH" "$SH12" "$ROOT/linux/desktop/workspace/veynor-keys" "$@"; }
+N12=0; W=/xfwm4/custom
+# Every case has its own home and its own keys. Give the keys Xfce starts with as "key action".
+desk() { N12=$((N12 + 1)); H="$T/home12-$N12"; NOTES="$H/.config/veynor"; XF="$T/xf12-$N12"; mkdir -p "$NOTES"; : > "$XF"; : > "$XF.log"; for k in "$@"; do echo "$k" >> "$XF"; done; }
+ours() { printf '%s\n' '<Super>Left tile_left_key' '<Super>Right tile_right_key' > "$NOTES/keys"; sed "s|^|$W/|" "$NOTES/keys" >> "$XF"; }
+is() { [ "$(grep -F -- "$1 " "$XF" | cut -d' ' -f2-)" = "$2" ]; }   # is <path> <value>, or '' for not there
+now12() { sort "$XF"; }
+halves() { is "$W/<Super>Left" tile_left_key && is "$W/<Super>Right" tile_right_key && [ "$(grep -cE '^/xfwm4/custom/.* tile_(left|right)_key$' "$XF")" = 2 ]; }
+notes() { [ "$(cat "$NOTES/$1" 2>/dev/null)" = "$2" ]; }
+PAD=("$W/<Super>KP_Left tile_left_key" "$W/<Super>KP_Right tile_right_key" "$W/<Super>KP_Home tile_up_left_key")
+GONE="- $W/<Super>KP_Left
+- $W/<Super>KP_Right"
+OURS="+ $W/<Super>Left tile_left_key
++ $W/<Super>Right tile_right_key"
+for SH12 in sh $(command -v dash); do   # Debian's sh is dash
+desk; keys >/dev/null; keys >/dev/null
+check "$SH12: Windows key + arrows put a window on half the screen" halves
+check "$SH12: running it twice notes each key once" notes keys '<Super>Left tile_left_key
+<Super>Right tile_right_key'
+STORE="$XF" "$K/xfconf-query" -p "$W/<Super>Right" -s close_window_key; keys --undo >/dev/null
+check "$SH12: undo takes only Veynor's own key away" [ "$(now12)" = "$W/<Super>Right close_window_key" ]
+
+desk "${PAD[@]}"; before=$(now12); keys >/dev/null
+check "$SH12: a new desktop: only the arrows have the two actions" halves
+check "$SH12: other number pad keys stay" is "$W/<Super>KP_Home" tile_up_left_key
+check "$SH12: ours are written after the number pad keys are gone" [ "$(cat "$XF.log")" = "$GONE
+$OURS" ]
+was=$(cat "$XF.log"); keys >/dev/null
+check "$SH12: a second run changes nothing" [ "$(cat "$XF.log")" = "$was" ]
+check "$SH12: and notes the freed keys once" notes keys-freed '<Super>KP_Left tile_left_key
+<Super>KP_Right tile_right_key'
+keys --undo >/dev/null
+check "$SH12: undo puts everything back exactly" [ "$(now12)" = "$before" -a ! -e "$NOTES/keys" -a ! -e "$NOTES/keys-freed" ]
+keys --undo >/dev/null; check "$SH12: a second undo changes nothing" [ "$(now12)" = "$before" ]
+
+desk "${PAD[@]}"; ours; keys >/dev/null
+check "$SH12: update from 0.2.9 to 0.8.0: ours go, number pad keys go, ours are written again" [ "$(cat "$XF.log")" = "- $W/<Super>Left
+- $W/<Super>Right
+$GONE
+$OURS" ]
+check "$SH12: and both arrows work" halves
+was=$(cat "$XF.log"); keys >/dev/null; check "$SH12: only once" [ "$(cat "$XF.log")" = "$was" ]
+keys --undo >/dev/null; check "$SH12: undo after an update puts Xfce's keys back" [ "$(now12)" = "$before" ]
+
+r=0
+for n in 1 2 3 4 5 6; do
+  desk "${PAD[@]}"; ours; XF_STOP=$n keys >/dev/null 2>&1 && r="$n did not stop"
+  keys >/dev/null; halves || r="$n: not repaired"
+  keys --undo >/dev/null; [ "$(now12)" = "$before" ] || r="$n: undo"
+done
+check "$SH12: an update that stops at any step is finished by the next run ($r)" [ "$r" = 0 ]
+r=0
+for n in 1 2 3 4; do
+  desk "${PAD[@]}"; keys >/dev/null; : > "$XF.log"; XF_STOP=$n keys --undo >/dev/null 2>&1 && r="$n did not stop"
+  keys --undo >/dev/null; [ "$(now12)" = "$before" -a ! -e "$NOTES/keys" -a ! -e "$NOTES/keys-freed" ] || r="$n: not finished"
+done
+check "$SH12: an undo that stops at any step can be run again ($r)" [ "$r" = 0 ]
+
+OWN="$W/<Primary><Alt>Left tile_left_key"
+desk "${PAD[@]}" "$OWN"; keys >/dev/null
+check "$SH12: an own key for the same action stays, and nothing on that side changes" [ "$(grep -c ' tile_left_key$' "$XF")" = 2 -a "$(grep -cF "$W/<Super>Left " "$XF")" = 0 ]
+check "$SH12: the other side is set as always" [ "$(grep ' tile_right_key$' "$XF")" = "$W/<Super>Right tile_right_key" ]
+desk "${PAD[@]}" "$OWN"; ours; keys >/dev/null
+check "$SH12: update with an own key: ours makes room for it" [ "$(grep -cF "$W/<Super>Left " "$XF")" = 0 -a "$(grep -cF "$OWN" "$XF")" = 1 -a "$(cat "$NOTES/keys")" = '<Super>Right tile_right_key' ]
+desk "${PAD[@]}"; keys >/dev/null; echo "$OWN" >> "$XF"; keys --undo >/dev/null
+check "$SH12: undo does not bring back a number pad key that would break an own key" [ "$(grep ' tile_left_key$' "$XF")" = "$OWN" -a "$(grep ' tile_right_key$' "$XF")" = "$W/<Super>KP_Right tile_right_key" ]
+
+desk "${PAD[@]}" "/commands/custom/<Super>Left firefox" "$W/<Super>Right close_window_key"; before2=$(now12); keys >/dev/null
+check "$SH12: keys someone already uses stay theirs, the number pad too" [ "$(now12)" = "$before2" -a ! -s "$XF.log" -a ! -e "$NOTES/keys-freed" ]
+desk "$W/<Super>KP_Left maximize_window_key"; keys >/dev/null
+check "$SH12: a number pad key with another job stays" is "$W/<Super>KP_Left" maximize_window_key
+check "$SH12: and the arrow is set" is "$W/<Super>Left" tile_left_key
+desk "${PAD[@]}" "$W/<Super>Left tile_left_key"; keys >/dev/null
+check "$SH12: Super+Left set by the person is not Veynor's: nothing changes there" [ "$(grep -c ' tile_left_key$' "$XF")" = 2 -a "$(cat "$NOTES/keys")" = '<Super>Right tile_right_key' ]
+desk "${PAD[@]}"; ours; before2=$(now12); XF_BROKEN=1 keys >/dev/null 2>&1; r=$?; XF_BROKEN=1 keys --undo >/dev/null 2>&1
+check "$SH12: no answer from Xfce changes nothing and forgets nothing" [ $r -ne 0 -a "$(now12)" = "$before2" -a "$(wc -l < "$NOTES/keys" | tr -d ' ')" = 2 ]
+done
 check "the keys are in the download, set at first login and removed again" bash -c 'grep -q veynor-keys "$1/build-release.sh" && grep -q "veynor-keys\"$" "$1/veynor-first-login" && grep -q "veynor-keys\" --undo" "$1/veynor-install.sh"' _ "$HERE"
 # Web links: our browser only when the computer has none, and never instead of one someone chose.
 D13=$(mktemp -d); mkdir -p "$D13/bin" "$D13/none"; for c in sh cat grep sed mkdir dirname rm; do ln -s "$(command -v $c)" "$D13/bin/$c"; done

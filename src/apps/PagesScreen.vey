@@ -13,6 +13,7 @@ import { EmptyState, WorkspaceContext } from './ui'
 import { Icon } from '../shell/icons'
 import NoteEditorPane from './NoteEditorPane'
 import { FolderPicker, MenuButton, MenuItem } from './NotesMenu'
+import { ariaKeys, pressed } from '../kernel/shortcuts'
 
 # The Notes screen: folders, the list of notes, and the open note. How many of
 # the three show at once depends on the width of this window, not of the screen.
@@ -103,7 +104,7 @@ export default fn PagesScreen({ target, windowId }: AppProps) {
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName
-      if e.key == '/' and not e.metaKey and not e.ctrlKey and not e.altKey and tag != 'INPUT' and tag != 'TEXTAREA' and tag != 'SELECT' and search.current?.offsetParent {
+      if pressed('notes', e) and tag != 'INPUT' and tag != 'TEXTAREA' and tag != 'SELECT' and search.current?.offsetParent {
         e.preventDefault()
         search.current.focus()
       }
@@ -305,7 +306,7 @@ fn NoteList({ view, viewName, query, setQuery, searchRef, selected, onOpen, chan
       <p>{count} {count == 1 ? 'note' : 'notes'}</p>
     </header>
     {view.kind != 'bin' and <label className="nt-search"><Icon name="search" size={16} />
-      <input ref={searchRef} type="search" aria-label="Search notes" aria-keyshortcuts="/" placeholder="Search" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+      <input ref={searchRef} type="search" aria-label="Search notes" aria-keyshortcuts={ariaKeys('notes-search')} placeholder="Search" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
         if e.key == 'Escape' {
           setQuery('')
           e.currentTarget.blur()

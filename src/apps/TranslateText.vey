@@ -7,6 +7,7 @@ import { LANGUAGES, langName, onDeviceAvailable, translate, type Engine } from '
 import { canListen, canSpeak, listen, speak } from '../kernel/speech'
 import { AppPage, Section } from './ui'
 import { Icon } from '../shell/icons'
+import { pressed } from '../kernel/shortcuts'
 interface Saved { id: string; from: string; to: string; source: string; result: string; at: number }
 const store = secureStorageFor('translate')
 const history = createStore<{ items: Saved[]; from: string; to: string }>({ items: [], from: 'auto', to: 'es' })
@@ -104,7 +105,7 @@ export default fn Translate({ appId }: AppProps) {
       <LangSelect label="To" value={to} onChange={v => setLangs(from, v)} />
     </div>
     <textarea className="field translate-box" rows={4} placeholder="Type or paste text" value={text} maxLength={5000} onChange={e => setText(e.target.value)} onKeyDown={e => {
-      if e.key == 'Enter' and (e.metaKey or e.ctrlKey) {
+      if pressed('translate', e) {
         void run()
       }
     }} />

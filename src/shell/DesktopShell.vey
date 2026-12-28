@@ -7,6 +7,7 @@ import DesktopHome from './DesktopHome'
 import { Icon } from './icons'
 import { SOSButton } from './SOS'
 import { Mark2AM } from './Logo2AM'
+import { keysText } from '../kernel/shortcuts'
 
 # Desktop: menu bar, draggable/resizable windows, and a taskbar with a Start menu.
 export default fn DesktopShell() {
@@ -19,7 +20,7 @@ export default fn DesktopShell() {
         <Mark2AM size={18} className="menu-logo" />
         <span>{focusedApp?.name ?? 'Desktop'}</span>
       </span>
-      <span className="menu-right"><ShareDot /><SOSButton /><button className="menu-btn" onClick={() => commands.toggleSearch(true)} title="Smart Search · ⌘/Ctrl K"><Icon name="search" size={13} weight={2.25} /> Search</button></span>
+      <span className="menu-right"><ShareDot /><SOSButton /><button className="menu-btn" onClick={() => commands.toggleSearch(true)} title={`Smart Search · ${keysText('search')}`}><Icon name="search" size={13} weight={2.25} /> Search</button></span>
     </div>
     <div className="desktop-area" onPointerDown={e => {
       if e.target == e.currentTarget {

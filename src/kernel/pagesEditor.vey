@@ -3,6 +3,7 @@
 # Pure functions on plain data, so the keyboard behaviour is tested without a screen.
 import { blockFromShortcut, insertBlock, moveBlock, newBlock, removeBlock, setBlockType, toggleTodo, updateBlockText, type Block, type BlockType, type Page } from './pages'
 import { childrenOf } from './pages'
+import { pressed, variant, type Press } from './shortcuts'
 
 # What an edit leaves behind: the new blocks, and which block to put the
 # cursor in afterwards (null = leave the cursor where it is).
@@ -202,31 +203,25 @@ export fn treeRows(pages: Page[], expanded: Set<string>): TreeRow[] {
 }
 
 # ---------- desktop keyboard shortcuts (stage 6) ----------
-# "mod" is Cmd on a Mac and Ctrl elsewhere. Option/Alt is used with it so the
+# The keys are in shortcuts.vey. "mod" is Cmd on a Mac and Ctrl elsewhere. Option/Alt is used with it so the
 # browser keeps its own shortcuts (Cmd+B, Cmd+N and so on are left alone).
-#   mod+Alt+0 text, mod+Alt+1/2/3 headings, mod+Alt+4 to-do, mod+Alt+5 bullet,
-#   mod+Alt+6 numbered, mod+Alt+7 quote, mod+Alt+8 code
-#   mod+Enter ticks a to-do (or turns the block into one)
-#   Alt+Up / Alt+Down moves the block
 export interface KeyPress { key: string; code: string; mod: boolean; alt: boolean; shift: boolean }
+export const keyPress = (e: Press): KeyPress => ({ key: e.key, code: e.code, mod: e.metaKey or e.ctrlKey, alt: e.altKey, shift: e.shiftKey })
 export type Shortcut = { kind: 'type'; type: BlockType } | { kind: 'tick' } | { kind: 'move'; by: -1 | 1 }
 
-const DIGIT_TYPES: Record<string, BlockType> = { Digit0: 'text', Digit1: 'h1', Digit2: 'h2', Digit3: 'h3', Digit4: 'todo', Digit5: 'bullet', Digit6: 'number', Digit7: 'quote', Digit8: 'code' }
+# In the order of the keys of 'notes-style'.
+const LINE_STYLES: BlockType[] = ['text', 'h1', 'h2', 'h3', 'todo', 'bullet', 'number', 'quote', 'code']
 
 export fn shortcutFor(press: KeyPress): Shortcut | null {
-  if press.mod and press.alt and not press.shift and press.code in DIGIT_TYPES {
-    return { kind: 'type', type: DIGIT_TYPES[press.code] }
+  const e = { key: press.key, code: press.code, ctrlKey: press.mod, metaKey: false, altKey: press.alt, shiftKey: press.shift }
+  const command = pressed('line', e)
+  if command == 'notes-style' {
+    return { kind: 'type', type: LINE_STYLES[variant(e, command)] }
   }
-  if press.mod and not press.alt and not press.shift and press.key == 'Enter' {
+  if command == 'notes-tick' {
     return { kind: 'tick' }
   }
-  if press.alt and not press.mod and not press.shift and press.key == 'ArrowUp' {
-    return { kind: 'move', by: -1 }
-  }
-  if press.alt and not press.mod and not press.shift and press.key == 'ArrowDown' {
-    return { kind: 'move', by: 1 }
-  }
-  return null
+  return command ? { kind: 'move', by: command == 'notes-up' ? -1 : 1 } : null
 }
 
 # Runs a shortcut on one block. Anything that makes no sense (moving the top

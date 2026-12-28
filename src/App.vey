@@ -6,7 +6,7 @@ import { device, refreshDevice } from './kernel/quickControls'
 import { ensurePasscode, needsPasscode } from './kernel/security'
 import { antiTheft } from './kernel/antiTheft'
 import { track } from './kernel/analytics'
-import { formFactorFor, setBatteryInterval, useBattery, useFormFactor } from './kernel/platform'
+import { setBatteryInterval, useBattery, useFormFactor } from './kernel/platform'
 import { APPS } from './apps/registry'
 import { WALLPAPERS, LIGHT_WALLPAPERS } from './shell/wallpapers'
 import { accentTokens, resolveScheme, useDeviceDark } from './kernel/theme'
@@ -26,7 +26,8 @@ import CalendarAlerts from './shell/CalendarAlerts'
 import TrashHost from './shell/TrashHost'
 import GestureOverlay from './shell/GestureOverlay'
 import WelcomeTour from './shell/WelcomeTour'
-import { deviceShortcut, sheetControls } from './kernel/homeScreen'
+import { windowKeys } from './kernel/windowKeys'
+import { here } from './shell/shortcutsHere'
 import ReactiveWallpaper, { MusicGlow } from './shell/ReactiveWallpaper'
 import { startMusicVisual } from './kernel/musicVisual'
 import { BootSplash, useBootDone } from './shell/Logo2AM'
@@ -186,65 +187,14 @@ export default fn App() {
     }
   }, [ready, locked])
   useEffect(() => {
-    # Holding Alt+W repeats the key. One press is one close, so a held key can't
-    # close several apps or answer the close-all question by itself.
-    let wHeld = false
-    const releaseW = (event: Event) => {
-      if event.type == 'blur' or (event as KeyboardEvent).code == 'KeyW' {
-        wHeld = false
-      }
-    }
-    const shortcut = (event: KeyboardEvent) => {
-      if system.get().locked {
-        return
-      }
-      if (event.metaKey or event.ctrlKey) and event.key.toLowerCase() == 'k' {
-        event.preventDefault()
-        commands.toggleSearch()
-      }
-      # No home bar or side button on a computer: Alt+H goes home, Alt+L locks.
-      const action = deviceShortcut(event)
-      if action {
-        event.preventDefault()
-        if action == 'lock' { if not hasLinuxDesktop { sheetControls.closeControls(); commands.lock() } } else { commands.goHome() }
-      }
-      # #74 Quick tab closer: Alt+W closes the app in front, Alt+Shift+W everything (asks first), Alt+M the minimized ones.
-      if event.altKey and not event.ctrlKey and not event.metaKey and event.code == 'KeyW' {
-        event.preventDefault()
-        if wHeld or event.repeat {
-          return
-        }
-        wHeld = true
-        if event.shiftKey {
-          commands.confirmCloseAll()
-        } else {
-          const { focused } = system.get()
-          if focused {
-            commands.closeWindow(focused)
-          }
-        }
-      }
-      if event.altKey and not event.ctrlKey and not event.metaKey and event.code == 'KeyM' {
-        event.preventDefault()
-        commands.closeMinimized()
-      }
-      # One press, one move: a held key must not send the window back and forth. Linux has its own keys for this.
-      if not hasLinuxDesktop and event.altKey and not event.shiftKey and not event.ctrlKey and not event.metaKey and (event.code == 'ArrowLeft' or event.code == 'ArrowRight') {
-        const { focused } = system.get()
-        const typing = event.target instanceof Element and event.target.closest('input, textarea, [contenteditable="true"]')
-        if focused and formFactorFor(window.innerWidth) == 'desktop' and not typing {
-          event.preventDefault()
-          if not event.repeat { commands.snap(focused, event.code == 'ArrowLeft' ? 'left' : 'right') }
-        }
-      }
-    }
-    window.addEventListener('keydown', shortcut)
-    window.addEventListener('keyup', releaseW)
-    window.addEventListener('blur', releaseW)
+    const keys = windowKeys(here)
+    window.addEventListener('keydown', keys.down)
+    window.addEventListener('keyup', keys.up)
+    window.addEventListener('blur', keys.letGo)
     return () => {
-      window.removeEventListener('keydown', shortcut)
-      window.removeEventListener('keyup', releaseW)
-      window.removeEventListener('blur', releaseW)
+      window.removeEventListener('keydown', keys.down)
+      window.removeEventListener('keyup', keys.up)
+      window.removeEventListener('blur', keys.letGo)
     }
   }, [])
 

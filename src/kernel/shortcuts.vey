@@ -1,0 +1,187 @@
+# Every Veynor keyboard shortcut, in one list. Handlers ask pressed() or matches() and hold no keys of their own; Settings,
+# Smart Search, tooltips and hints read the same entries. test/shortcuts.test.vey fails when a key exists in only one
+# place, also for the keys in linux/desktop (Veynor Browser and the Super keys).
+
+/** The parts of a key press a shortcut looks at. A real KeyboardEvent fits. */
+export interface Press { key: string; code: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }
+/** mod is Ctrl or the Mac command key: both work everywhere. ctrl and super belong to the Linux programs. */
+export type Mod = 'mod' | 'ctrl' | 'alt' | 'shift' | 'super'
+export interface Keys {
+  /** Must be held. Every other one must be up, unless it is in `any`. */
+  hold: Mod[];
+  /** Makes no difference. */
+  any?: Mod[];
+  /** The letter or name that was typed. */
+  key?: string;
+  /** The place on the keyboard, the same on every layout. More than one: each does its own variant. */
+  codes?: string[];
+  /** Typed into the text, not pressed as a key. */
+  typed?: string;
+  /** How the key is called on the screen, when that is not its own name. */
+  show?: string;
+  /** Veynor Browser: what must be held, what must be up, and the names GTK has for the key. */
+  gtk?: [held: string, up: string, names: string[]];
+}
+export type GroupId = 'windows' | 'desktop' | 'browser' | 'calendar' | 'notes' | 'translate' | 'second-screen'
+export interface DesktopKeys { left: boolean; right: boolean; pause: boolean; undo: boolean }
+/** Where Veynor runs right now. */
+export interface Here {
+  linux: boolean;
+  mac: boolean;
+  /** Wide enough for the desktop layout. */
+  wide: boolean;
+  secondScreen: boolean;
+  /** What the Linux desktop said about its own keys. No answer is null. */
+  desktop: DesktopKeys | null;
+}
+export interface Shortcut {
+  id: string;
+  group: GroupId;
+  name: string;
+  detail?: string;
+  /** More words to find it by. */
+  words: string;
+  keys: Keys[];
+  works: (here: Here) => boolean;
+  /** Xfce: the setting that holds the key, and what it must run. */
+  xfce?: { path: string; runs: string };
+  /** Veynor Browser: the command in its own table. */
+  command?: string;
+}
+
+const always = () => true
+const preview = (here: Here) => not here.linux
+const linux = (here: Here) => here.linux
+const half = (here: Here) => not here.linux and here.wide
+
+export const SHORTCUTS: Shortcut[] = [
+  { id: 'search', group: 'windows', name: 'Open or close Smart Search', words: 'find', keys: [{ hold: ['mod'], any: ['alt', 'shift'], key: 'k' }], works: always },
+  { id: 'close', group: 'windows', name: 'Close the app in front', words: 'window quit', keys: [{ hold: ['alt'], codes: ['KeyW'] }], works: always },
+  { id: 'close-all', group: 'windows', name: 'Close every Veynor app (press twice)', words: 'all windows quit', keys: [{ hold: ['alt', 'shift'], codes: ['KeyW'] }], works: always },
+  # Not on the Linux desktop: a window would only be minimized inside its own page, where nobody sees it. Alt+H and then
+  # Alt+M closed the window that way. windowKeys.vey asks the same rule.
+  { id: 'close-minimized', group: 'windows', name: 'Close minimized apps', words: 'windows quit', keys: [{ hold: ['alt'], any: ['shift'], codes: ['KeyM'] }], works: preview },
+  { id: 'home', group: 'windows', name: 'Go to the Home screen', words: 'minimize all windows desktop', keys: [{ hold: ['alt'], codes: ['KeyH'] }], works: preview },
+  { id: 'lock', group: 'windows', name: 'Lock Veynor', words: 'passcode screen', keys: [{ hold: ['alt'], codes: ['KeyL'] }], works: preview },
+  { id: 'left', group: 'windows', name: 'Put the window on the left half', words: 'snap tile split screen', keys: [{ hold: ['alt'], codes: ['ArrowLeft'] }], works: half },
+  { id: 'right', group: 'windows', name: 'Put the window on the right half', words: 'snap tile split screen', keys: [{ hold: ['alt'], codes: ['ArrowRight'] }], works: half },
+  # On the Linux desktop the only app icons are those under Settings, App icon style.
+  { id: 'app-menu', group: 'windows', name: 'Preview an app', detail: 'With its icon selected', words: 'expand menu right click', keys: [{ hold: ['shift'], any: ['mod', 'alt'], key: 'F10' }], works: always },
+
+  { id: 'desktop-left', group: 'desktop', name: 'Put the window in front on the left half', words: 'snap tile split screen windows key', keys: [{ hold: ['super'], codes: ['ArrowLeft'] }], works: here => here.linux and here.desktop?.left == true, xfce: { path: '/xfwm4/custom/<Super>Left', runs: 'tile_left_key' } },
+  { id: 'desktop-right', group: 'desktop', name: 'Put the window in front on the right half', words: 'snap tile split screen windows key', keys: [{ hold: ['super'], codes: ['ArrowRight'] }], works: here => here.linux and here.desktop?.right == true, xfce: { path: '/xfwm4/custom/<Super>Right', runs: 'tile_right_key' } },
+  { id: 'gesture-pause', group: 'desktop', name: 'Pause hand gestures', words: 'cancel stop camera windows key', keys: [{ hold: ['super'], key: 'g' }], works: here => here.linux and here.desktop?.pause == true, xfce: { path: '/commands/custom/<Super>g', runs: 'gesture-cancel-and-pause' } },
+  { id: 'gesture-undo', group: 'desktop', name: 'Undo the last window action made by a gesture', words: 'hand windows key', keys: [{ hold: ['super'], key: 'z' }], works: here => here.linux and here.desktop?.undo == true, xfce: { path: '/commands/custom/<Super>z', runs: 'gesture-undo' } },
+
+  { id: 'browser-new-tab', group: 'browser', name: 'New tab', words: 'open', keys: [{ hold: ['ctrl'], key: 't', gtk: ['ctrl', 'alt', ['t']] }], works: linux, command: 'new-tab' },
+  { id: 'browser-close-tab', group: 'browser', name: 'Close the tab', words: '', keys: [{ hold: ['ctrl'], key: 'w', gtk: ['ctrl', 'alt', ['w']] }], works: linux, command: 'close-tab' },
+  { id: 'browser-address', group: 'browser', name: 'Go to the address box', words: 'url bar link', keys: [{ hold: ['ctrl'], key: 'l', gtk: ['ctrl', 'alt', ['l']] }], works: linux, command: 'address' },
+  { id: 'browser-reload', group: 'browser', name: 'Reload the page', words: 'refresh', keys: [{ hold: ['ctrl'], key: 'r', gtk: ['ctrl', 'alt', ['r']] }, { hold: [], key: 'F5', gtk: ['', '', ['f5']] }], works: linux, command: 'reload' },
+  { id: 'browser-find', group: 'browser', name: 'Find on this page', words: 'search text', keys: [{ hold: ['ctrl'], key: 'f', gtk: ['ctrl', 'alt', ['f']] }], works: linux, command: 'find' },
+  { id: 'browser-bookmark', group: 'browser', name: 'Bookmark this page', words: 'star save favorite', keys: [{ hold: ['ctrl'], key: 'd', gtk: ['ctrl', 'alt', ['d']] }], works: linux, command: 'bookmark' },
+  { id: 'browser-next-tab', group: 'browser', name: 'Next tab', words: 'switch', keys: [{ hold: ['ctrl'], key: 'Tab', gtk: ['ctrl', '', ['tab']] }], works: linux, command: 'next-tab' },
+  { id: 'browser-previous-tab', group: 'browser', name: 'Previous tab', words: 'switch last', keys: [{ hold: ['ctrl', 'shift'], key: 'Tab', gtk: ['ctrl', '', ['iso_left_tab']] }], works: linux, command: 'previous-tab' },
+  { id: 'browser-zoom-in', group: 'browser', name: 'Make the page bigger', words: 'zoom in', keys: [{ hold: ['ctrl'], key: '+', show: 'Plus', gtk: ['ctrl', '', ['plus', 'equal', 'kp_add']] }], works: linux, command: 'zoom-in' },
+  { id: 'browser-zoom-out', group: 'browser', name: 'Make the page smaller', words: 'zoom out', keys: [{ hold: ['ctrl'], key: '-', show: 'Minus', gtk: ['ctrl', '', ['minus', 'kp_subtract']] }], works: linux, command: 'zoom-out' },
+  { id: 'browser-zoom-reset', group: 'browser', name: 'Normal page size', words: 'zoom reset 100', keys: [{ hold: ['ctrl'], key: '0', gtk: ['ctrl', '', ['0']] }], works: linux, command: 'zoom-reset' },
+  { id: 'browser-back', group: 'browser', name: 'Back', words: 'previous page', keys: [{ hold: ['alt'], codes: ['ArrowLeft'], gtk: ['alt', '', ['left']] }], works: linux, command: 'back' },
+  { id: 'browser-forward', group: 'browser', name: 'Forward', words: 'next page', keys: [{ hold: ['alt'], codes: ['ArrowRight'], gtk: ['alt', '', ['right']] }], works: linux, command: 'forward' },
+
+  { id: 'calendar-today', group: 'calendar', name: 'Go to today', words: 'calendar', keys: [{ hold: [], any: ['shift'], key: 't' }], works: always },
+  { id: 'calendar-new', group: 'calendar', name: 'New event', words: 'calendar add', keys: [{ hold: [], any: ['shift'], key: 'n' }], works: always },
+
+  { id: 'notes-search', group: 'notes', name: 'Search your notes', detail: 'Outside a text box', words: 'find', keys: [{ hold: [], any: ['shift'], key: '/' }], works: always },
+  { id: 'notes-menu', group: 'notes', name: 'Open the line style menu', detail: 'At the start of a line', words: 'notes block menu heading list', keys: [{ hold: [], typed: '/' }], works: always },
+  { id: 'notes-link', group: 'notes', name: 'Link another note', detail: 'While typing in a note', words: 'notes page', keys: [{ hold: [], typed: '[[' }], works: always },
+  { id: 'notes-style', group: 'notes', name: 'Change the line style', detail: 'Text, three headings, checklist, bullets, numbers, quote, code', words: 'notes block', keys: [{ hold: ['mod', 'alt'], codes: ['Digit0', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8'], show: '0 to 8' }], works: always },
+  { id: 'notes-tick', group: 'notes', name: 'Make a checklist line, or tick it', words: 'notes todo check done', keys: [{ hold: ['mod'], key: 'Enter' }], works: always },
+  { id: 'notes-up', group: 'notes', name: 'Move the line up', words: 'notes', keys: [{ hold: ['alt'], key: 'ArrowUp' }], works: always },
+  { id: 'notes-down', group: 'notes', name: 'Move the line down', words: 'notes', keys: [{ hold: ['alt'], key: 'ArrowDown' }], works: always },
+
+  { id: 'translate', group: 'translate', name: 'Translate the text', words: 'language', keys: [{ hold: ['mod'], any: ['alt', 'shift'], key: 'Enter' }], works: always },
+
+  { id: 'second-screen-leave', group: 'second-screen', name: 'Stop typing on the other device', words: 'keyboard capture leave release', keys: [{ hold: ['shift'], any: ['mod', 'alt'], key: 'Escape' }], works: here => here.secondScreen },
+]
+
+export const shortcut = (id: string): Shortcut => {
+  const found = SHORTCUTS.find(s => s.id == id)
+  if not found { throw new Error(`No shortcut called ${id}`) }
+  return found
+}
+
+# ---------- from a key press to a command ----------
+
+fn fits(e: Press, keys: Keys): boolean {
+  const held: [Mod, boolean][] = [['mod', e.ctrlKey or e.metaKey], ['alt', e.altKey], ['shift', e.shiftKey]]
+  if held.some(([mod, down]) => not keys.any?.includes(mod) and down != keys.hold.includes(mod)) {
+    return false
+  }
+  return keys.codes ? keys.codes.includes(e.code) : keys.key != undefined and e.key.toLowerCase() == keys.key.toLowerCase()
+}
+# The keys of the Linux programs are handled there, never by a page.
+const byPage = (s: Shortcut) => s.group != 'desktop' and s.group != 'browser'
+
+/** Is this key press that shortcut? */
+export fn matches(e: Press, id: string): boolean {
+  const s = shortcut(id)
+  return byPage(s) and s.keys.some(keys => fits(e, keys))
+}
+/** Which of its keys was pressed, for a shortcut with several places on the keyboard. -1 when none. */
+export fn variant(e: Press, id: string): number {
+  return matches(e, id) ? shortcut(id).keys[0].codes?.indexOf(e.code) ?? -1 : -1
+}
+/** Was the key of this shortcut let go? The other keys don't matter: they can be up already. */
+export const released = (e: { code: string }, id: string) => shortcut(id).keys.some(keys => keys.codes?.includes(e.code))
+
+/** What each handler listens to. */
+export const HANDLERS = {
+  window: ['search', 'close', 'close-all', 'close-minimized', 'left', 'right'],
+  device: ['home', 'lock'],
+  icon: ['app-menu'],
+  calendar: ['calendar-today', 'calendar-new'],
+  notes: ['notes-search'],
+  line: ['notes-style', 'notes-tick', 'notes-up', 'notes-down'],
+  translate: ['translate'],
+  secondScreen: ['second-screen-leave'],
+} as const
+export type Handler = keyof typeof HANDLERS
+/** The command a key press means for one handler, or null. */
+export const pressed = <H extends Handler>(handler: H, e: Press): typeof HANDLERS[H][number] | null => HANDLERS[handler].find(id => matches(e, id)) ?? null
+
+/** A letter with Ctrl, Alt or the command key belongs to someone else. */
+export const withModifier = (e: Press) => e.altKey or e.ctrlKey or e.metaKey
+
+# ---------- on the screen ----------
+
+export const onMac = () => typeof navigator != 'undefined' and /Macintosh|iPhone|iPad/.test(navigator.userAgent)
+const KEY_NAMES: Record<string, string> = { ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', Escape: 'Esc' }
+const modName = (mod: Mod, mac: boolean) => mod == 'mod' ? (mac ? '⌘' : 'Ctrl') : mod == 'alt' ? (mac ? 'Option' : 'Alt') : mod == 'ctrl' ? 'Ctrl' : mod == 'shift' ? 'Shift' : 'Super'
+/** The words on the keys, in the order to press them. */
+export fn keyCaps(keys: Keys, mac = onMac()): string[] {
+  const key = keys.show ?? keys.typed ?? keys.key ?? keys.codes?.[0].replace(/^(Key|Digit)/, '') ?? ''
+  return [...keys.hold.map(mod => modName(mod, mac)), KEY_NAMES[key] ?? (key.length == 1 ? key.toUpperCase() : key)]
+}
+/** "Alt+W", or "Ctrl+R or F5". */
+export const keysText = (id: string, mac = onMac()) => shortcut(id).keys.map(keys => keyCaps(keys, mac).join('+')).join(' or ')
+/** The same for screen readers (aria-keyshortcuts), which have their own names. */
+export const ariaKeys = (id: string) => shortcut(id).keys.map(keys => [...keys.hold.map(mod => ({ mod: 'Control', ctrl: 'Control', alt: 'Alt', shift: 'Shift', super: 'Meta' })[mod]), keys.key ?? ''].join('+')).join(' ')
+
+export const GROUPS: { id: GroupId; name: string; note: (here: Here) => string }[] = [
+  { id: 'windows', name: 'Veynor windows', note: here => `${here.linux ? 'These work in Veynor windows, not in other programs or in Veynor Browser. ' : ''}With ${here.mac ? 'Option' : 'Alt'}, press the key that has that letter on a US keyboard.` },
+  { id: 'desktop', name: 'Linux desktop', note: () => 'These also work outside Veynor, in most programs. Super is the Windows key.' },
+  { id: 'browser', name: 'Veynor Browser', note: () => 'These work while Veynor Browser is in front.' },
+  { id: 'calendar', name: 'Calendar', note: () => 'Press the letter on its own, outside a text box.' },
+  { id: 'notes', name: 'Notes', note: () => 'For 0 to 8, press the keys that have those numbers on a US keyboard.' },
+  { id: 'translate', name: 'Translate', note: () => '' },
+  { id: 'second-screen', name: 'Second Screen', note: () => 'This works while your keyboard is typing on the other device.' },
+]
+export const shortcutsFor = (here: Here): Shortcut[] => SHORTCUTS.filter(s => s.works(here))
+
+/** What the desktop answered, as plain yes or no. Anything else is a no. */
+export fn parseDesktopKeys(raw: unknown): DesktopKeys | null {
+  if not raw or typeof raw != 'object' or Array.isArray(raw) {
+    return null
+  }
+  const r = raw as Record<string, unknown>
+  return { left: r.left == true, right: r.right == true, pause: r.pause == true, undo: r.undo == true }
+}

@@ -1,36 +1,95 @@
 #!/bin/sh
 # Veynor: half-screen windows from the keyboard, for every program and not only Veynor's.
 #   Windows key + Left / Right    that half of the screen; the same keys again put the window back
-#   veynor-keys          apply      veynor-keys --undo   take only these keys away again
-# Xfce can already do this, but only on number pad keys that most laptops don't have.
-# A key you already use for something else is left alone. No admin needed.
+#   veynor-keys          apply      veynor-keys --undo   put the keys back as they were
+# Xfce can already do this, but only on number pad keys that most laptops don't have. Its window manager keeps one key
+# per action and which one wins is luck, so the number pad key has to go before ours is written.
+# A key you already use for something else, and a key of your own for the same thing, are left alone. No admin needed.
 set -eu
 command -v xfconf-query >/dev/null || { echo "xfconf-query not found; nothing changed."; exit 1; }
 CH=xfce4-keyboard-shortcuts
 LIST="${XDG_CONFIG_HOME:-$HOME/.config}/veynor/keys"   # the keys Veynor set, so undo touches no others
+FREED="$LIST-freed"                                     # Xfce's own number pad keys that had to go
+
+# Everything Xfce has, one "path value" on each line. No answer is not the same as no keys.
+read_keys() {
+  ALL=$(LC_ALL=C xfconf-query -c $CH -l -v 2>&1) || case $ALL in
+    *"does not exist"*) ALL= ;;
+    *) echo "Xfce did not say which keys it has; nothing changed."; exit 1 ;;
+  esac
+}
+value() { printf '%s\n' "$ALL" | awk -v p="$1" '$1 == p { sub(/^[^ ]+ +/, ""); print; exit }'; }
+used() { printf '%s\n' "$ALL" | awk -v p="$1" '$1 == p { found = 1 } END { exit !found }'; }
+# Another key for the same action. $1 action, $2 and $3 the two that don't count.
+other_key() {
+  printf '%s\n' "$ALL" | awk -v a="$1" -v x="/xfwm4/custom/$2" -v y="/xfwm4/custom/$3" \
+    'index($1, "/xfwm4/custom/") == 1 && $2 == a && NF == 2 && $1 != x && $1 != y { print substr($1, 15); exit }'
+}
+noted() { grep -qxF "$2" "$1" 2>/dev/null; }
+note() { noted "$1" "$2" || echo "$2" >> "$1"; }
+forget() { grep -vxF "$2" "$1" > "$1.new" || true; mv "$1.new" "$1"; }
+put() { xfconf-query -c $CH -p "/xfwm4/custom/$1" -n -t string -s "$2"; }
+drop() { xfconf-query -c $CH -p "/xfwm4/custom/$1" -r; }
+read_keys
 
 if [ "${1:-}" = --undo ]; then
-  [ -f "$LIST" ] || { echo "No Veynor keys to take away."; exit 0; }
-  while read -r key action; do
-    # Changed since then? Then it is yours now, and stays.
-    [ "$(xfconf-query -c $CH -p "/xfwm4/custom/$key" 2>/dev/null || true)" = "$action" ] && xfconf-query -c $CH -p "/xfwm4/custom/$key" -r || true
-  done < "$LIST"
-  rm -f "$LIST"
+  [ -f "$LIST" ] || [ -f "$FREED" ] || { echo "No Veynor keys to take away."; exit 0; }
+  if [ -f "$LIST" ]; then
+    while read -r key action; do
+      # Changed since then? Then it is yours now, and stays.
+      # When that fails the script stops here and keeps its notes, so undo can be run again.
+      if [ "$(value "/xfwm4/custom/$key")" = "$action" ]; then drop "$key" </dev/null; fi
+    done < "$LIST"
+    rm -f "$LIST"
+  fi
+  if [ -f "$FREED" ]; then
+    read_keys
+    while read -r key action; do
+      # Back to how Xfce had it, unless that key or that action has a new job by now.
+      used "/xfwm4/custom/$key" || used "/commands/custom/$key" || [ -n "$(other_key "$action" "$key" "$key")" ] || put "$key" "$action" </dev/null
+    done < "$FREED"
+    rm -f "$FREED"
+  fi
   echo "Veynor's window keys are gone."
   exit 0
 fi
 
 mkdir -p "$(dirname "$LIST")"
+TODO=; SKIPPED=
+# Looks at one arrow key. What has to be written goes into TODO; nothing of Xfce changes here, except our own key when
+# the person has one for the same action.
 set_key() {
-  now=$(xfconf-query -c $CH -p "/xfwm4/custom/$1" 2>/dev/null || true)
-  [ "$now" = "$2" ] && return 0
-  if [ -n "$now" ] || xfconf-query -c $CH -p "/commands/custom/$1" >/dev/null 2>&1; then
-    echo "You already use $1, so it stays as it is."
+  now=$(value "/xfwm4/custom/$1")
+  pad="<Super>KP_${1#'<Super>'}"
+  if used "/commands/custom/$1" || { [ -n "$now" ] && [ "$now" != "$2" ]; }; then
+    SKIPPED=yes; echo "You already use $1, so it stays as it is."
     return 0
   fi
-  xfconf-query -c $CH -p "/xfwm4/custom/$1" -n -t string -s "$2"
-  grep -qxF "$1 $2" "$LIST" 2>/dev/null || echo "$1 $2" >> "$LIST"
+  # Right already, but not from us: it is yours.
+  if [ -n "$now" ] && ! noted "$LIST" "$1 $2"; then return 0; fi
+  mine=$(other_key "$2" "$1" "$pad")
+  if [ -n "$mine" ]; then
+    SKIPPED=yes; echo "You already have $mine for this, so $1 is not used."
+    if [ -n "$now" ]; then drop "$1"; forget "$LIST" "$1 $2"; fi
+    return 0
+  fi
+  if [ -z "$now" ] || [ "$(value "/xfwm4/custom/$pad")" = "$2" ]; then TODO="$TODO$1 $2 $pad
+"; fi
 }
 set_key '<Super>Left' tile_left_key
 set_key '<Super>Right' tile_right_key
-echo "Windows key + Left or Right puts a window on half the screen."
+
+# Ours are written last, after the number pad keys are gone, or the window manager keeps the old ones. And ours go first:
+# whatever stops this halfway, a missing arrow key makes the next run do it all again.
+each() { printf '%s' "$TODO" | while read -r key action pad; do "$1" </dev/null; done; }
+free_pad() {
+  [ "$(value "/xfwm4/custom/$pad")" = "$action" ] || return 0
+  note "$FREED" "$pad $action"   # first, so undo knows it also when this stops halfway
+  drop "$pad"
+}
+clear_ours() { if [ -n "$(value "/xfwm4/custom/$key")" ]; then drop "$key"; fi; }
+write_ours() { note "$LIST" "$key $action"; put "$key" "$action"; }
+each clear_ours
+each free_pad
+each write_ours
+[ -n "$SKIPPED" ] || echo "Windows key + Left or Right puts a window on half the screen."

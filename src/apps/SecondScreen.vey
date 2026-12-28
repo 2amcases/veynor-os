@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { canShare, hostAccept, hostApproveAndShare, hostStart, hostStartViaRelay, screenJoin, screenJoinViaRelay, secondScreen, sendInput, stop, supported } from '../kernel/secondScreenLink'
 import { normalizeRoomCode, showRoomCode } from '../kernel/secondScreenRelay'
-import { stateText, toNormalized, type InputMessage } from '../kernel/secondScreen'
+import { keyCapture, stateText, toNormalized, type InputMessage } from '../kernel/secondScreen'
+import { keysText, pressed } from '../kernel/shortcuts'
 import { hasLinuxDesktop } from '../shell/LinuxWorkspace'
 import { AppPage, Section } from './ui'
 import type { AppProps } from '../kernel/system'
@@ -29,7 +30,9 @@ fn Viewer({ onStop }: { onStop: () => void }) {
   const boxRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const typeRef = useRef<HTMLInputElement | null>(null)
+  const controls = useRef<HTMLDivElement | null>(null)
   const [typing, setTyping] = useState(false)
+  const [free, setFree] = useState(false)   # Shift+Esc was pressed
   useEffect(() => { if videoRef.current and s.stream { videoRef.current.srcObject = s.stream } }, [s.stream])
   const place = (event: React.PointerEvent): { x: number; y: number } | null => {
     const box = boxRef.current?.getBoundingClientRect()
@@ -39,6 +42,8 @@ fn Viewer({ onStop }: { onStop: () => void }) {
   }
   const pointer = (a: 'down' | 'move' | 'up' | 'cancel') => (event: React.PointerEvent) => {
     event.preventDefault()
+    # preventDefault keeps the focus where it was. The typing box may keep it; anything else gives the picture the keyboard.
+    if a == 'down' and document.activeElement != typeRef.current { boxRef.current?.focus({ preventScroll: true }) }
     const at = place(event)
     if a == 'down' { try { (event.currentTarget as Element).setPointerCapture?.(event.pointerId) } catch { } }
     if not at { return }
@@ -46,10 +51,16 @@ fn Viewer({ onStop }: { onStop: () => void }) {
     const message: InputMessage = { t: 'ptr', a, x: at.x, y: at.y, id: Math.min(20, Math.max(0, event.pointerId % 21)), kind: kindOf(event.pointerType) }
     sendInput(message)
   }
+  # Out of the picture, to the buttons under it. Not onto a button: a key that is still held would press it.
+  const leave = () => {
+    if document.fullscreenElement { void document.exitFullscreen().catch(() => { /* the browser already left it */ }) }
+    controls.current?.focus()
+    setFree(true)
+  }
+  const capture = useRef(keyCapture(sendInput, leave))
   const key = (a: 'down' | 'up') => (event: React.KeyboardEvent) => {
-    if event.key == 'Escape' and event.shiftKey { return }
     event.preventDefault()
-    sendInput({ t: 'key', a, key: event.key, mods: { shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey } })
+    capture.current(a, event)
   }
   const wheel = (event: React.WheelEvent) => {
     const box = boxRef.current?.getBoundingClientRect(), video = videoRef.current
@@ -58,20 +69,21 @@ fn Viewer({ onStop }: { onStop: () => void }) {
     if at { sendInput({ t: 'wheel', x: at.x, y: at.y, dx: Math.max(-5000, Math.min(5000, event.deltaX)), dy: Math.max(-5000, Math.min(5000, event.deltaY)) }) }
   }
   return <div className="stack gap">
-    <div ref={boxRef} tabIndex={0} role="application" aria-label="The other device's screen. Touch and keyboard control it." onKeyDown={key('down')} onKeyUp={key('up')} onWheel={wheel}
+    <div ref={boxRef} tabIndex={0} role="application" aria-label="The other device's screen. Touch and keyboard control it." onFocus={() => setFree(false)} onKeyDown={key('down')} onKeyUp={key('up')} onWheel={wheel}
       onPointerDown={pointer('down')} onPointerMove={pointer('move')} onPointerUp={pointer('up')} onPointerCancel={pointer('cancel')}
       style={{ background: '#000', borderRadius: 12, overflow: 'hidden', aspectRatio: s.picture ? `${s.picture.width} / ${s.picture.height}` : '16 / 10', width: '100%', touchAction: 'none', outline: 'none' }}>
       <video ref={videoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', pointerEvents: 'none' }} />
     </div>
-    <div className="row gap" style={{ flexWrap: 'wrap' }}>
+    <div ref={controls} className="row gap second-screen-controls" role="group" aria-label="Second Screen buttons" tabIndex={-1}>
       <button className="btn ghost" onClick={() => boxRef.current?.requestFullscreen?.()}>Full screen</button>
       <button className="btn ghost" onClick={() => { setTyping(t => !t); setTimeout(() => typeRef.current?.focus(), 0) }} aria-pressed={typing}>Keyboard</button>
       <button className="btn" onClick={onStop}>Stop</button>
     </div>
     {typing and <input ref={typeRef} className="field" aria-label="Type here to type on the other device" data-no-learn="" placeholder="Type here. It appears on the other device."
       onChange={e => { const text = e.target.value; if text { sendInput({ t: 'text', s: text.slice(0, 200) }); e.target.value = '' } }}
-      onKeyDown={e => { if ['Backspace', 'Enter', 'ArrowLeft', 'ArrowRight'].includes(e.key) { e.preventDefault(); sendInput({ t: 'key', a: 'down', key: e.key, mods: { shift: false, ctrl: false, alt: false, meta: false } }) } }} />}
-    <p className="muted small">Tap and drag to use the other device. Shift+Esc leaves the keyboard capture.</p>
+      onFocus={() => setFree(false)} onKeyDown={e => { if pressed('secondScreen', e) { e.preventDefault(); leave(); return }; if ['Backspace', 'Enter', 'ArrowLeft', 'ArrowRight'].includes(e.key) { e.preventDefault(); sendInput({ t: 'key', a: 'down', key: e.key, mods: { shift: false, ctrl: false, alt: false, meta: false } }) } }} />}
+    <p className="muted small">Tap and drag to use the other device. {keysText('second-screen-leave')} gives you your keyboard back.</p>
+    <p className="muted small" role="status">{free ? 'Your keyboard works on this device again. Click the picture to type there.' : ''}</p>
   </div>
 }
 

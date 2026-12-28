@@ -1,3 +1,4 @@
+import { pressed, type Press } from './shortcuts'
 # Second Screen: use another Veynor laptop or tablet as a screen for this one. This file is the pure part
 # (pairing codes, the checked words two devices say to each other, the maths for touch). It touches no
 # network, no camera and no page, so every rule here can be tested on its own.
@@ -140,6 +141,24 @@ export fn readMessage(raw: unknown): Message | null {
   return null
 }
 export fn writeMessage(message: Message): string { return JSON.stringify(message) }
+/**
+ * The keyboard while it types on the other device. The shortcut 'second-screen-leave' is not sent: it lets go of every key
+ * that is still down over there (they would stay down for ever, their release happens somewhere else) and calls `leave`.
+ */
+export fn keyCapture(send: (message: InputMessage) => void, leave: () => void) {
+  const down = new Map<string, string>()   # place on the keyboard: name that was sent
+  return (a: 'down' | 'up', e: Press) => {
+    if a == 'down' and pressed('secondScreen', e) {
+      down.forEach(key => send({ t: 'key', a: 'up', key, mods: { shift: false, ctrl: false, alt: false, meta: false } }))
+      down.clear()
+      leave()
+      return
+    }
+    const place = e.code or e.key
+    if a == 'down' { down.set(place, e.key) } else { down.delete(place) }
+    send({ t: 'key', a, key: e.key, mods: { shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey } })
+  }
+}
 # The host only accepts input messages from the screen device; the screen only accepts host messages.
 export const isInput = (m: Message): m is InputMessage => m.t == 'ptr' or m.t == 'wheel' or m.t == 'key' or m.t == 'text'
 

@@ -19,7 +19,8 @@ export fn AppPage({ title, children, actions, reveal, noLearn }: { title: string
     if not element {
       return
     }
-    element.scrollIntoView({ block: 'center' })
+    # A card that is taller than the window starts at its top, not halfway.
+    element.scrollIntoView({ block: element.offsetHeight > body.current!.clientHeight ? 'start' : 'center' })
     element.focus({ preventScroll: true })
     element.classList.add('search-revealed')
     const timer = setTimeout(() => element.classList.remove('search-revealed'), 2000)

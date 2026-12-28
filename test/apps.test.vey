@@ -28,6 +28,7 @@ Object.defineProperty(globalThis, 'localStorage', {
   },
 })
 const { commands, registerApps, setCloseOthersRouter, system } = await import('../src/kernel/system.vey')
+const { windowKeys } = await import('../src/kernel/windowKeys.vey')
 const { parseReminder, reminders, remindersStore, checkReminders, nextOccurrence, bucketOf, describeWhen } = await import('../src/kernel/reminders.vey')
 const { createStreamParser, extractCommands } = await import('../src/kernel/assistant.vey')
 const { createVault, openVault, closeVault, secureStorageFor } = await import('../src/kernel/vault.vey')
@@ -108,6 +109,62 @@ test('Alt+Shift+W asks first and closes everything only on a second press', () =
   assert.equal(others, 1, 'Linux: the yes closes the other windows too')
   assert.equal(system.get().windows.length, 0)
   setCloseOthersRouter(null)
+})
+test('the window keys: on installed Linux Alt+H, Alt+M and Alt+L do nothing, elsewhere they work as before', () => {
+  const place = { linux: false, mac: false, wide: true, secondScreen: false, desktop: null }
+  let stopped = 0
+  const press = (code: string, more = {}) => Object.create({ key: code.slice(-1).toLowerCase(), code, altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, repeat: false, target: null, preventDefault() { stopped++ }, ...more })
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'Element')
+  Object.defineProperty(globalThis, 'Element', { configurable: true, value: class {} })
+  const start = () => { commands.unlock(); setCloseOthersRouter(null); system.set({ windows: [], focused: null, toast: null, toastAction: null }); commands.openApp('notes'); return system.get().windows[0] }
+  for linux in [true, false] {
+    const keys = windowKeys(() => ({ ...place, linux }))
+    # Found on a real Debian desktop: Alt+H and then Alt+M closed the window.
+    const win = start()
+    stopped = 0
+    keys.down(press('KeyH'))
+    assert.equal(system.get().windows[0].minimized, not linux)
+    assert.equal(system.get().focused, linux ? win.id : null)
+    keys.down(press('KeyM'))
+    assert.equal(system.get().windows.length, linux ? 1 : 0, linux ? 'the window stays' : 'the minimized one is closed')
+    assert.equal(stopped, 2)
+    start()
+    keys.down(press('KeyL'))
+    assert.equal(system.get().locked, not linux)
+    # The same on both: one close for one press, however long it is held. The next press counts after the key is up.
+    start()
+    commands.openApp('clock')
+    keys.down(press('KeyW')); keys.down(press('KeyW')); keys.down(press('KeyW', { repeat: true }))
+    assert.equal(system.get().windows.length, 1)
+    keys.up({ code: 'AltLeft' }); keys.down(press('KeyW'))
+    assert.equal(system.get().windows.length, 1)
+    keys.up({ code: 'KeyW' }); keys.down(press('KeyW'))
+    assert.equal(system.get().windows.length, 0)
+    keys.letGo()
+    start()
+    keys.down(press('KeyW', { shiftKey: true })); keys.up({ code: 'KeyW' })
+    assert.equal(system.get().windows.length, 1, 'the first press only asks')
+    keys.down(press('KeyW', { shiftKey: true })); keys.up({ code: 'KeyW' })
+    assert.equal(system.get().windows.length, 0)
+    # Halves: only in Veynor's own windows, and only on a wide screen.
+    start()
+    keys.down(press('ArrowLeft'))
+    assert.equal(system.get().windows[0].snapped, linux ? undefined : 'left')
+    start()
+    windowKeys(() => ({ ...place, linux, wide: false })).down(press('ArrowLeft'))
+    assert.equal(system.get().windows[0].snapped, undefined)
+    keys.down(press('KeyK', { altKey: false, ctrlKey: true }))
+    assert.equal(system.get().searchOpen, true)
+    keys.down(press('KeyK', { altKey: false, ctrlKey: true }))
+    assert.equal(system.get().searchOpen, false)
+    system.set({ locked: true })
+    for code in ['KeyW', 'KeyH', 'KeyM'] { keys.down(press(code)) }
+    assert.equal(system.get().windows.length, 1, 'locked: nothing')
+  }
+  start()
+  commands.closeAll()
+  system.set({ toast: null, toastAction: null })
+  if before { Object.defineProperty(globalThis, 'Element', before) } else { Reflect.deleteProperty(globalThis, 'Element') }
 })
 test('a window goes to half the screen and back to exactly where it was', () => {
   commands.unlock()

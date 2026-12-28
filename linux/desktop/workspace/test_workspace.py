@@ -970,5 +970,130 @@ class PrinterTest(unittest.TestCase):
             server.server_close()
 
 
+class KeysTest(unittest.TestCase):
+    """Veynor Browser's own keys, and the check of the Super keys for Settings."""
+    def setUp(self):
+        self.module = load()
+        self.module.Gdk.ModifierType.CONTROL_MASK, self.module.Gdk.ModifierType.MOD1_MASK = 4, 8
+        self.module.Gdk.keyval_name = lambda name: name
+
+    def press(self, name, state, tab=True):
+        browser = self.module.Browser.__new__(self.module.Browser)
+        did = []
+        view = types.SimpleNamespace(get_zoom_level=lambda: 1, set_zoom_level=lambda z: did.append(f'zoom {z:.1f}'),
+                                     go_back=lambda: did.append('back'), go_forward=lambda: did.append('forward'))
+        browser.view = lambda: view if tab else None
+        browser.tabs = types.SimpleNamespace(get_n_pages=lambda: 3 if tab else 0, get_current_page=lambda: 0 if tab else -1,
+                                             set_current_page=lambda n: did.append(f'tab {n}'))
+        browser.entry = types.SimpleNamespace(grab_focus=lambda: did.append('address'))
+        browser.new_tab, browser.reload = lambda: did.append('new'), lambda: did.append('reload')
+        browser.start_find, browser.toggle_mark = lambda: did.append('find'), lambda: did.append('mark')
+        browser.close_tab = lambda v: did.append('close')
+        return browser.on_key(None, types.SimpleNamespace(state=state, keyval=name)), did
+
+    @staticmethod
+    def before(key, ctrl, alt, tab):
+        """What on_key of 0.8.0 did, written down from there."""
+        key = key.lower()
+        letters = {'t': 'new', 'w': 'close', 'l': 'address', 'r': 'reload', 'f': 'find', 'd': 'mark'}
+        if ctrl and not alt and key in letters:
+            return True, [letters[key]] if tab or key != 'w' else []
+        if ctrl and key in ('tab', 'iso_left_tab') and tab:
+            return True, ['tab 2' if key == 'iso_left_tab' else 'tab 1']
+        if ctrl and key in ('plus', 'equal', 'kp_add') and tab:
+            return True, ['zoom 1.1']
+        if ctrl and key in ('minus', 'kp_subtract') and tab:
+            return True, ['zoom 0.9']
+        if ctrl and key == '0' and tab:
+            return True, ['zoom 1.0']
+        if alt and key in ('left', 'right') and tab:
+            return True, ['back' if key == 'left' else 'forward']
+        return (True, ['reload']) if key == 'f5' else (False, [])
+
+    def test_every_key_does_what_it_did(self):
+        names = [*'abcdefghijklmnopqrstuvwxyzTWLRFD0123456789', 'Tab', 'ISO_Left_Tab', 'plus', 'equal', 'KP_Add', 'minus', 'KP_Subtract',
+                 'KP_0', 'Left', 'Right', 'Up', 'KP_Left', 'F4', 'F5', 'F6', 'Return', 'Escape']
+        for name in names:
+            for state in range(16):   # shift 1, caps lock 2, ctrl 4, alt 8
+                for tab in (True, False):
+                    self.assertEqual(self.press(name, state, tab), self.before(name, bool(state & 4), bool(state & 8), tab), (name, state, tab))
+        self.assertEqual(self.press(None, 4), (False, []))
+
+    def ask(self, keys, vhand=True):
+        ran = []
+        def run(args, *_):
+            ran.append(args)
+            return (0, ''.join(f'{path:<45} {runs}\n' for path, runs in keys.items()), '') if keys else (1, '', 'Channel "xfce4-keyboard-shortcuts" does not exist')
+        with tempfile.TemporaryDirectory() as home:
+            hand = Path(home) / 'vhand'
+            if vhand:
+                hand.write_text('')
+            with mock.patch.object(self.module, 'run_cmd', side_effect=run), mock.patch.object(self.module.Workspace, 'HAND_BIN', hand):
+                return self.module.super_keys(), ran
+
+    def ours(self):
+        return {path: runs for path, runs in self.module.SUPER_KEYS.values()}
+
+    def test_a_super_key_counts_only_while_it_is_veynors(self):
+        yes = {'left': True, 'right': True, 'pause': True, 'undo': True}
+        self.assertEqual(self.ask(self.ours())[0], yes)
+        self.assertEqual(self.ask({})[0], dict.fromkeys(yes, False))
+        self.assertEqual(self.ask(self.ours(), vhand=False)[0], {**yes, 'undo': False})
+        for name, (path, _) in self.module.SUPER_KEYS.items():
+            self.assertEqual(self.ask({**self.ours(), path: 'firefox'})[0], {**yes, name: False})
+            other = path.replace('/xfwm4/', '/commands/') if '/xfwm4/' in path else path.replace('/commands/', '/xfwm4/')
+            self.assertEqual(self.ask({**self.ours(), other: 'firefox'})[0], {**yes, name: False}, 'also given to something else')
+
+    def test_an_arrow_does_not_count_when_another_key_has_the_same_action(self):
+        yes = {'left': True, 'right': True, 'pause': True, 'undo': True}
+        for other in ('<Super>KP_Left', '<Primary><Alt>Left'):   # Xfce's own number pad key, or one of the person
+            self.assertEqual(self.ask({'/xfwm4/custom/' + other: 'tile_left_key', **self.ours()})[0], {**yes, 'left': False})
+        self.assertEqual(self.ask({'/xfwm4/custom/<Super>KP_Right': 'tile_right_key', **self.ours()})[0], {**yes, 'right': False})
+        # Xfce's list of defaults is not in use, and other actions don't matter.
+        self.assertEqual(self.ask({**self.ours(), '/xfwm4/default/<Super>KP_Left': 'tile_left_key', '/xfwm4/custom/<Super>KP_Home': 'tile_up_left_key',
+                                   '/commands/custom/<Super>x': self.ours()['/commands/custom/<Super>g']})[0], yes)
+
+    def test_a_look_that_failed_is_no_answer(self):
+        for broken in ((1, '', 'timed out after 5 seconds'), (1, '', '')):
+            with mock.patch.object(self.module, 'run_cmd', return_value=broken), self.assertRaises(OSError):
+                self.module.super_keys()
+
+    def test_the_check_only_reads(self):
+        for keys in (self.ours(), {}):
+            self.assertEqual(self.ask(keys)[1], [['xfconf-query', '-c', 'xfce4-keyboard-shortcuts', '-l', '-v']])
+
+    def test_the_answer_goes_to_the_window_that_asked_and_carries_only_yes_and_no(self):
+        app = self.module.Workspace()
+        app.windows = {'settings': mock.MagicMock(), 'notes': mock.MagicMock()}
+        started, asked = [], []
+        page = types.SimpleNamespace(get_uri=lambda: self.module.URL)
+        state = {'left': True, 'right': False, 'pause': True, 'undo': False}
+        self.module.super_keys = lambda *args: asked.append(args) or state
+        self.module.GLib.idle_add = lambda run, *args: run(*args)
+        with mock.patch.object(self.module.threading, 'Thread', side_effect=lambda target, **_: types.SimpleNamespace(start=lambda: started.append(target))):
+            for text in ('keys-ask:/commands/custom/x', 'keys-ask ', 'keys-ask;id', None):
+                app.on_message('settings', page, text)
+            app.on_message('settings', types.SimpleNamespace(get_uri=lambda: 'https://evil.example'), 'keys-ask')
+            self.assertEqual(started, [])
+            app.on_message('settings', page, 'keys-ask')
+            app.on_message('settings', page, 'keys-ask')
+            self.assertEqual(len(started), 1, 'one look at a time')
+            started.pop()()
+            said = app.windows['settings'].get_child().evaluate_javascript
+            self.assertEqual(said.call_args.args[0], f"window.dispatchEvent(new CustomEvent('veynor-keys', {{detail: {json.dumps(state)}}}))")
+            app.windows['notes'].get_child().evaluate_javascript.assert_not_called()
+            self.assertEqual(asked, [()])
+            # A look that fails says nothing, and the next question is heard again.
+            def broken():
+                raise RuntimeError('no')
+            self.module.super_keys = broken
+            app.on_message('settings', page, 'keys-ask')
+            with self.assertRaises(RuntimeError):
+                started.pop()()
+            self.assertEqual(said.call_count, 1)
+            app.on_message('settings', page, 'keys-ask')
+            self.assertEqual(len(started), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
